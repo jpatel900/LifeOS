@@ -261,8 +261,13 @@ export function StartMoment({
         </button>
       </section>
 
+      {/* #1163: below `lg` this grid has ONE column, and `grid-cols-1` is
+          `minmax(0, 1fr)`. Without it the lone implicit column is `auto`,
+          which grows to the longest unbreakable line in the SideRail (a
+          47-character area name in a `truncate` row) and drags the page,
+          the masthead and the pipeline rail sideways at 390px. */}
       <div
-        className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]"
+        className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]"
         data-testid="start-moment-grid"
       >
         <div

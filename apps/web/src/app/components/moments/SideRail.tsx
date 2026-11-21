@@ -94,7 +94,10 @@ export function SideRail({
   onOpenAreas,
 }: SideRailProps) {
   return (
-    <div className="grid gap-3" data-testid="side-rail">
+    // #1163: `grid-cols-1` (= `minmax(0, 1fr)`) bounds the one column. The
+    // implicit `auto` column grew to the longest nowrap line (a long area
+    // name in a `truncate` row) and pushed both cards past the phone width.
+    <div className="grid grid-cols-1 gap-3" data-testid="side-rail">
       <Card className="workflow-support-card moments-card">
         <CardHeader className="pt-3 pb-2">
           <CardTitle className="moments-label text-sm tracking-tight">
@@ -166,7 +169,7 @@ export function SideRail({
             ) : null}
           </CardTitle>
         </CardHeader>
-        <CardContent className="grid gap-1.5 pt-0 pb-3">
+        <CardContent className="grid grid-cols-1 gap-1.5 pt-0 pb-3">
           <AreaHealthDots areas={areas} />
           {/* C2-S5: two different questions — "what is actually in my areas"
               (the ported All-areas surface) and "how are they doing" (health)
