@@ -62,7 +62,7 @@ export interface ScheduleBlockVM {
   id: string;
   title: string;
   meta: string;
-  state: "done" | "now" | "upcoming" | "free";
+  state: "done" | "now" | "upcoming" | "past" | "free";
   startAt: string;
   endAt: string | null;
 }
@@ -87,7 +87,7 @@ export type TimelineBlockInput = Pick<
  * testable. A block is "done" once its status is `completed`; "now" while
  * `running` (status overrides the clock — an explicitly-started block stays
  * "now" even if the clock has drifted past its planned end) or while `now`
- * falls inside `[start_at, end_at)`; otherwise "upcoming". No `Date.now()` —
+ * falls inside `[start_at, end_at)`. Missed and elapsed slots are past.
  * `now` is always caller-supplied, matching every other builder here.
  * "free" is deliberately not a return value: v0 has no gap-row synthesis
  * (see `buildTodayBlocks`'s doc comment), so no real block ever resolves to
@@ -96,11 +96,12 @@ export type TimelineBlockInput = Pick<
 export function blockTimelineState(
   block: TimelineBlockInput,
   now: Date,
-): "done" | "now" | "upcoming" {
+): "done" | "now" | "upcoming" | "past" {
   if (block.status === "completed") {
     return "done";
   }
 
+  if (block.status === "missed") return "past";
   const startMs = new Date(block.start_at).getTime();
   const endMs = new Date(block.end_at).getTime();
   const nowMs = now.getTime();
@@ -109,7 +110,7 @@ export function blockTimelineState(
     return "now";
   }
 
-  return "upcoming";
+  return nowMs >= endMs ? "past" : "upcoming";
 }
 
 /**

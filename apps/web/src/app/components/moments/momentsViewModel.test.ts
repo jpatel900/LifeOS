@@ -279,14 +279,14 @@ describe("blockTimelineState — D-5 (#483)", () => {
     expect(blockTimelineState(block, NOW)).toBe("now");
   });
 
-  it("treats the end instant as 'upcoming', not 'now' (exclusive upper bound)", () => {
+  it("treats the end instant as past (exclusive upper bound)", () => {
     const block = {
       status: "scheduled" as const,
       start_at: atTodayHour(11),
       end_at: atTodayHour(12),
     };
 
-    expect(blockTimelineState(block, NOW)).toBe("upcoming");
+    expect(blockTimelineState(block, NOW)).toBe("past");
   });
 
   it("returns 'upcoming' before the window starts", () => {

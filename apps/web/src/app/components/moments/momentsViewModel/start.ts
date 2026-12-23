@@ -733,9 +733,22 @@ export function buildStartVM(
   const waitingOn = buildWaitingOn(state, now);
   const areas = buildAreaHealth(state, now, waitingOn);
   const skipped = options.skippedTaskIds;
-  const suggestions = skipped?.size
-    ? { ...state, tasks: state.tasks.filter((task) => !skipped.has(task.id)) }
-    : state;
+  // Today's unfinished blocks remain available in Plan. Do not replay them
+  // as the fallback suggestion. A later booking still wins on its own.
+  const pastTasks = new Set(
+    blocks
+      .filter((block) => block.state === "past")
+      .map((block) => findRawBlock(state, block.id)?.task_id),
+  );
+  const suggestions =
+    skipped?.size || pastTasks.size
+      ? {
+          ...state,
+          tasks: state.tasks.filter(
+            (task) => !skipped?.has(task.id) && !pastTasks.has(task.id),
+          ),
+        }
+      : state;
   const candidateBlocks = skipped?.size
     ? blocks.filter(
         (block) => !skipped.has(findRawBlock(state, block.id)?.task_id ?? null),
