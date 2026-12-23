@@ -2349,7 +2349,7 @@ function TodayMomentsContent({
                 onOpenEverything={() => openSheet("everything")}
                 pipelineCounts={pipelineCounts}
                 onDrillPipeline={handleDrillPipeline}
-                onOpenRecovery={() => setMoment("close")}
+                onOpenRecovery={() => openSheet("review")}
                 onOpenTriage={() => openSheet("triage")}
                 /* FR-049 (#1025): the exact same action + toast PlanSheet's
                  backlog list already uses for "Move to today" — no second

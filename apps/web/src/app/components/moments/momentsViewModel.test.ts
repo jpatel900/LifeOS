@@ -1943,6 +1943,7 @@ describe("buildStartVM — S6 recovery nudge (#258)", () => {
     expect(vm.recoveryNudge).toEqual({
       blockTitle: "Draft the proposal",
       taskId: "t1",
+      reason: "missed",
     });
     // Surfaced only — the task/block status in state is untouched.
     expect(
@@ -1981,6 +1982,37 @@ describe("buildStartVM — S6 recovery nudge (#258)", () => {
     const vm = buildStartVM(state, { now: NOW });
     expect(vm.recoveryNudge?.taskId).toBe("t-earlier");
   });
+
+  it.each(["partial", "paused"] as const)(
+    "reads a partial session after local save or account restore (%s)",
+    (status) => {
+      const state = stateWith({
+        tasks: [makeTask({ id: "t", title: "Proposal" })],
+        calendarBlocks: [
+          makeBlock({
+            id: "b",
+            status: "missed",
+            start_at: daysBefore(1),
+            task_id: "t",
+          }),
+        ],
+        executionSessions: [
+          makeSession({
+            id: "s",
+            calendar_block_id: "b",
+            task_id: "t",
+            status,
+            outcome: "partial",
+            actual_minutes: 5,
+          }),
+        ],
+      });
+      expect(buildStartVM(state, { now: NOW }).recoveryNudge).toMatchObject({
+        taskId: "t",
+        reason: "partial",
+      });
+    },
+  );
 });
 
 // D-2 (design alignment, #483) — start-moment hero: deterministic greeting

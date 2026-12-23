@@ -17,6 +17,8 @@ import {
 } from "@/lib/workflow/captureStatus";
 import { selectBackTodayTasks } from "@/lib/workflow/backToday";
 import { canStartLate } from "@/lib/workflow/planStatus";
+import { resolveSelectedArea } from "@/lib/areaAccent";
+import { isFinishedPartial } from "@/lib/workflow/reviewStatus";
 import { hasLaunchSequenceStep } from "@/lib/workflow/shared";
 import {
   MS_PER_DAY,
@@ -28,7 +30,6 @@ import {
   minutesBetween,
   oldestActiveTask,
   orderedActiveTasks,
-  taskTitle,
   type FirstMoveVM,
   type ScheduleBlockVM,
 } from "./shared";
@@ -113,13 +114,12 @@ export interface StaleProjectVM {
 
 /**
  * S6 (#258): a surfaced-not-applied nudge for a block missed on the prior
- * calendar day. Never mutates on its own — the forward action routes to the
- * existing Close-moment carry-forward surface (FR-012 mechanics), it does
- * not call `carryForwardTask` from here.
+ * calendar day. Review holds the linked task across calendar days.
  */
 export interface RecoveryNudgeVM {
   blockTitle: string;
   taskId: string;
+  reason: "missed" | "partial";
 }
 
 /**
@@ -524,24 +524,37 @@ function deriveStaleProject(
 }
 
 /**
- * S6 (#258) FR-012-grounded recovery nudge: surfaces (never applies) a
- * missed block from the prior calendar day. Mirrors `buildCloseVM`'s
- * carry-forward filter — a missed block with no linked `task_id` is skipped,
- * same as there. Deterministic pick: earliest `start_at` among yesterday's
- * qualifying missed blocks. Returns null when yesterday had no missed block
- * with a task, which includes the common case of no prior-day data at all.
+ * Point to yesterday's earliest unfinished block with a task in the active
+ * Review area. A partial session can leave an ordinary block missed or a
+ * Google-backed block scheduled.
  */
 function deriveRecoveryNudge(
   state: WorkflowState,
   now: Date,
+  selectedAreaId: string | null,
 ): RecoveryNudgeVM | null {
-  const yesterday = new Date(now.getTime() - MS_PER_DAY);
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const area = resolveSelectedArea(state.areas, selectedAreaId);
+  if (!area) return null;
+  const partialSessions = state.executionSessions.filter(
+    (session) => session.area_id === area.id && isFinishedPartial(session),
+  );
+  const isPartial = (block: WorkflowState["calendarBlocks"][number]) =>
+    partialSessions.some(
+      (session) =>
+        session.calendar_block_id === block.id &&
+        session.task_id === block.task_id,
+    );
 
   const missedYesterday = state.calendarBlocks
     .filter(
       (block) =>
-        block.status === "missed" &&
+        block.area_id === area.id &&
+        (block.status === "missed" ||
+          (block.status === "scheduled" && isPartial(block))) &&
         block.task_id !== null &&
+        state.tasks.some((task) => task.id === block.task_id) &&
         isSameCalendarDay(block.start_at, yesterday),
     )
     .sort(
@@ -549,11 +562,13 @@ function deriveRecoveryNudge(
     );
 
   const first = missedYesterday[0];
-  if (!first || !first.task_id) return null;
+  const task = state.tasks.find((item) => item.id === first?.task_id);
+  if (!first || !task) return null;
 
   return {
-    blockTitle: taskTitle(state, first.task_id),
-    taskId: first.task_id,
+    blockTitle: task.title,
+    taskId: task.id,
+    reason: isPartial(first) ? "partial" : "missed",
   };
 }
 
@@ -822,7 +837,7 @@ export function buildStartVM(
   // S6 (#258): daily-brief synthesis over data earlier slices already built —
   // no new fetch, no new write.
   const staleProject = deriveStaleProject(state, now);
-  const recoveryNudge = deriveRecoveryNudge(state, now);
+  const recoveryNudge = deriveRecoveryNudge(state, now, selectedAreaId);
 
   // D-8 (#483): only meaningful when there is no firstMove — computed
   // unconditionally anyway since it's a cheap pure derivation and callers

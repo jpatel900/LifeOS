@@ -100,7 +100,7 @@ const REASON_LABEL: Record<string, string> = {
   backlog: "put off for later",
   stuck: "got stuck",
   missed: "the day went past it",
-  partial: "only partly done",
+  partial: "not finished",
 };
 
 /**

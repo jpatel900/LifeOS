@@ -77,6 +77,17 @@ const FAILED_SESSION_STATUSES = [
   "skipped",
 ];
 
+// A restored partial verdict can have status "paused". Old abandoned starts
+// have the same outcome with null minutes and are not finished sessions.
+export function isFinishedPartial(
+  session: Phase2MockExecutionSession,
+): boolean {
+  return (
+    session.status === "partial" ||
+    (session.outcome === "partial" && session.actual_minutes != null)
+  );
+}
+
 function dedupeByTask(items: ReviewQueueItem[]): ReviewQueueItem[] {
   const seen = new Set<string>();
   return items.filter((item) => {
@@ -101,7 +112,8 @@ export function selectNeedsDecision(
     .filter(
       (session) =>
         session.area_id === areaId &&
-        FAILED_SESSION_STATUSES.includes(session.status),
+        (FAILED_SESSION_STATUSES.includes(session.status) ||
+          isFinishedPartial(session)),
     )
     .map((session) => {
       const task = state.tasks.find((item) => item.id === session.task_id);
@@ -116,7 +128,7 @@ export function selectNeedsDecision(
         reason:
           session.status === "missed" || session.status === "skipped"
             ? ("missed" as const)
-            : session.status === "partial"
+            : isFinishedPartial(session)
               ? ("partial" as const)
               : ("stuck" as const),
       };

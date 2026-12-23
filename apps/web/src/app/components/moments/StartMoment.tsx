@@ -50,7 +50,7 @@ import type { FirstMoveVM, StartVM } from "./momentsViewModel";
  * entirely when null), and a `--state-watch` (never `--state-risk`)
  * recovery-nudge card for `vm.recoveryNudge` — a plain-language surfaced
  * suggestion for a block missed yesterday. The card's single action routes
- * to the existing Close-moment carry-forward surface (`onOpenRecovery`); it
+ * to the Review sheet's task list (`onOpenRecovery`); it
  * never mutates from here.
  *
  * D-2 (design alignment, #483) — start-moment hero: a greeting
@@ -457,7 +457,9 @@ export function StartMoment({
             >
               <CardContent className="grid gap-2 p-4 sm:p-5">
                 <p className="text-sm">
-                  A block got missed yesterday:{" "}
+                  {recoveryNudge.reason === "partial"
+                    ? "Started yesterday, not finished: "
+                    : "A block got missed yesterday: "}
                   <span className="font-medium">
                     {recoveryNudge.blockTitle}
                   </span>
@@ -472,7 +474,7 @@ export function StartMoment({
                     className="min-h-[44px] touch-manipulation"
                     data-testid="start-recovery-nudge-open"
                   >
-                    Review it in Close
+                    Open in Review
                   </Button>
                 </div>
               </CardContent>
