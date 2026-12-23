@@ -1261,6 +1261,7 @@ export function PlanSheet({
             Calendar until you approve it here, one block at a time.
           </p>
           <GoogleCalendarApprovalBridge
+            cancelAreaId={selectedAreaId}
             proposals={vm.proposals}
             planned={vm.planned}
           />

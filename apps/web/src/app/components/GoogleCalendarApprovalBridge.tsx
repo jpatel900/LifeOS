@@ -13,6 +13,8 @@ import { useWorkflow } from "@/lib/WorkflowContext";
 import { cn } from "@/lib/utils";
 
 interface GoogleCalendarApprovalBridgeProps {
+  /** null is the Plan sheet's All areas view. */
+  cancelAreaId: string | null;
   proposals: { proposal: Phase2TimeBlockProposal; task: Phase2MockTask }[];
   planned: { block: Phase2MockCalendarBlock; task: Phase2MockTask }[];
 }
@@ -37,8 +39,9 @@ function formatBlockTime(startAt: string) {
 export function GoogleCalendarApprovalBridge({
   proposals,
   planned,
+  cancelAreaId,
 }: GoogleCalendarApprovalBridgeProps) {
-  const { approveProposalGoogleWrite, cancelGoogleCalendarBlock } =
+  const { state, approveProposalGoogleWrite, cancelGoogleCalendarBlock } =
     useWorkflow();
   const [availability, setAvailability] = useState<BridgeAvailability>({
     status: "checking",
@@ -137,8 +140,13 @@ export function GoogleCalendarApprovalBridge({
     };
   }, []);
 
-  const eligibleBlocks = planned.filter((item) =>
-    isLifeOsOwnedGoogleEventIdShape(item.block.google_event_id),
+  // Today's rail limits what can be placed or approved. An open Google
+  // event still needs its cancellation control after that day passes.
+  const eligibleBlocks = state.calendarBlocks.filter(
+    (block) =>
+      (cancelAreaId === null || block.area_id === cancelAreaId) &&
+      (block.status === "scheduled" || block.status === "running") &&
+      isLifeOsOwnedGoogleEventIdShape(block.google_event_id),
   );
   // Calendar hunt #8 (owner decision, option B): a block put on the hour
   // rail is already accepted, so it never showed up as a proposal here and
@@ -265,31 +273,44 @@ export function GoogleCalendarApprovalBridge({
           )}
         </div>
       ))}
-      {eligibleBlocks.map(({ block, task }) => (
-        <div
-          key={block.id}
-          className="rounded-2xl border border-[var(--ln)] bg-[var(--sf2)] p-4"
-        >
-          <p className="font-bold">{task.title}</p>
-          <p className="mono mt-1 text-sm text-[var(--fnt)]">
-            {formatBlockTime(block.start_at)} · on Google Calendar
-          </p>
-          <button
-            type="button"
-            aria-label={`Cancel Google event for ${task.title}`}
-            disabled={!writable || busyId !== null}
-            onClick={() => void handleCancel(block.id)}
-            className={cn(
-              "mt-3 min-h-[44px] touch-manipulation rounded-full border px-4 text-sm font-semibold",
-              writable && busyId === null
-                ? "border-[var(--ln2)] text-[var(--mut)]"
-                : "cursor-not-allowed border-[var(--ln)] text-[var(--fnt)]",
-            )}
+      {eligibleBlocks.map((block) => {
+        const title =
+          state.tasks.find((task) => task.id === block.task_id)?.title ??
+          "Calendar block";
+        return (
+          <div
+            key={block.id}
+            className="rounded-2xl border border-[var(--ln)] bg-[var(--sf2)] p-4"
           >
-            {busyId === block.id ? "Cancelling" : "Cancel Google event"}
-          </button>
-        </div>
-      ))}
+            <p className="font-bold">{title}</p>
+            <p
+              id={`google-cancel-time-${block.id}`}
+              className="mono mt-1 text-sm text-[var(--fnt)]"
+            >
+              {new Date(block.start_at).toLocaleString([], {
+                dateStyle: "medium",
+                timeStyle: "short",
+              })}{" "}
+              · on Google Calendar
+            </p>
+            <button
+              type="button"
+              aria-label={`Cancel Google event for ${title}`}
+              aria-describedby={`google-cancel-time-${block.id}`}
+              disabled={!writable || busyId !== null}
+              onClick={() => void handleCancel(block.id)}
+              className={cn(
+                "mt-3 min-h-[44px] touch-manipulation rounded-full border px-4 text-sm font-semibold",
+                writable && busyId === null
+                  ? "border-[var(--ln2)] text-[var(--mut)]"
+                  : "cursor-not-allowed border-[var(--ln)] text-[var(--fnt)]",
+              )}
+            >
+              {busyId === block.id ? "Cancelling" : "Cancel Google event"}
+            </button>
+          </div>
+        );
+      })}
       {notice?.tone === "confirm" ? (
         <p
           role="status"
