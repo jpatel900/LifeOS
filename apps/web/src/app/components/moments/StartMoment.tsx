@@ -59,8 +59,7 @@ import type { FirstMoveVM, StartVM } from "./momentsViewModel";
  * ahead of the FirstMoveCard. Both are computed in momentsViewModel
  * (`buildGreeting`/`buildDaySynthesis`) — pure, no AI prose, no new fetch.
  * Presentation-only: the first-move card below already carries the target
- * "Start now / Snooze 10m / Not this" microcopy and its existing
- * launch-gate handlers (`onStartMove`/`onSnooze`/`onSwap`) are unchanged.
+ * Start now uses the existing launch gate. Not this skips a suggestion.
  *
  * #551 (state truth, UX audit P0-1) — a capture is a real state change:
  * `vm.counts.pendingTriage > 0` now renders a clickable "N thought(s)
@@ -158,7 +157,7 @@ export interface StartMomentProps {
   timeDisplay: "countdown" | "clock";
   now: Date;
   onStartMove(move: FirstMoveVM): void;
-  onSnooze(): void;
+  onSnooze?(): void;
   onSwap(): void;
   onOpenHealth(): void;
   /** C2-S5 (#687): opens the ported All-areas surface at `?sheet=areas`. */

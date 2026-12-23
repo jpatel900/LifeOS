@@ -8,8 +8,7 @@ import { Button } from "@/components/ui/button";
  *
  * Renders the single "first move" surfaced by momentsViewModel.deriveFirstMove.
  * UX-INV-1: exactly one visually-primary action per card ("Start now");
- * "Snooze 10m" and "Not this" are ghost/subordinate actions so the eye has
- * one obvious next step.
+ * Only show a secondary action when its host supplies a handler.
  */
 
 export interface FirstMoveCardMove {
@@ -23,7 +22,7 @@ export interface FirstMoveCardMove {
 export interface FirstMoveCardProps {
   move: FirstMoveCardMove;
   onStart(): void;
-  onSnooze(): void;
+  onSnooze?(): void;
   onSwap(): void;
 }
 
@@ -63,16 +62,18 @@ export function FirstMoveCard({
               ↵
             </kbd>
           </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={onSnooze}
-            className="min-h-[44px] touch-manipulation"
-            data-testid="first-move-snooze"
-          >
-            Snooze 10m
-          </Button>
+          {onSnooze ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={onSnooze}
+              className="min-h-[44px] touch-manipulation"
+              data-testid="first-move-snooze"
+            >
+              Snooze 10m
+            </Button>
+          ) : null}
           <Button
             type="button"
             variant="ghost"

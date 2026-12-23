@@ -700,9 +700,12 @@ function TodayMomentsContent({
     [accentAreaColor, accentThemeMounted, resolvedTheme],
   );
 
+  const [skippedTaskIds, setSkippedTaskIds] = useState<
+    ReadonlySet<string | null>
+  >(() => new Set());
   const startVM = useMemo(
-    () => buildStartVM(state, { now, selectedAreaId }),
-    [state, now, selectedAreaId],
+    () => buildStartVM(state, { now, selectedAreaId, skippedTaskIds }),
+    [state, now, selectedAreaId, skippedTaskIds],
   );
   const flowVM = useMemo(() => buildFlowVM(state, { now }), [state, now]);
   // Audit P0#4: the two day-close tiers are inputs to the Close view model,
@@ -2302,8 +2305,22 @@ function TodayMomentsContent({
                 timeDisplay={timeDisplay}
                 now={now}
                 onStartMove={handleStartMove}
-                onSnooze={() => showToast("Snoozed 10m")}
-                onSwap={() => showToast("Looking for something else")}
+                onSwap={() => {
+                  if (!startVM.firstMove) return;
+                  const skipped = new Set(skippedTaskIds).add(
+                    startVM.firstMove.taskId,
+                  );
+                  const next = buildStartVM(state, {
+                    now,
+                    selectedAreaId,
+                    skippedTaskIds: skipped,
+                  });
+                  if (!next.firstMove) {
+                    showToast("No other task is ready right now.");
+                    return;
+                  }
+                  setSkippedTaskIds(skipped);
+                }}
                 /* C2-S4 (#687): this was a `router.push` to the legacy health
                  route — a jump clean out of the moments shell into the old
                  cockpit, which Target Card 2 forbids on both counts (the old

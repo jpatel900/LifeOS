@@ -213,6 +213,8 @@ export interface StartVM {
 
 interface StartVMOptions {
   now: Date;
+  /** Suggestions passed over during this visit. Never changes the schedule. */
+  skippedTaskIds?: ReadonlySet<string | null>;
   selectedAreaId?: string | null;
   /**
    * S5 (#257) degraded-path hook: set true when the free-hours signal is
@@ -730,7 +732,21 @@ export function buildStartVM(
   const blocks = buildTodayBlocks(state, now);
   const waitingOn = buildWaitingOn(state, now);
   const areas = buildAreaHealth(state, now, waitingOn);
-  const firstMove = deriveFirstMove(state, blocks, now, selectedAreaId);
+  const skipped = options.skippedTaskIds;
+  const suggestions = skipped?.size
+    ? { ...state, tasks: state.tasks.filter((task) => !skipped.has(task.id)) }
+    : state;
+  const candidateBlocks = skipped?.size
+    ? blocks.filter(
+        (block) => !skipped.has(findRawBlock(state, block.id)?.task_id ?? null),
+      )
+    : blocks;
+  const firstMove = deriveFirstMove(
+    suggestions,
+    candidateBlocks,
+    now,
+    selectedAreaId,
+  );
 
   // #1026: scoped like the triage sheet this count opens, so "N thoughts
   // waiting" and the rows behind "Decide now" can never disagree.
@@ -748,7 +764,12 @@ export function buildStartVM(
     : deriveFreeHoursFromBlocks(state.calendarBlocks, now);
   const focusBudget = computeDailyFocusBudget({ freeHours });
   const focusDegraded = freeHours === null;
-  const allFocusItems = buildFocusItems(state, firstMove, now, selectedAreaId);
+  const allFocusItems = buildFocusItems(
+    suggestions,
+    firstMove,
+    now,
+    selectedAreaId,
+  );
   const { focus: focusItems, deferred: deferredItems } = splitByFocusBudget(
     allFocusItems,
     focusBudget,
