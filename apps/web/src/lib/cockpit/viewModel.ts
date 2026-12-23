@@ -17,7 +17,7 @@ import {
 import { cardBg } from "./accent";
 import { resolveSelectedArea } from "@/lib/areaAccent";
 import { selectUnsortedCapturesInScope } from "@/lib/workflow/captureStatus";
-import { selectTasksToPlace } from "@/lib/workflow/planStatus";
+import { isSameCalendarDay, selectTasksToPlace } from "@/lib/workflow/planStatus";
 import {
   selectNeedsDecision,
   type ReviewQueueItem,
@@ -206,6 +206,7 @@ export function buildCockpitViewModel(
   const plannedBlocks = state.calendarBlocks.filter(
     (block) =>
       ["scheduled", "running"].includes(block.status) &&
+      isSameCalendarDay(block.start_at, now) &&
       block.area_id === areaId &&
       Boolean(block.task_id),
   );

@@ -1,3 +1,4 @@
+import { needsPlacement } from "./planStatus";
 import {
   Phase2TimeBlockProposalSchema,
   type Phase2TimeBlockProposal,
@@ -119,7 +120,7 @@ export function planTaskAtHour(
   hour: number,
 ): WorkflowState {
   const task = state.tasks.find(
-    (item) => item.id === taskId && item.status === "active",
+    (item) => item.id === taskId && needsPlacement(state, item, new Date()),
   );
   if (!task || hour < 8 || hour > 18) {
     return state;
@@ -211,7 +212,7 @@ export function createLocalProposalFromTask(
   },
 ): WorkflowState {
   const task = state.tasks.find(
-    (item) => item.id === taskId && item.status === "active",
+    (item) => item.id === taskId && needsPlacement(state, item, new Date()),
   );
   if (!task || !hasLaunchSequenceStep(task.first_tiny_step)) {
     return state;

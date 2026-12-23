@@ -245,6 +245,7 @@ interface StartVMOptions {
 function deriveFirstMove(
   state: WorkflowState,
   blocks: ScheduleBlockVM[],
+  now: Date,
   selectedAreaId?: string | null,
 ): FirstMoveVM | null {
   const nowBlock = findBlockByState(blocks, "now");
@@ -271,7 +272,7 @@ function deriveFirstMove(
     };
   }
 
-  const oldest = oldestActiveTask(state, selectedAreaId);
+  const oldest = oldestActiveTask(state, now, selectedAreaId);
   if (oldest) {
     return {
       title: oldest.title,
@@ -313,9 +314,10 @@ function activeTaskToFocusItem(
 function buildFocusItems(
   state: WorkflowState,
   firstMove: FirstMoveVM | null,
+  now: Date,
   selectedAreaId?: string | null,
 ): FocusItemVM[] {
-  const remainingTasks = orderedActiveTasks(state, selectedAreaId).filter(
+  const remainingTasks = orderedActiveTasks(state, now, selectedAreaId).filter(
     (task) => task.id !== firstMove?.taskId,
   );
   const remainingItems = remainingTasks.map((task) =>
@@ -728,7 +730,7 @@ export function buildStartVM(
   const blocks = buildTodayBlocks(state, now);
   const waitingOn = buildWaitingOn(state, now);
   const areas = buildAreaHealth(state, now, waitingOn);
-  const firstMove = deriveFirstMove(state, blocks, selectedAreaId);
+  const firstMove = deriveFirstMove(state, blocks, now, selectedAreaId);
 
   // #1026: scoped like the triage sheet this count opens, so "N thoughts
   // waiting" and the rows behind "Decide now" can never disagree.
@@ -746,7 +748,7 @@ export function buildStartVM(
     : deriveFreeHoursFromBlocks(state.calendarBlocks, now);
   const focusBudget = computeDailyFocusBudget({ freeHours });
   const focusDegraded = freeHours === null;
-  const allFocusItems = buildFocusItems(state, firstMove, selectedAreaId);
+  const allFocusItems = buildFocusItems(state, firstMove, now, selectedAreaId);
   const { focus: focusItems, deferred: deferredItems } = splitByFocusBudget(
     allFocusItems,
     focusBudget,

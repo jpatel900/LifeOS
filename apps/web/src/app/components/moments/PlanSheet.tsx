@@ -424,15 +424,17 @@ export function PlanSheet({
   const taskToPlace = toPlace.find((task) => task.id === taskIdToPlace) ?? null;
 
   const placements: PlanRailPlacement[] = vm.planned;
+  const openHour = firstOpenHour(placements, now);
   const rail = useMemo(
     () =>
       buildPlanRail({
+        now,
         placements,
         proposalHours: vm.proposals.map((item) => item.hour),
         taskToPlace,
         candidateCount: toPlace.length,
       }),
-    [placements, vm.proposals, taskToPlace, toPlace.length],
+    [now, placements, vm.proposals, taskToPlace, toPlace.length],
   );
 
   const collapsedCount = rail.filter(
@@ -619,13 +621,14 @@ export function PlanSheet({
   }
 
   function draftBlock(taskId: string) {
+    if (openHour === null) return;
     const task = state.tasks.find((item) => item.id === taskId);
     const baseMinutes =
       task?.estimated_minutes_high ?? task?.estimated_minutes_low ?? 45;
     const minutes =
       appliedDurationForArea(task?.area_id ?? null, baseMinutes) ?? baseMinutes;
     const start = new Date(now);
-    start.setHours(firstOpenHour(placements), 0, 0, 0);
+    start.setHours(openHour, 0, 0, 0);
     const end = new Date(start.getTime() + minutes * 60 * 1000);
     createLocalProposalForTask({
       taskId,
@@ -679,7 +682,11 @@ export function PlanSheet({
               two lines. The rows still carry the title in their aria-label, so
               a screen reader hears which task each hour would take without the
               eye having to read it over and over. */}
-          {taskToPlace && hasFirstMove(taskToPlace) ? (
+          {openHour === null ? (
+            <p className="text-sm text-muted-foreground">
+              No open hours left today.
+            </p>
+          ) : taskToPlace && hasFirstMove(taskToPlace) ? (
             <p
               className="text-sm text-muted-foreground"
               data-testid="plan-sheet-placing"
@@ -700,6 +707,7 @@ export function PlanSheet({
                   key={row.hour}
                   type="button"
                   data-testid={`plan-sheet-hour-${row.hour}`}
+                  disabled={row.action.kind === "ended"}
                   // The visible row is short; the accessible name still says
                   // which task this hour would take.
                   aria-label={
@@ -734,7 +742,9 @@ export function PlanSheet({
                   className={cn(
                     HIT_TARGET_ROW,
                     "grid-cols-[52px_1fr] items-center gap-2 rounded-[var(--surface-radius-sm)] border p-3 text-left",
-                    collapsed ? "hidden lg:grid" : "grid",
+                    collapsed || row.action.kind === "ended"
+                      ? "hidden lg:grid"
+                      : "grid",
                     row.placement
                       ? "border-primary/60 bg-primary/10"
                       : row.action.kind === "place"
@@ -867,7 +877,9 @@ export function PlanSheet({
               type="button"
               size="sm"
               variant="outline"
-              disabled={!taskToPlace || !hasFirstMove(taskToPlace)}
+              disabled={
+                openHour === null || !taskToPlace || !hasFirstMove(taskToPlace)
+              }
               onClick={() =>
                 taskToPlace && hasFirstMove(taskToPlace)
                   ? draftBlock(taskToPlace.id)

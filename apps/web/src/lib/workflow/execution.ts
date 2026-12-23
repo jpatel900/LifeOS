@@ -1,3 +1,4 @@
+import { isSameCalendarDay } from "./planStatus";
 import type { Phase2MockExecutionSession } from "../types";
 import {
   WIP_ENFORCEMENT_LIMIT,
@@ -117,6 +118,7 @@ export function startExecutionSession(
     state.calendarBlocks.find(
       (item) =>
         item.task_id === taskId &&
+        isSameCalendarDay(item.start_at, new Date()) &&
         ["scheduled", "running"].includes(item.status),
     ) ?? null;
   const session: Phase2MockExecutionSession = {

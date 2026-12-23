@@ -1,4 +1,5 @@
 import type { WorkflowState } from "@/lib/workflow";
+import { needsPlacement } from "@/lib/workflow/planStatus";
 import { localIsoDate } from "@/lib/review/dayClose";
 import type {
   Phase2MockArea,
@@ -163,18 +164,17 @@ export function findRawBlock(
  */
 export function orderedActiveTasks(
   state: WorkflowState,
+  now: Date,
   selectedAreaId?: string | null,
 ): Phase2MockTask[] {
+  const available = state.tasks.filter((task) =>
+    needsPlacement(state, task, now),
+  );
   const scoped = selectedAreaId
-    ? state.tasks.filter(
-        (task) => task.status === "active" && task.area_id === selectedAreaId,
-      )
+    ? available.filter((task) => task.area_id === selectedAreaId)
     : [];
 
-  const pool =
-    scoped.length > 0
-      ? scoped
-      : state.tasks.filter((task) => task.status === "active");
+  const pool = scoped.length > 0 ? scoped : available;
 
   return [...pool].sort(
     (a, b) =>
@@ -184,9 +184,10 @@ export function orderedActiveTasks(
 
 export function oldestActiveTask(
   state: WorkflowState,
+  now: Date,
   selectedAreaId?: string | null,
 ): Phase2MockTask | null {
-  return orderedActiveTasks(state, selectedAreaId)[0] ?? null;
+  return orderedActiveTasks(state, now, selectedAreaId)[0] ?? null;
 }
 
 export interface NowOption {
