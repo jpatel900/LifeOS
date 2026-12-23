@@ -701,11 +701,26 @@ describe("buildFlowVM", () => {
 
   it("surfaces drift with 0 minutes when the latest session is stuck/missed/distracted", () => {
     const state = stateWith({
-      executionSessions: [makeSession({ id: "s1", status: "stuck" })],
+      executionSessions: [
+        makeSession({
+          id: "s1",
+          status: "stuck",
+          created_at: NOW.toISOString(),
+        }),
+      ],
     });
 
     const vm = buildFlowVM(state, { now: NOW });
     expect(vm.drift).toEqual({ minutes: 0, reason: "stuck" });
+  });
+
+  it("drops a stale drift warning at the next local day", () => {
+    const state = stateWith({
+      executionSessions: [
+        makeSession({ id: "s1", status: "stuck", created_at: daysBefore(1) }),
+      ],
+    });
+    expect(buildFlowVM(state, { now: NOW }).drift).toBeNull();
   });
 
   it("has no drift when the latest session is healthy", () => {
