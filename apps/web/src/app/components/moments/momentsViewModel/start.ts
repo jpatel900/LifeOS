@@ -1,3 +1,4 @@
+import { taskMinutes } from "@/lib/planning/taskMinutes";
 import type { WorkflowState } from "@/lib/workflow";
 import type {
   Phase2MockArea,
@@ -213,6 +214,7 @@ export interface StartVM {
 
 interface StartVMOptions {
   now: Date;
+  sessionMinutes?: number;
   /** Suggestions passed over during this visit. Never changes the schedule. */
   skippedTaskIds?: ReadonlySet<string | null>;
   selectedAreaId?: string | null;
@@ -248,6 +250,7 @@ function deriveFirstMove(
   state: WorkflowState,
   blocks: ScheduleBlockVM[],
   now: Date,
+  sessionMinutes?: number,
   selectedAreaId?: string | null,
 ): FirstMoveVM | null {
   const nowBlock = findBlockByState(blocks, "now");
@@ -257,7 +260,9 @@ function deriveFirstMove(
       title: nowBlock.title,
       why: "Scheduled now",
       areaLabel: nowBlock.meta,
-      estMinutes: raw ? minutesBetween(raw.start_at, raw.end_at) : 25,
+      estMinutes: raw
+        ? minutesBetween(raw.start_at, raw.end_at)
+        : taskMinutes(undefined, sessionMinutes),
       taskId: raw?.task_id ?? null,
     };
   }
@@ -269,7 +274,9 @@ function deriveFirstMove(
       title: upcomingBlock.title,
       why: "Next on your schedule",
       areaLabel: upcomingBlock.meta,
-      estMinutes: raw ? minutesBetween(raw.start_at, raw.end_at) : 25,
+      estMinutes: raw
+        ? minutesBetween(raw.start_at, raw.end_at)
+        : taskMinutes(undefined, sessionMinutes),
       taskId: raw?.task_id ?? null,
     };
   }
@@ -280,7 +287,7 @@ function deriveFirstMove(
       title: oldest.title,
       why: "Oldest active commitment",
       areaLabel: areaName(state.areas, oldest.area_id),
-      estMinutes: 25,
+      estMinutes: taskMinutes(oldest, sessionMinutes),
       taskId: oldest.id,
     };
   }
@@ -291,12 +298,13 @@ function deriveFirstMove(
 function activeTaskToFocusItem(
   task: Phase2MockTask,
   areas: Phase2MockArea[],
+  sessionMinutes?: number,
 ): FocusItemVM {
   return {
     title: task.title,
     why: "Oldest active commitment",
     areaLabel: areaName(areas, task.area_id),
-    estMinutes: 25,
+    estMinutes: taskMinutes(task, sessionMinutes),
     taskId: task.id,
   };
 }
@@ -317,13 +325,14 @@ function buildFocusItems(
   state: WorkflowState,
   firstMove: FirstMoveVM | null,
   now: Date,
+  sessionMinutes?: number,
   selectedAreaId?: string | null,
 ): FocusItemVM[] {
   const remainingTasks = orderedActiveTasks(state, now, selectedAreaId).filter(
     (task) => task.id !== firstMove?.taskId,
   );
   const remainingItems = remainingTasks.map((task) =>
-    activeTaskToFocusItem(task, state.areas),
+    activeTaskToFocusItem(task, state.areas, sessionMinutes),
   );
 
   return firstMove ? [firstMove, ...remainingItems] : remainingItems;
@@ -758,6 +767,7 @@ export function buildStartVM(
     suggestions,
     candidateBlocks,
     now,
+    options.sessionMinutes,
     selectedAreaId,
   );
 
@@ -781,6 +791,7 @@ export function buildStartVM(
     suggestions,
     firstMove,
     now,
+    options.sessionMinutes,
     selectedAreaId,
   );
   const { focus: focusItems, deferred: deferredItems } = splitByFocusBudget(

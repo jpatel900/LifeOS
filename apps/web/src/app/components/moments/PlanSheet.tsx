@@ -22,7 +22,8 @@ import { GoogleCalendarApprovalBridge } from "../GoogleCalendarApprovalBridge";
 // Reused, not re-derived: the same hour label, the same estimate fallback and
 // the same proposal-length maths the legacy Plan screen uses, so the ported
 // surface can never round or name a time differently from the one it replaces.
-import { estimate, formatHour, proposalMinutes } from "../cockpit/shared";
+import { formatHour, proposalMinutes } from "../cockpit/shared";
+import { deviceTaskMinutes } from "@/lib/planning/taskMinutes";
 import { formatClock } from "./formatTime";
 import { MomentSheet } from "./MomentSheet";
 import { ScheduleList } from "./ScheduleList";
@@ -623,8 +624,7 @@ export function PlanSheet({
   function draftBlock(taskId: string) {
     if (openHour === null) return;
     const task = state.tasks.find((item) => item.id === taskId);
-    const baseMinutes =
-      task?.estimated_minutes_high ?? task?.estimated_minutes_low ?? 45;
+    const baseMinutes = deviceTaskMinutes(task);
     const minutes =
       appliedDurationForArea(task?.area_id ?? null, baseMinutes) ?? baseMinutes;
     const start = new Date(now);
@@ -851,7 +851,7 @@ export function PlanSheet({
                       {task.title}
                     </span>
                     <span className="text-xs text-muted-foreground">
-                      about {estimate(task)} minutes
+                      about {deviceTaskMinutes(task)} minutes
                       {hasFirstMove(task)
                         ? ""
                         : " · needs a first move before it can go on the rail"}
@@ -896,7 +896,7 @@ export function PlanSheet({
               {vm.proposals.map(({ allDayContexts, proposal, task, hour }) => {
                 const recal = recalibrationForProposal(
                   proposal.area_id,
-                  estimate(task),
+                  deviceTaskMinutes(task),
                 );
                 return (
                   <li

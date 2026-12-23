@@ -65,9 +65,9 @@ import { createSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { useOnboardingRitual } from "./useOnboardingRitual";
 import {
   hasStagedOnboardingOutcomeToast,
-  readDayShapePreferences,
   readAndClearOnboardingOutcomeToast,
 } from "@/lib/onboarding/onboarding";
+import { deviceTaskMinutes } from "@/lib/planning/taskMinutes";
 import { buildPipelineCounts } from "./pipelineCounts";
 import { TriageSheet } from "./TriageSheet";
 import { PlanSheet } from "./PlanSheet";
@@ -146,7 +146,6 @@ const TOAST_DURATION_MS = 2500;
 // (6s) than a plain acknowledgement (2.5s) — the extra time is the reading
 // + decision budget for the one thing a mistake is worth reversing.
 const TOAST_WITH_ACTION_DURATION_MS = 6000;
-const DEFAULT_FOCUS_MINUTES = 25;
 
 /** SP-6: the toast slot's action — a real, focusable (never auto-focused) Undo button. */
 export type { ToastAction };
@@ -703,9 +702,16 @@ function TodayMomentsContent({
   const [skippedTaskIds, setSkippedTaskIds] = useState<
     ReadonlySet<string | null>
   >(() => new Set());
+  const [fallbackFocusMinutes] = useState(() => deviceTaskMinutes());
   const startVM = useMemo(
-    () => buildStartVM(state, { now, selectedAreaId, skippedTaskIds }),
-    [state, now, selectedAreaId, skippedTaskIds],
+    () =>
+      buildStartVM(state, {
+        now,
+        selectedAreaId,
+        skippedTaskIds,
+        sessionMinutes: fallbackFocusMinutes,
+      }),
+    [state, now, selectedAreaId, skippedTaskIds, fallbackFocusMinutes],
   );
   const flowVM = useMemo(() => buildFlowVM(state, { now }), [state, now]);
   // Audit P0#4: the two day-close tiers are inputs to the Close view model,
@@ -1136,14 +1142,6 @@ function TodayMomentsContent({
   );
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // #581 (onboarding step 2): the day-shape preference, when the user has
-  // saved one, feeds the default focus-session length used whenever a move
-  // has no estimate of its own. No saved preference -> the pre-existing
-  // 25-minute default, unchanged. Read once at mount (localStorage).
-  const [fallbackFocusMinutes] = useState(
-    () => readDayShapePreferences()?.sessionMinutes ?? DEFAULT_FOCUS_MINUTES,
-  );
 
   const pipelineCounts = useMemo(
     () => buildPipelineCounts(state, selectedAreaId, { now }),
@@ -2314,6 +2312,7 @@ function TodayMomentsContent({
                     now,
                     selectedAreaId,
                     skippedTaskIds: skipped,
+                    sessionMinutes: fallbackFocusMinutes,
                   });
                   if (!next.firstMove) {
                     showToast("No other task is ready right now.");

@@ -1,3 +1,4 @@
+import { deviceTaskMinutes } from "../planning/taskMinutes";
 import type {
   CaptureItem,
   ParseCaptureResponse,
@@ -171,7 +172,9 @@ export function buildParsedWorkflowResult(
   const timeBlockProposalDrafts: Phase2TimeBlockProposalDraft[] =
     taskDrafts.map((taskDraft) => {
       const proposedStart = new Date(Date.now() + 60 * 60 * 1000);
-      const proposedEnd = new Date(proposedStart.getTime() + 45 * 60 * 1000);
+      const proposedEnd = new Date(
+        proposedStart.getTime() + deviceTaskMinutes(taskDraft) * 60 * 1000,
+      );
       return {
         id: makeId("proposal-draft"),
         user_id: input.capture.user_id,

@@ -1,11 +1,11 @@
+import { deviceTaskMinutes } from "./taskMinutes";
 import type { Task, TimeBlockProposal } from "@lifeos/schemas";
 import type { DataProvider } from "@/lib/data/workflow";
 import { savedViaLabel } from "@/lib/statusVocabulary";
 
 export function nextLocalSlot(task: Task) {
   const start = new Date(Date.now() + 60 * 60 * 1000);
-  const minutes =
-    task.estimated_minutes_high ?? task.estimated_minutes_low ?? 45;
+  const minutes = deviceTaskMinutes(task);
   const end = new Date(start.getTime() + minutes * 60 * 1000);
 
   return {

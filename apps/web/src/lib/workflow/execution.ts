@@ -1,3 +1,4 @@
+import { deviceTaskMinutes } from "../planning/taskMinutes";
 import { isSameCalendarDay } from "./planStatus";
 import type { Phase2MockExecutionSession } from "../types";
 import {
@@ -127,7 +128,7 @@ export function startExecutionSession(
     area_id: task.area_id ?? "area-main-job",
     task_id: task.id,
     calendar_block_id: block?.id ?? null,
-    planned_minutes: task.estimated_minutes_high,
+    planned_minutes: deviceTaskMinutes(task),
     actual_minutes: null,
     paused_minutes: 0,
     distraction_minutes: 0,

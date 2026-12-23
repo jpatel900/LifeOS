@@ -412,7 +412,7 @@ describe("buildStartVM — firstMove precedence", () => {
       title: "Oldest",
       why: "Oldest active commitment",
       taskId: "t-oldest",
-      estMinutes: 25,
+      estMinutes: 45,
     });
   });
 
