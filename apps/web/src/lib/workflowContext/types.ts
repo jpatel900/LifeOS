@@ -252,7 +252,7 @@ export interface WorkflowContextValue {
   rejectPersonLink: (draftId: string, mentionIndex: number) => void;
   splitTaskDraft: (draftId: string, titles: [string, string]) => void;
   mergeTaskDrafts: (primaryDraftId: string, secondaryDraftId: string) => void;
-  acceptLocalProposal: (proposalId: string) => void;
+  acceptLocalProposal: (proposalId: string) => boolean;
   rejectLocalProposal: (proposalId: string) => void;
   editLocalProposal: (
     proposalId: string,
@@ -267,7 +267,7 @@ export interface WorkflowContextValue {
     proposedEnd: string;
     rationale: string;
   }) => void;
-  planTaskAtHour: (taskId: string, hour: number) => void;
+  planTaskAtHour: (taskId: string, hour: number) => boolean;
   updateTaskFirstTinyStep: (taskId: string, firstTinyStep: string) => void;
   unplanTask: (blockId: string) => void;
   startTaskSession: (taskId: string) => void;

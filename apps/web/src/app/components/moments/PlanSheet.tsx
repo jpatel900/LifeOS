@@ -804,8 +804,7 @@ export function PlanSheet({
                   size="sm"
                   disabled={!task.first_tiny_step?.trim()}
                   onClick={() => {
-                    acceptLocalProposal(proposal.id);
-                    onToast?.("Put on the rail");
+                    if (acceptLocalProposal(proposal.id)) onToast?.("Put on the rail");
                   }}
                   className={cn(HIT_TARGET_MIN, "touch-manipulation")}
                   data-testid={`plan-sheet-proposal-accept-${proposal.id}`}
@@ -918,7 +917,7 @@ export function PlanSheet({
                         onToast?.("Taken off the rail");
                         return;
                       case "place":
-                        planTaskAtHour(row.action.taskId, row.hour);
+                        if (!planTaskAtHour(row.action.taskId, row.hour)) return;
                         setSelectedTaskId(null);
                         onToast?.("Put on the rail");
                         return;

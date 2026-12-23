@@ -3300,6 +3300,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           markPersistedSaveFailure(error);
         });
     }
+    return Boolean(localBlock);
   }
 
   function startTaskSessionWithPersistence(taskId: string) {
@@ -3899,6 +3900,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             markPersistedSaveFailure(error);
           });
       }
+      return Boolean(localBlock);
     },
     rejectLocalProposal: (proposalId) => {
       const previous = stateRef.current;
