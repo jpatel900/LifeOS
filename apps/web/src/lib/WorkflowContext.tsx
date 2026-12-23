@@ -49,6 +49,7 @@ import type { SessionSaveResult } from "./workflowContext/persistenceSync";
 import {
   ACCOUNT_UNREACHABLE_NOW,
   DEVICE_STORAGE_BLOCKED,
+  FIRST_MOVE_IN_THIS_TAB,
   SIGNED_OUT_SAVING_ON_THIS_DEVICE,
   SOME_WORK_ON_THIS_DEVICE,
   savedOnThisDeviceAndSendingBanner,
@@ -3980,7 +3981,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       applyWorkflowState(next, { deviceOnly: true });
 
       if (next !== previous) {
-        markLocalOnly(savedOnThisDeviceBanner("Your first move"));
+        markLocalOnly(FIRST_MOVE_IN_THIS_TAB);
       }
     },
     unplanTask: (blockId) => {

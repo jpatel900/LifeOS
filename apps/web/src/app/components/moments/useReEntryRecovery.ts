@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo } from "react";
+import { FIRST_MOVE_IN_THIS_TAB } from "@/lib/statusVocabulary";
 import type { WorkflowState } from "@/lib/workflow";
 import { hasLaunchSequenceStep } from "@/lib/workflow/shared";
 import type { RecoveryCandidate } from "./ReEntryRitual";
@@ -89,7 +90,7 @@ export function useReEntryRecovery(input: {
     });
     input.setMoment("start");
     input.showToast(
-      "Welcome back — first move queued on this device",
+      FIRST_MOVE_IN_THIS_TAB,
       task.status === "backlog"
         ? { label: "Undo", run: () => input.deferTask(taskId) }
         : undefined,

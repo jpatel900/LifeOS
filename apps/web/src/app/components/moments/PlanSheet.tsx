@@ -1,6 +1,9 @@
 "use client";
 
-import { GOOGLE_BACKED_BLOCK_CHANGE_REFUSED } from "@/lib/statusVocabulary";
+import {
+  FIRST_MOVE_IN_THIS_TAB,
+  GOOGLE_BACKED_BLOCK_CHANGE_REFUSED,
+} from "@/lib/statusVocabulary";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, Ref } from "react";
 import type { Task } from "@lifeos/schemas";
@@ -478,7 +481,7 @@ export function PlanSheet({
     if (!value) return;
     updateTaskFirstTinyStep(taskId, value);
     setFirstMoveDrafts((current) => ({ ...current, [key]: "" }));
-    onToast?.("First move saved");
+    onToast?.(FIRST_MOVE_IN_THIS_TAB);
   }
 
   // Issue #984 — accepted-backlog task editor. Same stable-key discipline as

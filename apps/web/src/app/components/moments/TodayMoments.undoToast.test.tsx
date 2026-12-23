@@ -274,7 +274,7 @@ describe("TodayMoments — SP-6 undo over confirm", () => {
       "active",
     );
     expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
-      "Welcome back — first move queued",
+      "First move set for this tab",
     );
 
     const undoButton = screen.getByTestId("today-moments-toast-undo");
