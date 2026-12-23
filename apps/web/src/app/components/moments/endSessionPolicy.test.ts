@@ -269,6 +269,32 @@ describe("runEndSessionPolicy", () => {
     expect(deps.markSession).toHaveBeenCalledWith("skipped", 25, null);
   });
 
+  it("allows Partial at the cap with the generated definition of done", async () => {
+    const deps = dependencies();
+    const result = await runEndSessionPolicy(
+      {
+        outcome: "partial",
+        actualMinutes: 25,
+        note: "Outline started",
+        capReached: true,
+        task: {
+          id: "task-1",
+          definitionOfDone:
+            "Complete the first useful move and note the outcome.",
+          taskType: null,
+        },
+      },
+      deps,
+    );
+    expect(result.status).toBe("closed");
+    expect(deps.prompt).not.toHaveBeenCalled();
+    expect(deps.markSession).toHaveBeenCalledWith(
+      "partial",
+      25,
+      "Outline started",
+    );
+  });
+
   it("composes decision metadata after the user's note", async () => {
     const deps = dependencies(["Choose vendor B"]);
 

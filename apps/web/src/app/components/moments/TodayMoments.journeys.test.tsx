@@ -110,12 +110,21 @@ describe("TodayMoments — moment-switching journeys", () => {
       expect(screen.getByTestId("first-move-card")).toBeInTheDocument();
     });
 
+    const startedAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(startedAt);
     fireEvent.click(screen.getByTestId("first-move-start"));
 
     expect(screen.getByTestId("flow-moment")).toBeInTheDocument();
     expect(screen.getByTestId("current-block-hero")).toBeInTheDocument();
     expect(screen.getByTestId("current-block-hero-time")).toHaveTextContent(
       /\d+:\d{2}/,
+    );
+
+    // A suspended tab can advance the clock without receiving interval ticks.
+    clock.mockReturnValue(startedAt + 26 * 60_000);
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(screen.getByTestId("current-block-hero-time")).toHaveTextContent(
+      /^0:00$/,
     );
 
     restoreFetch();
@@ -163,7 +172,13 @@ describe("TodayMoments — moment-switching journeys", () => {
     // forever. Same remedy #737-A slice 2 applied to the close-day toast:
     // fake only the timers this test's subject uses.
     vi.useFakeTimers({
-      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+      toFake: [
+        "Date",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+      ],
     });
     const restoreFetch = stubParseCaptureFetch();
     vi.spyOn(window, "prompt")

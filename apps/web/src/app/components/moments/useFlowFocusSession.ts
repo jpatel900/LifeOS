@@ -58,6 +58,16 @@ export interface FlowSessionState {
   total: number;
 }
 
+interface TimedSession extends FlowSessionState {
+  endsAt: number | null;
+}
+
+function secondsRemaining(session: TimedSession, time: number): number {
+  return session.endsAt === null
+    ? session.remaining
+    : Math.max(0, Math.ceil((session.endsAt - time) / 1000));
+}
+
 interface UseFlowFocusSessionOptions {
   state: WorkflowState;
   /**
@@ -159,7 +169,8 @@ export function useFlowFocusSession({
 }: UseFlowFocusSessionOptions) {
   // Interim local session state — replaced by useFocusSession when packet
   // P0 extracts it from LifeOSCockpit.
-  const [session, setSession] = useState<FlowSessionState>({
+  const [session, setSession] = useState<TimedSession>({
+    endsAt: null,
     activeTaskId: null,
     running: false,
     remaining: 0,
@@ -193,7 +204,12 @@ export function useFlowFocusSession({
   useEffect(() => {
     const restored = readRunningSession();
     if (restored) {
-      setSession(restored);
+      const running = restored.running && restored.remaining > 0;
+      setSession({
+        ...restored,
+        running,
+        endsAt: running ? Date.now() + restored.remaining * 1000 : null,
+      });
     }
     setHydrated(true);
     // Read the LIVE address bar, not the `deepLink` prop: a remount after a
@@ -363,16 +379,28 @@ export function useFlowFocusSession({
 
   useEffect(() => {
     if (!session.running) return undefined;
-    const id = setInterval(() => {
+    function refresh() {
+      const time = Date.now();
       setSession((current) => {
         if (!current.running) return current;
-        if (current.remaining <= 0) {
-          return { ...current, running: false, remaining: 0 };
-        }
-        return { ...current, remaining: current.remaining - 1 };
+        const remaining = secondsRemaining(current, time);
+        if (remaining === current.remaining && remaining > 0) return current;
+        return {
+          ...current,
+          remaining,
+          running: remaining > 0,
+          endsAt: remaining ? current.endsAt : null,
+        };
       });
-    }, 1000);
-    return () => clearInterval(id);
+    }
+    const id = setInterval(refresh, 1000);
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
+    };
   }, [session.running]);
 
   // #687 C2 F2 round 2: which session a save belongs to. A save can still be
@@ -384,6 +412,7 @@ export function useFlowFocusSession({
     (taskId: string | null, minutes: number) => {
       sessionGenerationRef.current += 1;
       setSession({
+        endsAt: Date.now() + minutes * 60_000,
         activeTaskId: taskId,
         running: true,
         remaining: minutes * 60,
@@ -549,6 +578,7 @@ export function useFlowFocusSession({
       // session the user is in now.
       if (sessionGenerationRef.current === generation) {
         setSession({
+          endsAt: null,
           activeTaskId: null,
           running: false,
           remaining: 0,
@@ -575,13 +605,28 @@ export function useFlowFocusSession({
   );
 
   const pauseFocus = useCallback(() => {
-    setSession((current) => ({ ...current, running: !current.running }));
+    const time = Date.now();
+    setSession((current) => {
+      const remaining = secondsRemaining(current, time);
+      const running = !current.running && remaining > 0;
+      return {
+        ...current,
+        remaining,
+        running,
+        endsAt: running ? time + remaining * 1000 : null,
+      };
+    });
   }, []);
 
   const extendFocus = useCallback((minutes: number) => {
+    const time = Date.now();
     setSession((current) => ({
       ...current,
-      remaining: current.remaining + minutes * 60,
+      remaining: secondsRemaining(current, time) + minutes * 60,
+      endsAt:
+        current.endsAt === null
+          ? null
+          : Math.max(time, current.endsAt) + minutes * 60_000,
       total: current.total + minutes * 60,
     }));
   }, []);

@@ -94,8 +94,14 @@ export async function runEndSessionPolicy(
   input: EndSessionPolicyInput,
   dependencies: EndSessionPolicyDependencies,
 ): Promise<EndSessionResult> {
+  const definition = input.task?.definitionOfDone?.trim();
+  // CreateTaskInputSchema supplies this placeholder when no criterion was
+  // given. Partial progress does not claim that the criterion was met.
+  const partialWithDefault =
+    input.outcome === "partial" &&
+    definition === "Complete the first useful move and note the outcome.";
   const capGateApplies =
-    input.capReached && Boolean(input.task?.definitionOfDone?.trim());
+    input.capReached && Boolean(definition) && !partialWithDefault;
 
   if (capGateApplies && input.task) {
     const choice = normalized(
