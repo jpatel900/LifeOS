@@ -251,7 +251,7 @@ export function buildCockpitViewModel(
   );
   // C2-S3 / FINDING 5: one definition, shared with every review surface.
   // The count a surface prints and the list it renders are the same array.
-  const reviewQueue = selectNeedsDecision(state, areaId);
+  const reviewQueue = selectNeedsDecision(state, areaId, now);
   const globalPlannedBlocks = state.calendarBlocks.filter(
     (block) => ["scheduled", "running"].includes(block.status) && block.task_id,
   );

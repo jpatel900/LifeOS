@@ -4,6 +4,7 @@ import type {
   Phase2MockTask,
 } from "@/lib/types";
 import type { WorkflowState } from "./shared";
+import { needsPlacement } from "./planStatus";
 
 /**
  * Final UX Loop C2-S3 — one definition of "this still needs a decision".
@@ -35,7 +36,7 @@ import type { WorkflowState } from "./shared";
  *   `stopped`, `distracted`, `partial`, `skipped`), or
  * - a calendar block the day went past (`missed`), or
  * - a task the user marked `blocked`, or
- * - a `active` (do-today) task, or
+ * - an active task or a scheduled task that needs placing again, or
  * - a `backlog` task.
  *
  * Deduped by task id, first reason wins — so one task that both missed a block
@@ -43,7 +44,7 @@ import type { WorkflowState } from "./shared";
  *
  * ## What it deliberately does NOT cover, and why the label matters
  *
- * A `scheduled` task is open work and is **not** here: it has an hour, so
+ * A scheduled task with a current or future placement already has an hour, so
  * there is nothing to decide about it on a review surface. That is correct,
  * and it is why no surface may head this list with words claiming to cover
  * everything still open (the "carry over" half of FINDING 5). A count that
@@ -92,6 +93,7 @@ function dedupeByTask(items: ReviewQueueItem[]): ReviewQueueItem[] {
 export function selectNeedsDecision(
   state: WorkflowState,
   areaId: string | null,
+  now = new Date(),
 ): ReviewQueueItem[] {
   if (!areaId) return [];
 
@@ -152,7 +154,12 @@ export function selectNeedsDecision(
     }));
 
   const fromDoToday = state.tasks
-    .filter((task) => task.area_id === areaId && task.status === "active")
+    .filter(
+      (task) =>
+        task.area_id === areaId &&
+        (task.status === "active" ||
+          (task.status === "scheduled" && needsPlacement(state, task, now))),
+    )
     .map((task) => ({
       task,
       block: null,
@@ -274,7 +281,7 @@ export function hasPlanToCompare(session: Phase2MockExecutionSession): boolean {
  * The headline that heads that list, in words the list can back.
  *
  * Never "carry over": see the module note above — that phrasing claims every
- * still-open item, and a `scheduled` task is still open and not in this list.
+ * still-open item, including tasks that already have an hour today or later.
  *
  * It names its SET, not just its size, and that is load-bearing. The moments
  * Pipeline rail's **Review** node counts a different thing on purpose —

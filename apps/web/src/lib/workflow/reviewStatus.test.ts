@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildCockpitViewModel } from "@/lib/cockpit/viewModel";
+import { deferTask, dropTask } from "./review";
 import {
   acceptLatestDraft,
   backlogLatestDraft,
@@ -98,13 +99,31 @@ describe("what needs a decision has one answer (C2-S3)", () => {
     },
   );
 
-  it("a scheduled task is open work and is deliberately not a decision", () => {
+  it("a scheduled task with an hour today is already placed", () => {
     const state = inventorySeedState();
     const scheduled = state.tasks.filter((task) => task.status === "scheduled");
     expect(scheduled).toHaveLength(1);
 
     const items = selectNeedsDecision(state, GOLDEN_AREA_ID);
     expect(items.map((item) => item.task.id)).not.toContain(scheduled[0].id);
+  });
+
+  it("returns yesterday's scheduled task to Review for Put off or Drop", () => {
+    const state = inventorySeedState();
+    const task = state.tasks.find((item) => item.status === "scheduled")!;
+    const block = state.calendarBlocks.find((item) => item.task_id === task.id)!;
+    const tomorrow = new Date(block.start_at);
+    tomorrow.setHours(24, 0, 0, 0);
+    const reason = (next: typeof state, now = tomorrow) =>
+      buildCockpitViewModel(next, GOLDEN_AREA_ID, true, { now }).reviewQueue
+        .find((item) => item.task.id === task.id)?.reason;
+    expect(reason(state, new Date(tomorrow.getTime() - 1))).toBeUndefined();
+    expect(reason(state)).toBe("open");
+    const deferred = deferTask(state, task.id);
+    expect(reason(deferred)).toBe("backlog");
+    const dropped = dropTask(state, task.id);
+    expect(dropped.tasks.find((item) => item.id === task.id)?.status).toBe("dropped");
+    expect(reason(dropped)).toBeUndefined();
   });
 
   it("the headline never claims a coverage the list does not have", () => {
