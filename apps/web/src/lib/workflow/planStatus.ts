@@ -41,6 +41,12 @@ export function needsPlacement(
   now: Date,
 ): boolean {
   if (task.status !== "active" && task.status !== "scheduled") return false;
+  if (
+    state.executionSessions.some(
+      (session) => session.task_id === task.id && session.status === "running",
+    )
+  )
+    return false;
   const midnight = new Date(now);
   midnight.setHours(0, 0, 0, 0);
   return !state.calendarBlocks.some(

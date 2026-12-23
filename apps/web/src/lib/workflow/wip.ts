@@ -24,7 +24,6 @@ export function getWipSlotHolders(state: WorkflowState): WipSlotHolder[] {
     .filter(
       (task) =>
         ["active", "scheduled"].includes(task.status) ||
-        openBlocksByTask.has(task.id) ||
         state.executionSessions.some(
           (session) =>
             session.task_id === task.id && session.status === "running",
