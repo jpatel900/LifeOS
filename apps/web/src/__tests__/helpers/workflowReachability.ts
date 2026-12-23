@@ -275,8 +275,9 @@ export function buildWorkflowCockpitViewModel(
   state: WorkflowState,
   selectedAreaId: string | null = GOLDEN_AREA_ID,
   dark = true,
+  options: { now?: Date } = {},
 ) {
-  return buildCockpitViewModel(state, selectedAreaId, dark);
+  return buildCockpitViewModel(state, selectedAreaId, dark, options);
 }
 
 export function buildWorkflowTodayCockpitModel(

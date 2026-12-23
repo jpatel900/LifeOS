@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { stubParseCaptureRoute } from "./helpers/mockParseCapture";
 import { pinMomentPreference } from "./helpers/momentPreference";
+import { PLAN_MORNING } from "./helpers/planClock";
 
 /**
  * #737 C1 slice S3 — placed time blocks and accepted triage drafts survive the
@@ -70,12 +71,14 @@ const PLAN_HOUR = 10;
 const PLAN_TASK_TITLE = "Place this block and keep it";
 const DRAFT_TITLE = "Accept this draft and keep it";
 
-test.beforeEach(async ({ page }) => {
+test.use({ timezoneId: "UTC" });
+test.beforeEach(async ({ context, page }) => {
+  await context.clock.setFixedTime(PLAN_MORNING);
   await stubParseCaptureRoute(page);
 });
 
 function baseState() {
-  const nowMs = Date.now();
+  const nowMs = PLAN_MORNING;
   const nowIso = new Date(nowMs).toISOString();
   const daysBefore = (days: number) =>
     new Date(nowMs - days * MS_PER_DAY).toISOString();

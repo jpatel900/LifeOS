@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { pinMomentPreference } from "./helpers/momentPreference";
+import { PLAN_MORNING } from "./helpers/planClock";
 
 /**
  * #737 C1 slice S5 — undoing an unsent write must not be undone by the sync.
@@ -53,6 +54,11 @@ import { pinMomentPreference } from "./helpers/momentPreference";
  */
 
 const STORAGE_KEY = "lifeos.phase2.workflow";
+
+test.use({ timezoneId: "UTC" });
+test.beforeEach(async ({ context }) => {
+  await context.clock.setFixedTime(PLAN_MORNING);
+});
 const JOURNAL_DB = "lifeos-pending-writes";
 const JOURNAL_STORE = "pending";
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -124,7 +130,7 @@ async function readJournal(page: Page): Promise<JournalRecord[]> {
  * it to `scheduled`, so it leaves `vm.today` entirely.)
  */
 function buildSeedState(taskCount: 1 | 2 = 1) {
-  const nowMs = Date.now();
+  const nowMs = PLAN_MORNING;
   const nowIso = new Date(nowMs).toISOString();
   const daysBefore = (days: number) =>
     new Date(nowMs - days * MS_PER_DAY).toISOString();

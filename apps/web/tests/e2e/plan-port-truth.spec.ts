@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { stubParseCaptureRoute } from "./helpers/mockParseCapture";
+import { morningTimeZone } from "./helpers/planClock";
 import { pinMomentPreference } from "./helpers/momentPreference";
 import {
   SEEDED_USERS,
@@ -54,6 +55,12 @@ import {
  */
 
 let env: SupabaseEnv;
+
+test.use({
+  timezoneId: async ({}, use) => {
+    await use(morningTimeZone(new Date()));
+  },
+});
 
 test.beforeAll(() => {
   env = requireSupabaseEnv();

@@ -76,6 +76,7 @@ vi.mock("@/lib/workflowContext/persistenceSync", async (importOriginal) => {
  */
 
 const AREA = GOLDEN_AREA_ID;
+const PLAN_MORNING = new Date("2026-08-03T09:30:00");
 
 /**
  * One do-today task with NO first move (the FINDING 1 state) and one task put
@@ -144,7 +145,7 @@ function renderSheet(
         selectedAreaId={AREA}
         blocks={[]}
         timeDisplay="clock"
-        now={new Date("2026-08-03T09:30:00")}
+        now={PLAN_MORNING}
         onToast={options.onToast}
       />
     </WorkflowProvider>,
@@ -168,12 +169,14 @@ function saveFirstMove() {
 
 describe("PlanSheet — the ported Plan surface", () => {
   beforeEach(() => {
+    vi.setSystemTime(PLAN_MORNING);
     window.sessionStorage.clear();
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "");
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "");
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     window.sessionStorage.clear();
@@ -601,7 +604,7 @@ describe("PlanSheet — the ported Plan surface", () => {
             selectedAreaId={AREA}
             blocks={[]}
             timeDisplay="clock"
-            now={new Date("2026-08-03T09:30:00")}
+            now={PLAN_MORNING}
             onToast={onToast}
           />
         </WorkflowProvider>,
@@ -649,7 +652,7 @@ describe("PlanSheet — the ported Plan surface", () => {
             selectedAreaId={AREA}
             blocks={[]}
             timeDisplay="clock"
-            now={new Date("2026-08-03T09:30:00")}
+            now={PLAN_MORNING}
             onToast={onToast}
           />
         </WorkflowProvider>,
@@ -779,10 +782,7 @@ describe("PlanSheet — the ported Plan surface", () => {
   // `lib/workflow/planStatus.test.ts`'s fixture, so both guards describe one
   // state rather than two lookalikes.
   it("never lists a task the Plan badge has already stopped counting", async () => {
-    // `planLatestActiveTask` stamps the block from the real clock, so "today"
-    // has to be the real today or the same-calendar-day test would compare a
-    // block on one date against a `now` on another.
-    const today = new Date();
+    const today = PLAN_MORNING;
     let state = workflowSeed();
     state = captureWorkflow(state, "One thing, counted once.");
     state = acceptLatestDraft(state);

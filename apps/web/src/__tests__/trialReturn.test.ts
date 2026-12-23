@@ -1,21 +1,24 @@
 import { it, expect } from "vitest";
 import {
-  acceptDraft,
-  createInitialWorkflowState,
-  submitCapture,
   planTaskAtHour,
   createLocalProposalFromTask,
   startExecutionSession,
 } from "@/lib/workflow";
 import { selectTasksToPlace } from "@/lib/workflow/planStatus";
-import { buildCockpitViewModel } from "@/lib/cockpit/viewModel";
+import {
+  acceptLatestDraft,
+  buildWorkflowCockpitViewModel,
+  captureWorkflow,
+  GOLDEN_AREA_ID as areaId,
+  planLatestActiveTask,
+  workflowSeed,
+} from "./helpers/workflowReachability";
 import { buildStartVM } from "@/app/components/moments/momentsViewModel/start";
 import {
   buildPlanRail,
   firstOpenHour,
 } from "@/app/components/moments/planRail";
 
-const areaId = "area-main-job";
 it("does not attach a fresh start to yesterday's hour", () => {
   const state = placed();
   const block = state.calendarBlocks[0];
@@ -43,12 +46,8 @@ it("does not draft a past hour", () => {
   expect(firstOpenHour([], new Date(2026, 11, 24, 12, 10))).toBe(12);
 });
 function placed() {
-  let state = submitCapture(createInitialWorkflowState(), {
-    areaId,
-    rawText: "Write the trial agenda.",
-  });
-  state = acceptDraft(state, state.taskDrafts[0].id);
-  state = planTaskAtHour(state, state.tasks[0].id, 10);
+  const captured = captureWorkflow(workflowSeed(), "Write the trial agenda.");
+  const state = planLatestActiveTask(acceptLatestDraft(captured), 10);
   expect(state.tasks[0].status).toBe("scheduled");
   return state;
 }
@@ -73,7 +72,7 @@ for (const days of [1, 2]) {
     const now = morning(state.calendarBlocks[0].start_at, days);
     expect(selectTasksToPlace(state, areaId, now)).toEqual(state.tasks);
     expect(
-      buildCockpitViewModel(state, areaId, true, { now }).counts.plan,
+      buildWorkflowCockpitViewModel(state, areaId, true, { now }).counts.plan,
     ).toBe(1);
   });
 }
@@ -81,7 +80,7 @@ it("keeps yesterday off today's rail", () => {
   const state = placed();
   const now = morning(state.calendarBlocks[0].start_at, 1);
   expect(
-    buildCockpitViewModel(state, areaId, true, { now }).planned,
+    buildWorkflowCockpitViewModel(state, areaId, true, { now }).planned,
   ).toHaveLength(0);
 });
 it("does not bring back a task with an additional future block", () => {
@@ -98,7 +97,7 @@ it("does not bring back a task with an additional future block", () => {
   expect(selectTasksToPlace(state, areaId, now)).toEqual([]);
   expect(buildStartVM(state, { now }).firstMove).toBeNull();
   expect(
-    buildCockpitViewModel(state, areaId, true, { now }).planned,
+    buildWorkflowCockpitViewModel(state, areaId, true, { now }).planned,
   ).toHaveLength(0);
 });
 it("allows explicit re-placement without destroying yesterday's record", () => {
