@@ -2,6 +2,8 @@ import { expect, it, vi } from "vitest";
 import {
   acceptProposal,
   createLocalProposalFromTask,
+  deferTask,
+  swapWipSlot,
   updateProposal,
 } from "@/lib/workflow";
 import {
@@ -9,6 +11,35 @@ import {
   captureWorkflow,
   workflowSeed,
 } from "./helpers/workflowReachability";
+
+it("does not release a Today slot when the refused proposal expires before a swap", () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-08-03T08:00:00"));
+    let state = acceptLatestDraft(
+      captureWorkflow(workflowSeed(), "Prepare the report."),
+    );
+    const task = state.tasks[0].id;
+    state = createLocalProposalFromTask(state, task, {
+      proposed_start: new Date("2026-08-03T09:00:00").toISOString(),
+      proposed_end: new Date("2026-08-03T09:45:00").toISOString(),
+      rationale: "Before lunch.",
+    });
+    const id = state.timeBlockProposals[0].id;
+    state = deferTask(state, task);
+    for (const name of ["Agenda", "Slides", "Minutes"]) {
+      state = acceptLatestDraft(captureWorkflow(state, name));
+    }
+    const full = acceptProposal(state, id);
+    expect(full.wipRefusal?.activation_path).toBe("plan_scheduling");
+    const release = full.wipRefusal!.slot_holders[0].task_id;
+    expect(swapWipSlot(full, release).calendarBlocks).toHaveLength(1);
+    vi.setSystemTime(new Date("2026-08-03T14:00:00"));
+    expect(swapWipSlot(full, release)).toBe(full);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it.each([
   ["a previous hour", "2026-08-03T13:00:00", "2026-08-03T09:45:00"],

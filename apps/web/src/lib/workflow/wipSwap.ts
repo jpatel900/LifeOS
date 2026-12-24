@@ -53,6 +53,15 @@ export function swapWipSlot(
         ? startExecutionSession(releasedState, refusal.refused_task_id)
         : planFirstProposalForTask(releasedState, refusal.refused_task_id);
 
+  // The proposal may have expired while the person chose a slot. Leave
+  // both tasks untouched unless the replacement actually took an hour.
+  if (
+    refusal.activation_path === "plan_scheduling" &&
+    admitted.calendarBlocks.length <= releasedState.calendarBlocks.length
+  ) {
+    return state;
+  }
+
   return {
     ...admitted,
     wipRefusal: null,

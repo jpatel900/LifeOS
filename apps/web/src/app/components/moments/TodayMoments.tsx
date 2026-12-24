@@ -2326,8 +2326,10 @@ function TodayMomentsContent({
                   }
                   setSkips({
                     rotation,
+                    // Wrapping starts a fresh round. Carrying the last task
+                    // forward would make the next click stall with two tasks.
                     ids: skipped.has(next.firstMove.taskId)
-                      ? new Set([current])
+                      ? new Set()
                       : skipped,
                   });
                 }}

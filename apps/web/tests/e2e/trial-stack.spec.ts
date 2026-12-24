@@ -197,6 +197,10 @@ test("Not this shows the other task and finishing it restores the first without 
   await expect(suggestion(page)).toHaveText(first);
   await expect(page.getByTestId("focus-list")).toContainText(other);
   await page.getByRole("button", { name: /^Not this/ }).click();
+  await expect(suggestion(page)).toHaveText(other);
+  await page.getByRole("button", { name: /^Not this/ }).click();
+  await expect(suggestion(page)).toHaveText(first);
+  await page.getByRole("button", { name: /^Not this/ }).click();
   await runSession(page, other, "completed");
   await expect(suggestion(page)).toHaveText(first);
   await expect(page.getByTestId("first-move-start")).toBeEnabled();
