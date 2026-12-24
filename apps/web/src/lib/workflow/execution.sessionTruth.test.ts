@@ -98,6 +98,7 @@ describe("#737 C1 card 1 — starting a session", () => {
     expect(next.executionSessions).toHaveLength(1);
     expect(next.executionSessions[0]!.task_id).toBe("task-1");
     expect(next.executionSessions[0]!.calendar_block_id).toBeNull();
+    expect(next.executionSessions[0]!.planned_minutes).toBe(60);
   });
 
   it("still starts a session on a scheduled task", () => {

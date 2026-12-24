@@ -92,7 +92,15 @@ export function startExecutionSession(
     area_id: task.area_id ?? "area-main-job",
     task_id: task.id,
     calendar_block_id: block?.id ?? null,
-    planned_minutes: deviceTaskMinutes(task),
+    // Match the account's rounded elapsed minutes, including edited blocks.
+    planned_minutes: block
+      ? Math.max(
+          0,
+          Math.round(
+            (Date.parse(block.end_at) - Date.parse(block.start_at)) / 60_000,
+          ),
+        )
+      : deviceTaskMinutes(task),
     actual_minutes: null,
     paused_minutes: 0,
     distraction_minutes: 0,

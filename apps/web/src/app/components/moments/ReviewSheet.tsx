@@ -136,9 +136,6 @@ function reviewSaveMessage(
   }
 }
 
-const GOOGLE_EVENT_CANCELLED_FROM_REVIEW =
-  "Google Calendar event cancelled. You can put this task off or carry it forward now.";
-
 /**
  * The open, LifeOS-created Google Calendar block that makes the account refuse
  * every Review choice for this task (`apply_task_review_transition` refuses
@@ -329,11 +326,7 @@ export function ReviewSheet({
                               const result = await cancelGoogleCalendarBlock(
                                 googleBlock.id,
                               );
-                              onToast?.(
-                                result.outcome === "cancelled"
-                                  ? GOOGLE_EVENT_CANCELLED_FROM_REVIEW
-                                  : result.message,
-                              );
+                              onToast?.(result.message);
                             } finally {
                               setCancellingBlockId(null);
                             }

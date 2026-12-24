@@ -402,8 +402,8 @@ export function applyGoogleCalendarWriteResult(
 
 /**
  * Records the outcome of an approved, server-executed Google Calendar event
- * cancel. Only blocks that still carry a Google event id qualify; the task is
- * released back to the plannable pool like a local unplan.
+ * cancel. An old event can outlive its task. Only scheduled or blocked
+ * tasks return to active on this device.
  */
 export function applyGoogleCalendarCancelResult(
   state: WorkflowState,
@@ -429,7 +429,8 @@ export function applyGoogleCalendarCancelResult(
         : item,
     ),
     tasks: state.tasks.map((item) =>
-      item.id === block.task_id
+      item.id === block.task_id &&
+      (item.status === "scheduled" || item.status === "blocked")
         ? { ...item, status: "active", updated_at: updatedAt }
         : item,
     ),

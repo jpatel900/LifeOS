@@ -362,9 +362,7 @@ describe("Google Calendar approval bridge", () => {
     fireEvent.click(cancelButton);
 
     expect(
-      await screen.findByText(
-        "Google Calendar event cancelled. The task is back in the plannable pool.",
-      ),
+      await screen.findByText("Google Calendar event cancelled."),
     ).toBeDefined();
     expect(
       screen.queryByRole("button", {

@@ -537,9 +537,7 @@ describe("ReviewSheet account save truth", () => {
         screen.getByTestId(`review-sheet-cancel-google-${TASK_ID}`),
       );
       await waitFor(() =>
-        expect(toast).toHaveBeenCalledWith(
-          "Google Calendar event cancelled. You can put this task off or carry it forward now.",
-        ),
+        expect(toast).toHaveBeenCalledWith("Google Calendar event cancelled."),
       );
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const [, init] = fetchMock.mock.calls[0] as unknown as [

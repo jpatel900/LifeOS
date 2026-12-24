@@ -299,7 +299,7 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
       outcome: "cancelled",
       message: payload.event_already_gone
         ? "The Google event was already gone. The local block is now cancelled."
-        : "Google Calendar event cancelled. The task is back in the plannable pool.",
+        : "Google Calendar event cancelled.",
     };
   }
 
