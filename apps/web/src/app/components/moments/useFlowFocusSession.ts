@@ -98,6 +98,7 @@ interface UseFlowFocusSessionOptions {
   releaseOrphanedSession: ReturnType<
     typeof useWorkflow
   >["releaseOrphanedSession"];
+  sessionReadComplete: boolean;
   resolveSessionTaskId: ReturnType<typeof useWorkflow>["resolveSessionTaskId"];
   startTaskSession: ReturnType<typeof useWorkflow>["startTaskSession"];
   markSession: ReturnType<typeof useWorkflow>["markSession"];
@@ -175,6 +176,7 @@ export function useFlowFocusSession({
   setMoment,
   startTaskSession,
   resolveSessionTaskId,
+  sessionReadComplete,
   releaseOrphanedSession,
   markSession,
   deferTaskWithSession,
@@ -294,7 +296,7 @@ export function useFlowFocusSession({
     const live = state.executionSessions.find(
       (row) => row.outcome === "in_progress",
     );
-    if (!restoring.current && live) return;
+    if (!restoring.current && live?.id === "focus-" + session.sessionId) return;
     if (
       deviceClockAvailable.current &&
       readRunningSession(Date.now, "active")?.sessionId !== session.sessionId
@@ -305,13 +307,21 @@ export function useFlowFocusSession({
     }
     restoring.current = true;
     const resolved = resolveSessionTaskId(session.activeTaskId);
-    if (!resolved) return;
+    if (!resolved) {
+      if (sessionReadComplete && navigator.onLine !== false)
+        discardUnrecorded(session.sessionId);
+      return;
+    }
     // A readback can briefly contain both IDs. Prefer the verified account
     // row before considering the local alias approved by the resolver.
     const task =
       state.tasks.find((t) => t.id === resolved) ??
       state.tasks.find((t) => t.id === session.activeTaskId);
-    if (!task) return;
+    if (!task) {
+      if (sessionReadComplete && navigator.onLine !== false)
+        discardUnrecorded(session.sessionId);
+      return;
+    }
     restoring.current = false;
     const matching = state.executionSessions.find(
       (row) => row.id === `focus-${session.sessionId}`,
@@ -344,27 +354,13 @@ export function useFlowFocusSession({
   }, [
     session,
     resolveSessionTaskId,
+    sessionReadComplete,
     releaseOrphanedSession,
     startTaskSession,
     state.tasks,
     state.executionSessions,
     discardUnrecorded,
   ]);
-
-  // Give the account read time to resolve a device alias. Do not leave an
-  // unattached timer that can never be saved.
-  useEffect(() => {
-    if (!session.sessionId || !restoring.current) return;
-    const id = session.sessionId;
-    const timeout = window.setTimeout(() => {
-      if (
-        restoring.current &&
-        readRunningSession(Date.now, "active")?.sessionId === id
-      )
-        discardUnrecorded(id);
-    }, 60000);
-    return () => window.clearTimeout(timeout);
-  }, [session.sessionId, discardUnrecorded]);
 
   // A peer can finish or replace this clock. Its next tick must never
   // recreate that clock or erase a newer one on the device.
@@ -731,7 +727,9 @@ export function useFlowFocusSession({
       if (saveInFlightRef.current) return;
       if (restoring.current && session.activeTaskId) {
         showToast(
-          "Your session task is still loading. Try again when it is available.",
+          navigator.onLine === false
+            ? "You’re offline. Your clock is kept on this device. Reconnect to save."
+            : "Your session task is still loading. Try again when it is available.",
         );
         return;
       }

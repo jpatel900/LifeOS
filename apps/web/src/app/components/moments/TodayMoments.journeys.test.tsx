@@ -2,7 +2,10 @@
 // account write. jsdom has no IndexedDB, so without this polyfill the close-day
 // path would take the "the device refused to hold it" branch.
 import * as workflowContext from "@/lib/WorkflowContext";
-import { RUNNING_SESSION_KEY } from "@/lib/execute/runningSession";
+import {
+  RUNNING_SESSION_KEY,
+  writeRunningSession,
+} from "@/lib/execute/runningSession";
 import "fake-indexeddb/auto";
 
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
@@ -172,13 +175,87 @@ describe("TodayMoments — moment-switching journeys", () => {
     clock.mockReturnValue(startedAt + 26 * 60_000);
     act(() => document.dispatchEvent(new Event("visibilitychange")));
     expect(screen.getByTestId("current-block-hero-time")).toHaveTextContent(
+      /^34:00$/,
+    );
+    clock.mockReturnValue(startedAt + 61 * 60_000);
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(screen.getByTestId("current-block-hero-time")).toHaveTextContent(
       /^0:00$/,
     );
 
     restoreFetch();
   });
 
+  it.each([false, true])(
+    "checks a missing clock task only after readback (offline %s)",
+    async (offline) => {
+      const original = workflowContext.useWorkflow;
+      const status = vi
+        .spyOn(window.navigator, "onLine", "get")
+        .mockReturnValue(!offline);
+      const clock = crypto.randomUUID();
+      writeRunningSession({
+        sessionId: clock,
+        activeTaskId: "missing",
+        running: true,
+        total: 3600,
+        remaining: 3600,
+        startedAtMs: Date.now(),
+      });
+      const spy = vi
+        .spyOn(workflowContext, "useWorkflow")
+        .mockImplementation(() => ({
+          ...original(),
+          sessionReadComplete: true,
+          resolveSessionTaskId: () => null,
+        }));
+      try {
+        renderToday({ initialMoment: "flow" });
+        if (offline) {
+          fireEvent.click(await screen.findByTestId("current-block-hero-done"));
+          fireEvent.click(await screen.findByTestId("end-session-save"));
+          await waitFor(() =>
+            expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
+              /offline/i,
+            ),
+          );
+          expect(window.localStorage.getItem(RUNNING_SESSION_KEY)).toContain(
+            clock,
+          );
+        } else {
+          await waitFor(() =>
+            expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
+              /nothing was recorded/i,
+            ),
+          );
+          expect(window.localStorage.getItem(RUNNING_SESSION_KEY)).toBeNull();
+        }
+      } finally {
+        spy.mockRestore();
+        status.mockRestore();
+      }
+    },
+  );
+
+  function withWrittenFinishLine() {
+    const original = workflowContext.useWorkflow;
+    vi.spyOn(workflowContext, "useWorkflow").mockImplementation(() => {
+      const value = original();
+      return {
+        ...value,
+        state: {
+          ...value.state,
+          tasks: value.state.tasks.map((task) => ({
+            ...task,
+            definition_of_done: "Send the checked draft to the team.",
+          })),
+        },
+      };
+    });
+  }
+
   it("keeps the Moments end sheet draft open when the cap decision is cancelled", async () => {
+    withWrittenFinishLine();
     vi.useFakeTimers();
     const restoreFetch = stubParseCaptureFetch();
     const prompt = vi.spyOn(window, "prompt").mockReturnValue(null);
@@ -195,7 +272,7 @@ describe("TodayMoments — moment-switching journeys", () => {
     fireEvent.click(screen.getByTestId("first-move-start"));
 
     act(() => {
-      vi.advanceTimersByTime(25 * 60 * 1000 + 1000);
+      vi.advanceTimersByTime(60 * 60 * 1000 + 1000);
     });
     fireEvent.click(screen.getByTestId("current-block-hero-done"));
     fireEvent.change(screen.getByTestId("end-session-note"), {
@@ -213,6 +290,7 @@ describe("TodayMoments — moment-switching journeys", () => {
   });
 
   it("closes the Moments sheet with split truth when the session saves but deferral is unconfirmed", async () => {
+    withWrittenFinishLine();
     // Narrowed `toFake` since #737 C1 card 1: ending a session journals the
     // outcome to IndexedDB before anything else, and `fake-indexeddb` drives
     // its request callbacks with `setImmediate`. Faking that (vitest's
@@ -244,7 +322,7 @@ describe("TodayMoments — moment-switching journeys", () => {
     });
     fireEvent.click(screen.getByTestId("first-move-start"));
     act(() => {
-      vi.advanceTimersByTime(25 * 60 * 1000 + 1000);
+      vi.advanceTimersByTime(60 * 60 * 1000 + 1000);
     });
     fireEvent.click(screen.getByTestId("current-block-hero-done"));
     fireEvent.click(screen.getByTestId("end-session-save"));

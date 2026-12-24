@@ -866,6 +866,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     void refreshPendingLocalChanges();
   }, [state, refreshPendingLocalChanges]);
 
+  // Area settlement alone also happens after a failed read. Only an
+  // authoritative task list for this identity can confirm absence.
+  const [sessionReadGeneration, setSessionReadGeneration] = useState<
+    number | null
+  >(null);
   const syncPersistedWorkflowRows = useCallback(
     async (
       client: MinimalSupabaseClient | null,
@@ -966,6 +971,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           idAliases,
         },
       });
+      setSessionReadGeneration(read.generation);
       if (
         options?.preserveLocalOnlyWhilePending &&
         read.userId &&
@@ -4048,6 +4054,12 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     },
     startTaskSession: startTaskSessionWithPersistence,
     resolveSessionTaskId,
+    sessionReadComplete:
+      hasHydratedFromStorage &&
+      (!createSupabaseBrowserClient() ||
+        (areasReadbackSettled &&
+          syncStatus.account === "synced" &&
+          sessionReadGeneration === snapshotIdentityRef.current.generation)),
     releaseOrphanedSession: (expectedId) => {
       const current = stateRef.current;
       if (

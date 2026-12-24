@@ -275,6 +275,7 @@ export interface WorkflowContextValue {
     identity?: { sessionId: string; startedAtMs: number },
   ) => boolean;
   releaseOrphanedSession: (expectedId: string) => boolean;
+  sessionReadComplete: boolean;
   resolveSessionTaskId: (taskId: string) => string | null;
   /**
    * #572 (state truth, execute/review contract): resolves only once the

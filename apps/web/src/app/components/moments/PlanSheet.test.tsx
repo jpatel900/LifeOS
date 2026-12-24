@@ -348,7 +348,11 @@ describe("PlanSheet — the ported Plan surface", () => {
       expect(
         screen.getByTestId(/^plan-sheet-proposal-when-/),
       ).toHaveTextContent(formatClock(PLAN_MORNING.toISOString()));
-      expect(list.querySelectorAll(":scope > li")).toHaveLength(1);
+      // A task contains its own nested list of proposal actions.
+      expect(Array.from(list.children)).toEqual([task.closest("li")]);
+      expect(
+        list.querySelectorAll('[data-testid^="plan-sheet-proposal-accept-"]'),
+      ).toHaveLength(1);
       expect(task.closest("li")).toContainElement(accept);
       expect(
         screen
