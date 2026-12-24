@@ -54,6 +54,7 @@ import {
   renderToday,
   resetTodayMomentsMountTracking,
 } from "@/__tests__/helpers/todayMomentsHarness";
+import { seedRunningSession } from "@/__tests__/helpers/seedRunningSession";
 import { stubParseCaptureFetch } from "@/__tests__/helpers/parseCaptureFetch";
 import {
   clearPendingWrites,
@@ -539,21 +540,6 @@ describe("TodayMoments — URL and deep-link parameter truth (#687 finding 1)", 
  * `tests/e2e/session-truth.spec.ts`.
  */
 describe("TodayMoments — End session form URL truth (#687 C2 F2)", () => {
-  function seedRunningSession() {
-    const nowMs = Date.now();
-    window.localStorage.setItem(
-      "lifeos.running-session",
-      JSON.stringify({
-        task_id: "seeded-running-task",
-        running: true,
-        remaining: 1500,
-        total: 1500,
-        saved_at_ms: nowMs,
-        started_at_ms: nowMs,
-      }),
-    );
-  }
-
   function endParam() {
     return new URL(window.location.href).searchParams.get("end");
   }
@@ -1042,21 +1028,6 @@ describe("TodayMoments — End session form: a pending save across navigation (#
  * another. Capture/palette keep their own (unchanged) popstate parser.
  */
 describe("TodayMoments — End session form: one ?end= parser on every path (#687 C2 F2)", () => {
-  function seedRunningSession() {
-    const nowMs = Date.now();
-    window.localStorage.setItem(
-      "lifeos.running-session",
-      JSON.stringify({
-        task_id: "seeded-running-task",
-        running: true,
-        remaining: 1500,
-        total: 1500,
-        saved_at_ms: nowMs,
-        started_at_ms: nowMs,
-      }),
-    );
-  }
-
   beforeEach(() => {
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "");
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "");
@@ -1134,21 +1105,6 @@ describe("TodayMoments — End session form: one ?end= parser on every path (#68
  * the selected sheet.
  */
 describe("TodayMoments — End session form: one active sheet (#687 C2 F2)", () => {
-  function seedRunningSession() {
-    const nowMs = Date.now();
-    window.localStorage.setItem(
-      "lifeos.running-session",
-      JSON.stringify({
-        task_id: "seeded-running-task",
-        running: true,
-        remaining: 1500,
-        total: 1500,
-        saved_at_ms: nowMs,
-        started_at_ms: nowMs,
-      }),
-    );
-  }
-
   function activeModalCount() {
     return document.querySelectorAll('[role="dialog"][aria-modal="true"]')
       .length;

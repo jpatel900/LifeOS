@@ -278,6 +278,22 @@ describe("Google Calendar event insert helper", () => {
     title: "Call dentist tomorrow",
   };
 
+  it.each([404, 410])(
+    "distinguishes an invisible event from a gone event (%s)",
+    async (status) => {
+      vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status }));
+      await expect(
+        insertGoogleCalendarEventForConnection({
+          ...conflictInsert,
+          recoverOnly: true,
+          providerAccessToken: "synthetic",
+        }),
+      ).rejects.toMatchObject({ gone: status === 410 });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(fetch).mock.calls[0]?.[1]?.method).toBe("GET");
+    },
+  );
+
   it.each([200, 404])("only reads Google on recovery (%s)", async (status) => {
     vi.mocked(fetch).mockResolvedValueOnce(
       new Response(JSON.stringify(existingEvent()), { status }),

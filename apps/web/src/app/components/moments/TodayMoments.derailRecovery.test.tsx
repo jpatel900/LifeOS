@@ -119,6 +119,9 @@ describe("TodayMoments — P4 derail -> recovery journey", () => {
   let restoreFetch: (() => void) | null = null;
 
   beforeEach(async () => {
+    // Session creation and Flow must see the same local day. Leave async timers real.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(FIXED_NOW);
     restoreFetch = stubParseCaptureFetch();
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "");
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "");
@@ -145,6 +148,7 @@ describe("TodayMoments — P4 derail -> recovery journey", () => {
   afterEach(async () => {
     restoreFetch?.();
     restoreFetch = null;
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     window.localStorage.clear();
@@ -156,7 +160,7 @@ describe("TodayMoments — P4 derail -> recovery journey", () => {
   /**
    * Seeds one real running-then-stuck execution session through
    * WorkflowContext and renders TodayMoments on Flow at FIXED_NOW (today's
-   * real calendar date, matching planTaskAtHour's real-wall-clock start).
+   * calendar date for both the workflow and the view).
    */
   async function seedDriftedFlow() {
     const utils = render(

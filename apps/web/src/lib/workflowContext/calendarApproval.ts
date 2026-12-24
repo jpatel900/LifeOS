@@ -212,6 +212,21 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
             "The event is in Google Calendar. LifeOS could not save it or remember the retry. Open the event in Google Calendar to remove it.",
         };
       }
+    } else if (
+      recoverOnly &&
+      response.status === 409 &&
+      payload?.google_event_gone === true &&
+      Date.parse(proposal.proposed_start) > Date.now()
+    ) {
+      // Only a later explicit approval can create anything. A delayed answer
+      // must not erase a receipt for a different time.
+      try {
+        if (window.sessionStorage.getItem(receipt) === approvedTime) {
+          window.sessionStorage.removeItem(receipt);
+        }
+      } catch {
+        // Keep recovery read-only when the tab store is unavailable.
+      }
     } else if (payload?.ok && response.ok) {
       try {
         window.sessionStorage.removeItem(receipt);

@@ -216,6 +216,7 @@ describe("TodayMoments — SP-10 live timestamp refresh", () => {
     // the async parse-capture fetch resolution via vi.waitFor (timer-system
     // aware) rather than mixing in real-timer waitFor.
     vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-07-05T09:00:00.000Z"));
     const restoreFetch = stubParseCaptureFetch();
 
     render(
@@ -249,14 +250,15 @@ describe("TodayMoments — SP-10 live timestamp refresh", () => {
     // single 60s jump (which would indicate it had been coupled to the new
     // now-refresh effect instead of its own interval) and not stay frozen.
     const before = screen.getByTestId("current-block-hero-time").textContent;
-    expect(before).toBe("25:00");
+    // Start uses the high estimate (60 here), then low, then the focus setting.
+    expect(before).toBe("60:00");
 
     act(() => {
       vi.advanceTimersByTime(61_000);
     });
 
     const after = screen.getByTestId("current-block-hero-time").textContent;
-    expect(after).toBe("23:59");
+    expect(after).toBe("58:59");
   });
 
   it("the re-entry ritual stays latched and stable (same summary/plan) while `now` ticks every 60s under it, with no now prop injected", async () => {
