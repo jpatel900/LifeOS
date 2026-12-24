@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkflowProvider, useWorkflow } from "@/lib/WorkflowContext";
-import { WIP_ENFORCEMENT_LIMIT, type WorkflowState } from "@/lib/workflow";
+import { WIP_ENFORCEMENT_LIMIT } from "@/lib/workflow";
 import { STORAGE_KEY } from "@/lib/workflowContext/reducerCore";
 import { buildPipelineCounts } from "./pipelineCounts";
 import {
@@ -135,12 +135,10 @@ function StateProbe() {
 
 function renderSheet(
   open = true,
-  options: { onToast?: (message: string) => void; seed?: WorkflowState } = {},
+  options: { onToast?: (message: string) => void } = {},
+  seed = SEED,
 ) {
-  window.sessionStorage.setItem(
-    STORAGE_KEY,
-    JSON.stringify(options.seed ?? SEED),
-  );
+  window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
   return render(
     <WorkflowProvider>
       <StateProbe />
@@ -269,10 +267,11 @@ describe("PlanSheet — the ported Plan surface", () => {
         }),
       );
       const onToast = vi.fn();
-      renderSheet(true, {
-        onToast,
-        seed: { ...SEED, tasks: [...full, ...SEED.tasks] },
-      });
+      renderSheet(
+        true,
+        { onToast },
+        { ...SEED, tasks: [...full, ...SEED.tasks] },
+      );
       saveFirstMove();
       const hour = screen.getByTestId("plan-sheet-hour-10");
       await waitFor(() => expect(hour).toHaveTextContent("Tap to put"));
