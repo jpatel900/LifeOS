@@ -10,6 +10,7 @@ import {
   dropTask,
 } from "@/lib/workflow";
 import { selectNeedsDecision } from "@/lib/workflow/reviewStatus";
+import { getWipSlotHolders } from "@/lib/workflow/wip";
 import { buildStartVM } from "@/app/components/moments/momentsViewModel/start";
 
 function schedule(onlyOne = false) {
@@ -25,6 +26,38 @@ function schedule(onlyOne = false) {
   }
   return state;
 }
+it("recovers three expired slots in hour order and returns only the skipped task tomorrow", () => {
+  let state = createInitialWorkflowState();
+  const ids: string[] = [];
+  for (const hour of [9, 10, 11]) {
+    state = submitCapture(state, {
+      rawText: `Prepare the sample notes for meeting ${hour}.`,
+      areaId: "area-main-job",
+    });
+    state = acceptDraft(state, state.taskDrafts[0].id);
+    ids.push(state.tasks[0].id);
+    state = planTaskAtHour(state, state.tasks[0].id, hour);
+  }
+  const now = new Date();
+  now.setHours(14, 0, 0, 0);
+  const next = () => buildStartVM(state, { now }).firstMove?.taskId;
+  expect(getWipSlotHolders(state)).toHaveLength(3);
+  expect(selectNeedsDecision(state, "area-main-job", now)).toHaveLength(3);
+  expect(next()).toBe(ids[0]);
+  state = markCurrentSession(startExecutionSession(state, ids[0]), "completed");
+  expect(next()).toBe(ids[1]);
+  state = markCurrentSession(startExecutionSession(state, ids[1]), "skipped");
+  expect(next()).toBe(ids[2]);
+  state = deferTask(state, ids[2]);
+  expect(next()).toBeUndefined();
+  expect(getWipSlotHolders(state).map((holder) => holder.task_id)).toEqual([
+    ids[1],
+  ]);
+  now.setDate(now.getDate() + 1);
+  now.setHours(8);
+  expect(next()).toBe(ids[1]);
+});
+
 it("an ended block yields to a real upcoming block", () => {
   const state = schedule();
   const now = new Date();
