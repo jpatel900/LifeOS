@@ -7,6 +7,9 @@ import {
   captureWorkflow,
   workflowSeed,
 } from "./helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 vi.mock("next/navigation", () => ({
   usePathname: () => "/calendar",

@@ -8,6 +8,9 @@ import {
   workflowSeed,
   GOLDEN_AREA_ID,
 } from "./helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 /**
  * Final UX Loop C2-S2 — FINDING 3 from the C2-S1 capability inventory

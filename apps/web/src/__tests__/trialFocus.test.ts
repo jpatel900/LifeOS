@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { pinPlanningDay } from "./helpers/pinPlanningDay";
 import { mergePersistedSessions } from "@/lib/workflowContext/reducerCore";
 import { selectNeedsDecision } from "@/lib/workflow/reviewStatus";
 import {
@@ -7,6 +8,9 @@ import {
   acceptLatestDraft,
   planLatestActiveTask,
 } from "./helpers/workflowReachability";
+
+pinPlanningDay();
+
 function fixture() {
   const state = acceptLatestDraft(
     captureWorkflow(workflowSeed(), "Write the plan"),

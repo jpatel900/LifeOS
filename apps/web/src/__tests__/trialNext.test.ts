@@ -6,6 +6,10 @@ import {
   planTaskAtHour,
 } from "@/lib/workflow";
 import { buildStartVM } from "@/app/components/moments/momentsViewModel/start";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
+
 function pair() {
   let state = createInitialWorkflowState();
   for (const rawText of ["Prepare agenda.", "Check attendance."]) {

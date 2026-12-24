@@ -9,6 +9,9 @@ import {
   startLatestScheduledTask,
   workflowSeed,
 } from "./helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 describe("cockpit view model flow coverage", () => {
   it("keeps running planned blocks visible for execution", () => {

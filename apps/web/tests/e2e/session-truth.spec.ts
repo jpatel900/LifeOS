@@ -41,9 +41,9 @@ import { pinMomentPreference } from "./helpers/momentPreference";
  *
  * ## Clock pinning
  *
- * Blocks are seeded relative to `Date.now()` at seed time so the "now block"
- * classification (`momentsViewModel/shared.ts`: `startMs <= nowMs < endMs`)
- * holds regardless of when the suite runs. No wall-clock literals appear.
+ * Scheduled cases use browser-local noon. Subtracting five minutes from
+ * midnight would put the current block on yesterday's rail. Blockless
+ * cases keep their own clocks, including the expired-peer scenario.
  *
  * That covers WHICH BLOCK is current. It did not cover WHICH MOMENT the home
  * opens on — `heuristicMoment` reads the browser's local hour, so `/` renders
@@ -86,8 +86,10 @@ interface SeedOptions {
   blockless: boolean;
 }
 
-function buildSeedState({ scheduled, blockless, ready }: SeedOptions) {
-  const nowMs = Date.now();
+function buildSeedState(
+  { scheduled, blockless, ready }: SeedOptions,
+  nowMs: number,
+) {
   const nowIso = new Date(nowMs).toISOString();
   const daysBefore = (days: number) =>
     new Date(nowMs - days * MS_PER_DAY).toISOString();
@@ -228,8 +230,11 @@ async function sessionWrites(page: Page) {
 }
 
 async function openHome(page: Page, options: SeedOptions) {
-  // The blocks above are seeded relative to `Date.now()`, so WHICH block is
-  // "now" is already clock-safe. WHICH MOMENT the home opens on was not:
+  const nowMs = options.scheduled
+    ? await page.evaluate(() => new Date(2026, 11, 24, 12).getTime())
+    : Date.now();
+  if (options.scheduled) await page.clock.install({ time: nowMs });
+  // Pin the home moment independently of the block:
   // `TodayMoments`' `heuristicMoment` reads the browser's local hour, and
   // every spec below starts from `first-move-start`, a Start-moment card.
   // On a UTC CI runner that card is absent from 11:00Z onward (>= 17:00Z ->
@@ -242,7 +247,7 @@ async function openHome(page: Page, options: SeedOptions) {
     ({ key, value }) => {
       window.sessionStorage.setItem(key, JSON.stringify(value));
     },
-    { key: STORAGE_KEY, value: buildSeedState(options) },
+    { key: STORAGE_KEY, value: buildSeedState(options, nowMs) },
   );
   await page.goto("/");
   await expect(page.getByTestId("today-moments")).toBeVisible();

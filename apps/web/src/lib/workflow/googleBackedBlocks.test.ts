@@ -12,6 +12,9 @@ import {
   planLatestActiveTask,
   workflowSeed,
 } from "@/__tests__/helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 /**
  * Calendar hunt #2 — unplan, carry forward, put off and drop used to cancel

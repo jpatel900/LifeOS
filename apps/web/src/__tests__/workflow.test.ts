@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { MOCK_USER_ID } from "@/lib/mockData";
+import { pinPlanningDay } from "./helpers/pinPlanningDay";
 import {
   acceptProjectDraft,
   acceptDraft,
@@ -29,6 +30,8 @@ import {
 } from "@/lib/workflow";
 
 describe("local mock workflow", () => {
+  pinPlanningDay();
+
   it("parses messy capture text into a schema-validated draft bundle", () => {
     const parsed = mockParseCapture({
       rawText: "Need to follow up with Alex about volunteer event sponsorship.",

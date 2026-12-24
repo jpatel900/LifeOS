@@ -28,6 +28,9 @@ import {
   workflowSeed,
 } from "@/__tests__/helpers/workflowReachability";
 import { PlanSheet } from "./PlanSheet";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 const AREA = GOLDEN_AREA_ID;
 const ACCOUNT_TASK_ID = "99999999-9999-4999-8999-999999999999";

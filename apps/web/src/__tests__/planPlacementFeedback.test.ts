@@ -8,6 +8,9 @@ import {
   proposeLatestActiveTask,
   workflowSeed,
 } from "./helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 /**
  * Issue #324: accepting a proposal in Plan must leave visible, durable

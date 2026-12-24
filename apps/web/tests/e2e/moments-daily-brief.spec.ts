@@ -13,9 +13,8 @@ test.beforeEach(async ({ page }) => {
  *
  * Proves two things against `/` (this suite's webServer sets
  * NEXT_PUBLIC_MOMENTS_HOME=true, see playwright.config.ts; live
- * WorkflowContext, live wall-clock — `now` is left undefined so
- * TodayMoments defaults to `new Date()`, same as the existing
- * moments-home-parity spec):
+ * WorkflowContext, with the seeded case pinned at browser-local noon so
+ * yesterday stays yesterday through midnight and daylight-saving changes):
  *
  * 1. The brief's two new S6 sections (stale-project line, recovery-nudge
  *    card) render when their signal is present ("complete" variant, seeded
@@ -62,8 +61,7 @@ function trackMutations(page: Page): string[] {
  * a calendar block that was missed yesterday. Every other collection is an
  * empty array (vacuously valid) or `null` (wipRefusal).
  */
-function buildSeedState() {
-  const nowMs = Date.now();
+function buildSeedState(nowMs: number) {
   const daysBefore = (days: number) =>
     new Date(nowMs - days * MS_PER_DAY).toISOString();
 
@@ -165,7 +163,11 @@ test.describe("moments daily brief (/, #258)", () => {
     page,
   }) => {
     const mutations = trackMutations(page);
-    const seed = buildSeedState();
+    const noon = await page.evaluate(() =>
+      new Date(2026, 11, 24, 12).getTime(),
+    );
+    await page.clock.setFixedTime(noon);
+    const seed = buildSeedState(noon);
 
     await page.addInitScript(
       ({ key, value }) => {

@@ -14,6 +14,9 @@ import {
   needsDecisionHeadline,
   selectNeedsDecision,
 } from "./reviewStatus";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 /**
  * C2-S3 — "what still needs a decision?" has ONE answer, wherever it is asked,

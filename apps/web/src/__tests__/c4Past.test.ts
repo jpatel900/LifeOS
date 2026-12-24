@@ -12,6 +12,9 @@ import {
 import { selectNeedsDecision } from "@/lib/workflow/reviewStatus";
 import { getWipSlotHolders } from "@/lib/workflow/wip";
 import { buildStartVM } from "@/app/components/moments/momentsViewModel/start";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 function schedule(onlyOne = false) {
   let state = createInitialWorkflowState();

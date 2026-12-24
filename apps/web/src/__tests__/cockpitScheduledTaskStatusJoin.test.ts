@@ -6,6 +6,9 @@ import {
   planLatestActiveTask,
   workflowSeed,
 } from "./helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 function plannedJourneyState() {
   let state = workflowSeed();
