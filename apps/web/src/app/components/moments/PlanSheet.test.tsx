@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkflowProvider, useWorkflow } from "@/lib/WorkflowContext";
+import { WIP_ENFORCEMENT_LIMIT, type WorkflowState } from "@/lib/workflow";
 import { STORAGE_KEY } from "@/lib/workflowContext/reducerCore";
 import { buildPipelineCounts } from "./pipelineCounts";
 import {
@@ -12,6 +13,7 @@ import {
   workflowSeed,
 } from "@/__tests__/helpers/workflowReachability";
 import { PlanSheet } from "./PlanSheet";
+import { formatClock } from "./formatTime";
 
 // Account-mode seams for the #984 editor feedback tests only. With no
 // override set, both pass straight through to the real modules, and the
@@ -133,9 +135,12 @@ function StateProbe() {
 
 function renderSheet(
   open = true,
-  options: { onToast?: (message: string) => void } = {},
+  options: { onToast?: (message: string) => void; seed?: WorkflowState } = {},
 ) {
-  window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(SEED));
+  window.sessionStorage.setItem(
+    STORAGE_KEY,
+    JSON.stringify(options.seed ?? SEED),
+  );
   return render(
     <WorkflowProvider>
       <StateProbe />
@@ -252,6 +257,34 @@ describe("PlanSheet — the ported Plan surface", () => {
   });
 
   describe("place -> visible on the rail -> take off -> gone", () => {
+    it("explains a refused rail tap without claiming a placement", async () => {
+      // Another area's tasks occupy every slot after an account refresh.
+      const full = Array.from(
+        { length: WIP_ENFORCEMENT_LIMIT },
+        (_, index) => ({
+          ...TODAY_TASK,
+          id: `task-${900 + index}`,
+          area_id: "area-volunteer",
+          title: `Volunteer shift ${index + 1}`,
+        }),
+      );
+      const onToast = vi.fn();
+      renderSheet(true, {
+        onToast,
+        seed: { ...SEED, tasks: [...full, ...SEED.tasks] },
+      });
+      saveFirstMove();
+      const hour = screen.getByTestId("plan-sheet-hour-10");
+      await waitFor(() => expect(hour).toHaveTextContent("Tap to put"));
+      fireEvent.click(hour);
+      expect(onToast).toHaveBeenLastCalledWith(
+        "Couldn’t place this task. Check Today and try again.",
+      );
+      expect(onToast).not.toHaveBeenCalledWith("Put on the rail");
+      expect(probe("probe-open-blocks")).toBe(0);
+      expect(hour).toHaveTextContent("Tap to put");
+    });
+
     it("places the task on the tapped hour", async () => {
       renderSheet();
       saveFirstMove();
@@ -307,17 +340,44 @@ describe("PlanSheet — the ported Plan surface", () => {
       fireEvent.click(screen.getByTestId("plan-sheet-draft-block"));
       await waitFor(() => expect(probe("probe-proposals")).toBe(1));
 
-      const accept = screen
-        .getByTestId("plan-sheet-proposals")
-        .querySelector<HTMLButtonElement>(
-          '[data-testid^="plan-sheet-proposal-accept-"]',
-        );
-      expect(accept).not.toBeNull();
-      fireEvent.click(accept!);
+      // One task row owns the draft actions. The rail's separate instruction
+      // may name the task, but there must not be a second list row for it.
+      const list = screen.getByTestId("plan-sheet-to-place");
+      const task = screen.getByTestId(`plan-sheet-task-${TODAY_TASK.id}`);
+      const accept = screen.getByTestId(/^plan-sheet-proposal-accept-/);
+      expect(
+        screen.getByTestId(/^plan-sheet-proposal-when-/),
+      ).toHaveTextContent(formatClock(PLAN_MORNING.toISOString()));
+      expect(list.querySelectorAll(":scope > li")).toHaveLength(1);
+      expect(task.closest("li")).toContainElement(accept);
+      expect(
+        screen
+          .getAllByText(TODAY_TASK.title)
+          .filter((title) => title.closest("li")),
+      ).toHaveLength(1);
+      fireEvent.click(accept);
 
       await waitFor(() => expect(probe("probe-open-blocks")).toBe(1));
       expect(probe("probe-scheduled-tasks")).toBe(1);
       expect(probe("probe-proposals")).toBe(0);
+    });
+
+    it("explains an expired draft even when the sheet was left open", async () => {
+      const onToast = vi.fn();
+      renderSheet(true, { onToast });
+      saveFirstMove();
+      await waitFor(() =>
+        expect(screen.getByTestId("plan-sheet-draft-block")).toBeEnabled(),
+      );
+      fireEvent.click(screen.getByTestId("plan-sheet-draft-block"));
+      vi.setSystemTime(new Date("2026-08-04T08:00:00"));
+      fireEvent.click(screen.getByTestId(/^plan-sheet-proposal-accept-/));
+      expect(onToast).toHaveBeenLastCalledWith(
+        "That time has passed. Pick an open hour instead.",
+      );
+      expect(onToast).not.toHaveBeenCalledWith("Put on the rail");
+      expect(probe("probe-open-blocks")).toBe(0);
+      expect(probe("probe-proposals")).toBe(1);
     });
 
     it("moves a draft 30 minutes later", async () => {

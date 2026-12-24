@@ -292,6 +292,20 @@ export function rejectProposal(
   };
 }
 
+// The rail closes previous hours. A short block can also expire before its
+// hour closes. Recheck on tap because a draft may have sat open overnight.
+export function proposalTimeHasPassed(
+  proposal: Pick<Phase2TimeBlockProposal, "proposed_start" | "proposed_end">,
+  now: Date,
+): boolean {
+  const hour = new Date(now);
+  hour.setMinutes(0, 0, 0);
+  return (
+    Date.parse(proposal.proposed_start) < hour.getTime() ||
+    Date.parse(proposal.proposed_end) <= now.getTime()
+  );
+}
+
 export function acceptProposal(
   state: WorkflowState,
   proposalId: string,
@@ -301,7 +315,11 @@ export function acceptProposal(
   );
   // #580: accept = place. Only an active (pending) proposal can be accepted;
   // accepted, rejected, and superseded proposals are settled history.
-  if (!proposal || !isPendingProposal(proposal)) {
+  if (
+    !proposal ||
+    !isPendingProposal(proposal) ||
+    proposalTimeHasPassed(proposal, new Date())
+  ) {
     return state;
   }
   const task = state.tasks.find((item) => item.id === proposal.task_id);

@@ -253,6 +253,7 @@ async function syncThenTap(
 }
 
 beforeEach(() => {
+  vi.setSystemTime(NOW);
   window.sessionStorage.clear();
   mockListAreas.mockResolvedValue({
     provider: "supabase",
@@ -291,6 +292,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.clearAllMocks();
   window.sessionStorage.clear();
 });
@@ -328,7 +330,9 @@ describe("#853 guard: a tap right after a sync's commit acts on what is on scree
       expect(toasts).toContain("Block drafted");
       await waitFor(() =>
         expect(
-          screen.getByTestId("plan-sheet-proposals").querySelectorAll("li"),
+          screen
+            .getByTestId("plan-sheet-proposals")
+            .querySelectorAll('[data-testid^="plan-sheet-proposal-accept-"]'),
         ).toHaveLength(1),
       );
       await waitFor(() =>

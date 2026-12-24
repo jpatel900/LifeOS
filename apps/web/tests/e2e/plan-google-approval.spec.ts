@@ -142,13 +142,22 @@ for (const viewport of VIEWPORTS) {
       await expect(sheet).toBeVisible({ timeout: 20_000 });
 
       // Draft a block through the sheet's own control.
-      const drafts = sheet.getByTestId("plan-sheet-proposals").locator("> li");
+      const drafts = sheet.locator(
+        '[data-testid^="plan-sheet-proposal-accept-"]',
+      );
       const draftsBefore = await drafts.count();
       const draftButton = sheet.getByTestId("plan-sheet-draft-block");
       await expect(draftButton).toBeEnabled();
       await draftButton.click();
       await expect(drafts).toHaveCount(draftsBefore + 1);
-      await expect(drafts.last()).toContainText(title);
+      const taskRow = sheet
+        .getByTestId("plan-sheet-to-place")
+        .locator(":scope > li")
+        .filter({ hasText: title });
+      await expect(taskRow).toHaveCount(1);
+      await expect(
+        taskRow.locator('[data-testid^="plan-sheet-proposal-accept-"]'),
+      ).toHaveCount(draftsBefore + 1);
 
       // The gate: one approve button per drafted block, every one disabled,
       // with the reason the bridge actually computed — not the transient
@@ -178,16 +187,18 @@ for (const viewport of VIEWPORTS) {
 
       // The local path keeps working: accepting the draft places the block,
       // with no Google event and so no cancel control.
-      await sheet
-        .getByTestId(/^plan-sheet-proposal-accept-/)
-        .last()
-        .click();
+      // At pinned noon the newly drafted block sorts before the automatic
+      // suggestion for 1pm. Verify the hour so accepting that sibling fails.
+      await drafts.first().click();
       await expect(
         sheet.getByTestId("plan-sheet-proposals-empty"),
       ).toBeVisible();
       await expect(
         sheet.getByTestId(/^plan-sheet-hour-\d+$/).filter({ hasText: title }),
       ).toHaveCount(1);
+      await expect(sheet.getByTestId("plan-sheet-hour-12")).toContainText(
+        title,
+      );
       // Calendar hunt #8 (owner decision 2026-10-17, option B): a block on
       // the hour rail can be sent to Google with the same explicit approval,
       // so the placed block keeps ONE approve button. It is still disabled

@@ -65,7 +65,7 @@ describe("Plan placement feedback and repeat-placement notice (issue #324)", () 
     }
 
     const firstStart = new Date();
-    firstStart.setHours(9, 0, 0, 0);
+    if (firstStart.getHours() < 9) firstStart.setHours(9, 0, 0, 0);
     const firstEnd = new Date(firstStart.getTime() + 30 * 60 * 1000);
     state = createLocalProposalFromTask(state, task.id, {
       proposed_start: firstStart.toISOString(),
@@ -74,7 +74,7 @@ describe("Plan placement feedback and repeat-placement notice (issue #324)", () 
     });
 
     const secondStart = new Date();
-    secondStart.setHours(14, 0, 0, 0);
+    secondStart.setHours(firstStart.getHours() + 5, 0, 0, 0);
     const secondEnd = new Date(secondStart.getTime() + 30 * 60 * 1000);
     state = createLocalProposalFromTask(state, task.id, {
       proposed_start: secondStart.toISOString(),

@@ -187,7 +187,7 @@ export function proposeLatestActiveTask(state: WorkflowState): WorkflowState {
     throw new Error("No active task is reachable from the workflow state.");
   }
   const start = new Date();
-  start.setHours(10, 0, 0, 0);
+  if (start.getHours() < 10) start.setHours(10, 0, 0, 0);
   const end = new Date(start.getTime() + 45 * 60 * 1000);
   return createLocalProposalFromTask(state, task.id, {
     proposed_start: start.toISOString(),
@@ -388,7 +388,7 @@ export function seedTaskWithTwoPendingProposals(): WorkflowState {
   state = acceptLatestDraft(state);
   const task = activeTaskFor(state);
   const start = new Date();
-  start.setHours(14, 0, 0, 0);
+  if (start.getHours() < 14) start.setHours(14, 0, 0, 0);
   const end = new Date(start.getTime() + 45 * 60 * 1000);
   return createLocalProposalFromTask(state, task.id, {
     proposed_start: start.toISOString(),

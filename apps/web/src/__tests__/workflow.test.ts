@@ -499,7 +499,13 @@ describe("local mock workflow", () => {
     expect(state.taskDrafts[1].status).toBe("rejected");
   });
 
-  it("creates, edits, accepts, and rejects local proposals without external writes", () => {
+  it("creates, edits, accepts, and rejects local proposals without external writes", ({
+    onTestFinished,
+  }) => {
+    vi.setSystemTime(new Date("2026-06-30T13:00:00.000Z"));
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     let state = createInitialWorkflowState();
 
     state = submitCapture(state, {

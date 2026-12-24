@@ -10,6 +10,7 @@ import { useWorkflow } from "@/lib/WorkflowContext";
 import { buildCockpitViewModel } from "@/lib/cockpit/viewModel";
 import { stableWorkflowKey } from "@/lib/workflowContext/reducerCore";
 import { selectTasksToPlace } from "@/lib/workflow/planStatus";
+import { proposalTimeHasPassed } from "@/lib/workflow/planning";
 // Issue #984: a direct submodule import, not an addition to the frozen
 // `workflow.ts` barrel `useWorkflow` itself imports from.
 import type { TaskEditFieldErrors } from "@/lib/workflow/taskEditing";
@@ -321,6 +322,9 @@ function TaskEditForm({
     </div>
   );
 }
+
+const PLACEMENT_REFUSED =
+  "Couldn’t place this task. Check Today and try again.";
 
 export function PlanSheet({
   open,
@@ -643,13 +647,13 @@ export function PlanSheet({
     const minutes =
       appliedDurationForArea(task?.area_id ?? null, baseMinutes) ?? baseMinutes;
     const start = new Date(now);
-    start.setHours(openHour, 0, 0, 0);
+    if (openHour !== start.getHours()) start.setHours(openHour, 0, 0, 0);
     const end = new Date(start.getTime() + minutes * 60 * 1000);
     createLocalProposalForTask({
       taskId,
       proposedStart: start.toISOString(),
       proposedEnd: end.toISOString(),
-      rationale: `Drafted a block for ${formatHour(start.getHours())}.`,
+      rationale: `Drafted a block for ${formatClock(start.toISOString())}.`,
     });
     onToast?.("Block drafted");
   }
@@ -804,7 +808,15 @@ export function PlanSheet({
                   size="sm"
                   disabled={!task.first_tiny_step?.trim()}
                   onClick={() => {
-                    if (acceptLocalProposal(proposal.id)) onToast?.("Put on the rail");
+                    if (acceptLocalProposal(proposal.id)) {
+                      onToast?.("Put on the rail");
+                    } else {
+                      onToast?.(
+                        proposalTimeHasPassed(proposal, new Date())
+                          ? "That time has passed. Pick an open hour instead."
+                          : PLACEMENT_REFUSED,
+                      );
+                    }
                   }}
                   className={cn(HIT_TARGET_MIN, "touch-manipulation")}
                   data-testid={`plan-sheet-proposal-accept-${proposal.id}`}
@@ -917,7 +929,10 @@ export function PlanSheet({
                         onToast?.("Taken off the rail");
                         return;
                       case "place":
-                        if (!planTaskAtHour(row.action.taskId, row.hour)) return;
+                        if (!planTaskAtHour(row.action.taskId, row.hour)) {
+                          onToast?.(PLACEMENT_REFUSED);
+                          return;
+                        }
                         setSelectedTaskId(null);
                         onToast?.("Put on the rail");
                         return;
