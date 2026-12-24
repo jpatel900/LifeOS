@@ -4,7 +4,7 @@ import type {
   Phase2MockTask,
 } from "@/lib/types";
 import type { WorkflowState } from "./shared";
-import { needsPlacement } from "./planStatus";
+import { canStartLate, needsPlacement } from "./planStatus";
 
 /**
  * Final UX Loop C2-S3 — one definition of "this still needs a decision".
@@ -158,7 +158,9 @@ export function selectNeedsDecision(
       (task) =>
         task.area_id === areaId &&
         (task.status === "active" ||
-          (task.status === "scheduled" && needsPlacement(state, task, now))),
+          (task.status === "scheduled" &&
+            (needsPlacement(state, task, now) ||
+              canStartLate(state, task, now)))),
     )
     .map((task) => ({
       task,

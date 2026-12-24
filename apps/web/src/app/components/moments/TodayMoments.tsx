@@ -699,9 +699,13 @@ function TodayMomentsContent({
     [accentAreaColor, accentThemeMounted, resolvedTheme],
   );
 
-  const [skippedTaskIds, setSkippedTaskIds] = useState<
-    ReadonlySet<string | null>
-  >(() => new Set());
+  const rotation = localDayStamp(now);
+  const [skips, setSkips] = useState<{
+    rotation: string;
+    ids: ReadonlySet<string | null>;
+  } | null>(null);
+  const skippedTaskIds = skips?.rotation === rotation ? skips.ids : undefined;
+  const resetSuggestions = useCallback(() => setSkips(null), []);
   const [fallbackFocusMinutes] = useState(() => deviceTaskMinutes());
   const startVM = useMemo(
     () =>
@@ -1514,6 +1518,7 @@ function TodayMomentsContent({
     startVM,
     fallbackFocusMinutes,
     showToast,
+    onSessionEnded: resetSuggestions,
     setMoment,
     startTaskSession,
     markSession,
@@ -2314,11 +2319,17 @@ function TodayMomentsContent({
                     skippedTaskIds: skipped,
                     sessionMinutes: fallbackFocusMinutes,
                   });
-                  if (!next.firstMove) {
+                  const current = startVM.firstMove.taskId;
+                  if (!next.firstMove || next.firstMove.taskId === current) {
                     showToast("No other task is ready right now.");
                     return;
                   }
-                  setSkippedTaskIds(skipped);
+                  setSkips({
+                    rotation,
+                    ids: skipped.has(next.firstMove.taskId)
+                      ? new Set([current])
+                      : skipped,
+                  });
                 }}
                 /* C2-S4 (#687): this was a `router.push` to the legacy health
                  route — a jump clean out of the moments shell into the old

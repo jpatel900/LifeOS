@@ -1,5 +1,6 @@
 import type { Phase2MockTask } from "@/lib/types";
 import type { WorkflowState } from "./shared";
+import { findLiveSession } from "./liveSession";
 
 /**
  * Final UX Loop C2-S2 — one definition of "this still needs placing".
@@ -41,12 +42,7 @@ export function needsPlacement(
   now: Date,
 ): boolean {
   if (task.status !== "active" && task.status !== "scheduled") return false;
-  if (
-    state.executionSessions.some(
-      (session) => session.task_id === task.id && session.status === "running",
-    )
-  )
-    return false;
+  if (findLiveSession(state)?.task_id === task.id) return false;
   const midnight = new Date(now);
   midnight.setHours(0, 0, 0, 0);
   return !state.calendarBlocks.some(
@@ -55,6 +51,36 @@ export function needsPlacement(
       ["scheduled", "running"].includes(block.status) &&
       new Date(block.start_at).getTime() >= midnight.getTime(),
   );
+}
+
+// An expired hour is still a placement. Offer the task for a late start
+// and a Review decision without creating another block in Plan.
+export function canStartLate(
+  state: WorkflowState,
+  task: Phase2MockTask,
+  now: Date,
+): boolean {
+  if (
+    !["active", "scheduled"].includes(task.status) ||
+    findLiveSession(state)?.task_id === task.id
+  )
+    return false;
+  let expired = false;
+  for (const block of state.calendarBlocks) {
+    if (
+      block.task_id !== task.id ||
+      !["scheduled", "running"].includes(block.status)
+    )
+      continue;
+    if (new Date(block.end_at) > now) return false;
+    if (
+      block.status === "scheduled" &&
+      isSameCalendarDay(block.start_at, now) &&
+      new Date(block.end_at) <= now
+    )
+      expired = true;
+  }
+  return expired;
 }
 
 /**

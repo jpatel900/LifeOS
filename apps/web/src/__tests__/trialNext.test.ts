@@ -33,11 +33,24 @@ for (const scheduled of [false, true]) {
     expect(JSON.stringify(state)).toBe(before);
   });
 }
-it("does not pretend there is another task once all are skipped", () => {
+it("cycles back to the first task after all suggestions were passed over", () => {
   const state = pair();
   const options = {
     now: new Date(),
     skippedTaskIds: new Set(state.tasks.map((task) => task.id)),
   };
-  expect(buildStartVM(state, options).firstMove).toBeNull();
+  expect(buildStartVM(state, options).firstMove?.taskId).toBe(
+    buildStartVM(state, { now: options.now }).firstMove!.taskId,
+  );
+});
+
+it("returns the hidden task when the other one is finished", () => {
+  const state = pair();
+  const now = new Date();
+  const first = buildStartVM(state, { now }).firstMove!.taskId;
+  const other = state.tasks.find((task) => task.id !== first)!;
+  other.status = "done";
+  const vm = buildStartVM(state, { now, skippedTaskIds: new Set([first]) });
+  expect(vm.firstMove?.taskId).toBe(first);
+  expect(vm.focusItems[0].taskId).toBe(first);
 });

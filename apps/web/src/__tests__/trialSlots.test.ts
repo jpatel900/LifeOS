@@ -74,6 +74,29 @@ it("retains an actual running session even if task status changed", () => {
   expect(getWipSlotHolders(running)).toHaveLength(1);
 });
 
+it("does not mistake an account partial without minutes for a live session", () => {
+  const state = startLatestScheduledTask(yesterday());
+  const task = state.tasks[0];
+  const session = state.executionSessions[0];
+  session.outcome = "partial";
+  session.actual_minutes = null;
+  session.status = "running";
+  task.status = "active";
+  expect(needsPlacement(state, task, new Date())).toBe(true);
+  task.status = "done";
+  expect(getWipSlotHolders(state)).toEqual([]);
+});
+
+it("keeps a paused session live after midnight", () => {
+  const state = startLatestScheduledTask(yesterday());
+  state.executionSessions[0].status = "paused";
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  expect(needsPlacement(state, state.tasks[0], tomorrow)).toBe(false);
+  state.tasks[0].status = "blocked";
+  expect(getWipSlotHolders(state)).toHaveLength(1);
+});
+
 it("keeps a session that crosses midnight out of To place", () => {
   const running = startLatestScheduledTask(yesterday());
   const tomorrow = new Date();

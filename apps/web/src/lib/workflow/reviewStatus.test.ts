@@ -42,6 +42,11 @@ function inventorySeedState(): ReturnType<typeof workflowSeed> {
   return planLatestActiveTask(state, 9);
 }
 
+function beforePlacement(state: ReturnType<typeof workflowSeed>) {
+  const block = state.calendarBlocks.find((item) => item.task_id)!;
+  return new Date(Date.parse(block.start_at) - 60_000);
+}
+
 function oneMissedBlockState(): ReturnType<typeof workflowSeed> {
   let state = workflowSeed();
   state = captureWorkflow(state, "The thing the day went past.");
@@ -75,12 +80,16 @@ const NEEDS_DECISION_SURFACES: ReadonlyArray<{
   {
     name: "shared selector (the Review sheet's and /review's list)",
     count: (state) =>
-      countNeedsDecision(selectNeedsDecision(state, GOLDEN_AREA_ID)),
+      countNeedsDecision(
+        selectNeedsDecision(state, GOLDEN_AREA_ID, beforePlacement(state)),
+      ),
   },
   {
     name: "cockpit view model — vm.reviewQueue",
     count: (state) =>
-      buildCockpitViewModel(state, GOLDEN_AREA_ID, true).reviewQueue.length,
+      buildCockpitViewModel(state, GOLDEN_AREA_ID, true, {
+        now: beforePlacement(state),
+      }).reviewQueue.length,
   },
 ];
 
@@ -104,25 +113,38 @@ describe("what needs a decision has one answer (C2-S3)", () => {
     const scheduled = state.tasks.filter((task) => task.status === "scheduled");
     expect(scheduled).toHaveLength(1);
 
-    const items = selectNeedsDecision(state, GOLDEN_AREA_ID);
+    const items = selectNeedsDecision(
+      state,
+      GOLDEN_AREA_ID,
+      beforePlacement(state),
+    );
     expect(items.map((item) => item.task.id)).not.toContain(scheduled[0].id);
   });
 
   it("returns yesterday's scheduled task to Review for Put off or Drop", () => {
     const state = inventorySeedState();
     const task = state.tasks.find((item) => item.status === "scheduled")!;
-    const block = state.calendarBlocks.find((item) => item.task_id === task.id)!;
+    const block = state.calendarBlocks.find(
+      (item) => item.task_id === task.id,
+    )!;
     const tomorrow = new Date(block.start_at);
     tomorrow.setHours(24, 0, 0, 0);
     const reason = (next: typeof state, now = tomorrow) =>
-      buildCockpitViewModel(next, GOLDEN_AREA_ID, true, { now }).reviewQueue
-        .find((item) => item.task.id === task.id)?.reason;
-    expect(reason(state, new Date(tomorrow.getTime() - 1))).toBeUndefined();
+      buildCockpitViewModel(next, GOLDEN_AREA_ID, true, {
+        now,
+      }).reviewQueue.find((item) => item.task.id === task.id)?.reason;
+    expect(
+      reason(state, new Date(Date.parse(block.end_at) - 1)),
+    ).toBeUndefined();
+    expect(reason(state, new Date(block.end_at))).toBe("open");
+    expect(reason(state, new Date(tomorrow.getTime() - 1))).toBe("open");
     expect(reason(state)).toBe("open");
     const deferred = deferTask(state, task.id);
     expect(reason(deferred)).toBe("backlog");
     const dropped = dropTask(state, task.id);
-    expect(dropped.tasks.find((item) => item.id === task.id)?.status).toBe("dropped");
+    expect(dropped.tasks.find((item) => item.id === task.id)?.status).toBe(
+      "dropped",
+    );
     expect(reason(dropped)).toBeUndefined();
   });
 

@@ -70,6 +70,7 @@ interface UseFlowFocusSessionOptions {
   startVM: StartVM;
   fallbackFocusMinutes: number;
   showToast(message: string, action?: ToastAction): void;
+  onSessionEnded?(): void;
   setMoment(moment: MomentValue): void;
   startTaskSession: ReturnType<typeof useWorkflow>["startTaskSession"];
   markSession: ReturnType<typeof useWorkflow>["markSession"];
@@ -143,6 +144,7 @@ export function useFlowFocusSession({
   startVM,
   fallbackFocusMinutes,
   showToast,
+  onSessionEnded,
   setMoment,
   startTaskSession,
   markSession,
@@ -556,6 +558,7 @@ export function useFlowFocusSession({
         // strips the param if the form was adopted from the URL (a reload)
         // or Back already left its entry while the save was in flight.
         closeEndOverlay();
+        onSessionEnded?.();
       }
       showToast(endSessionToast(outcome, result));
     },
@@ -566,6 +569,7 @@ export function useFlowFocusSession({
       session.remaining,
       state,
       showToast,
+      onSessionEnded,
       closeEndOverlay,
     ],
   );

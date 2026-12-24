@@ -16,6 +16,7 @@ import {
   selectUnsortedCapturesInScope,
 } from "@/lib/workflow/captureStatus";
 import { selectBackTodayTasks } from "@/lib/workflow/backToday";
+import { canStartLate } from "@/lib/workflow/planStatus";
 import { hasLaunchSequenceStep } from "@/lib/workflow/shared";
 import {
   MS_PER_DAY,
@@ -242,7 +243,7 @@ interface StartVMOptions {
 
 /**
  * Deterministic pre-S5 firstMove precedence: now-block > upcoming-block >
- * oldest active task > null. Replace this derivation wholesale once S5
+ * unstarted earlier block > oldest active task > null. Replace this derivation wholesale once S5
  * scheduling intelligence exists — the precedence order is a placeholder,
  * not a product commitment.
  */
@@ -278,6 +279,21 @@ function deriveFirstMove(
         ? minutesBetween(raw.start_at, raw.end_at)
         : taskMinutes(undefined, sessionMinutes),
       taskId: raw?.task_id ?? null,
+    };
+  }
+
+  for (const block of blocks) {
+    if (block.state !== "past") continue;
+    const raw = findRawBlock(state, block.id);
+    if (raw?.status !== "scheduled") continue;
+    const task = state.tasks.find((item) => item.id === raw.task_id);
+    if (!task || !canStartLate(state, task, now)) continue;
+    return {
+      title: block.title,
+      why: "Scheduled earlier today",
+      areaLabel: block.meta,
+      estMinutes: minutesBetween(raw.start_at, raw.end_at),
+      taskId: task.id,
     };
   }
 
@@ -742,19 +758,18 @@ export function buildStartVM(
   const waitingOn = buildWaitingOn(state, now);
   const areas = buildAreaHealth(state, now, waitingOn);
   const skipped = options.skippedTaskIds;
-  // Today's unfinished blocks remain available in Plan. Do not replay them
-  // as the fallback suggestion. A later booking still wins on its own.
-  const pastTasks = new Set(
+  // Skip marks a block missed. An expired, unstarted block is still usable.
+  const missedTasks = new Set(
     blocks
-      .filter((block) => block.state === "past")
+      .filter((block) => findRawBlock(state, block.id)?.status === "missed")
       .map((block) => findRawBlock(state, block.id)?.task_id),
   );
   const suggestions =
-    skipped?.size || pastTasks.size
+    skipped?.size || missedTasks.size
       ? {
           ...state,
           tasks: state.tasks.filter(
-            (task) => !skipped?.has(task.id) && !pastTasks.has(task.id),
+            (task) => !skipped?.has(task.id) && !missedTasks.has(task.id),
           ),
         }
       : state;
@@ -770,6 +785,11 @@ export function buildStartVM(
     options.sessionMinutes,
     selectedAreaId,
   );
+  // "Not this" rotates suggestions. It must never empty a nonempty list
+  // when the last alternative is finished or removed.
+  if (!firstMove && skipped?.size) {
+    return buildStartVM(state, { ...options, skippedTaskIds: undefined });
+  }
 
   // #1026: scoped like the triage sheet this count opens, so "N thoughts
   // waiting" and the rows behind "Decide now" can never disagree.
