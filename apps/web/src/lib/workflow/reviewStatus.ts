@@ -108,7 +108,36 @@ export function selectNeedsDecision(
 ): ReviewQueueItem[] {
   if (!areaId) return [];
 
-  const fromSessions = state.executionSessions
+  // Account and device rows can arrive in either order. A live attempt
+  // takes priority, then the most recent timestamp. Keep input order on ties.
+  const latest = new Map<string, Phase2MockExecutionSession>();
+  const when = (row: Phase2MockExecutionSession) =>
+    row.outcome === "in_progress"
+      ? Infinity
+      : Date.parse(row.created_at ?? "") || 0;
+  for (const row of state.executionSessions) {
+    if (!row.task_id) continue;
+    const prior = latest.get(row.task_id);
+    if (!prior || when(row) > when(prior)) latest.set(row.task_id, row);
+  }
+  const midnight = new Date(now);
+  midnight.setHours(0, 0, 0, 0);
+  const placed = new Set(
+    state.calendarBlocks
+      .filter(
+        (block) =>
+          ["scheduled", "running"].includes(block.status) &&
+          Date.parse(block.start_at) >= midnight.getTime(),
+      )
+      .map((block) => block.task_id),
+  );
+  const open = (task: Phase2MockTask) =>
+    task.area_id === areaId &&
+    latest.get(task.id)?.outcome !== "in_progress" &&
+    (task.status === "blocked" || task.status === "backlog"
+      ? !placed.has(task.id)
+      : needsPlacement(state, task, now) || canStartLate(state, task, now));
+  const fromSessions = Array.from(latest.values())
     .filter(
       (session) =>
         session.area_id === areaId &&
@@ -117,7 +146,7 @@ export function selectNeedsDecision(
     )
     .map((session) => {
       const task = state.tasks.find((item) => item.id === session.task_id);
-      if (!task) return null;
+      if (!task || !open(task)) return null;
       return {
         task,
         block:
@@ -139,7 +168,14 @@ export function selectNeedsDecision(
     .filter((block) => block.area_id === areaId && block.status === "missed")
     .map((block) => {
       const task = state.tasks.find((item) => item.id === block.task_id);
-      if (!task) return null;
+      if (!task || !open(task)) return null;
+      const newest = latest.get(task.id);
+      if (
+        newest &&
+        newest.calendar_block_id !== block.id &&
+        when(newest) >= Date.parse(block.end_at)
+      )
+        return null;
       return {
         task,
         block,
@@ -153,7 +189,7 @@ export function selectNeedsDecision(
     .filter((item): item is NonNullable<typeof item> => Boolean(item));
 
   const fromBlockedTasks = state.tasks
-    .filter((task) => task.area_id === areaId && task.status === "blocked")
+    .filter((task) => task.status === "blocked" && open(task))
     .map((task) => ({
       task,
       block:
@@ -168,11 +204,7 @@ export function selectNeedsDecision(
   const fromDoToday = state.tasks
     .filter(
       (task) =>
-        task.area_id === areaId &&
-        (task.status === "active" ||
-          (task.status === "scheduled" &&
-            (needsPlacement(state, task, now) ||
-              canStartLate(state, task, now)))),
+        (task.status === "active" || task.status === "scheduled") && open(task),
     )
     .map((task) => ({
       task,
@@ -182,7 +214,7 @@ export function selectNeedsDecision(
     }));
 
   const fromBacklog = state.tasks
-    .filter((task) => task.area_id === areaId && task.status === "backlog")
+    .filter((task) => task.status === "backlog" && open(task))
     .map((task) => ({
       task,
       block: null,

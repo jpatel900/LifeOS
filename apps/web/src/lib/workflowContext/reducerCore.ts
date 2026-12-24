@@ -599,14 +599,22 @@ export function mergePersistedSessions(
     return echo !== undefined;
   };
 
+  // Starts are device-only. Even an identical task/block pair can be a
+  // previous attempt. Never alias a live clock to a finished account row.
+  const liveIds = new Set(
+    localRows
+      .filter((row) => row.outcome === "in_progress")
+      .map((row) => row.id),
+  );
   return [
-    ...persistedRows,
+    ...persistedRows.filter((row) => !liveIds.has(row.id)),
     ...localRows.filter(
       (row) =>
-        !persistedIds.has(row.id) &&
-        !isUuid(row.id) &&
-        !twinArrived(row.id) &&
-        !isEchoOfPersisted(row),
+        row.outcome === "in_progress" ||
+        (!persistedIds.has(row.id) &&
+          !isUuid(row.id) &&
+          !twinArrived(row.id) &&
+          !isEchoOfPersisted(row)),
     ),
   ];
 }

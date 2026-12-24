@@ -190,8 +190,9 @@ describe("buildStartVM — schedule block mapping", () => {
         makeBlock({
           id: "b-running",
           status: "running",
-          start_at: atTodayHour(20),
-          end_at: atTodayHour(21),
+          // 20:00 UTC is tomorrow in India. Pin the local day on this surface.
+          start_at: new Date(new Date(NOW).setHours(20, 0, 0, 0)).toISOString(),
+          end_at: new Date(new Date(NOW).setHours(21, 0, 0, 0)).toISOString(),
         }),
       ],
     });

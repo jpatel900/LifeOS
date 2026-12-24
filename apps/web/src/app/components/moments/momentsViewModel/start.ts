@@ -18,7 +18,7 @@ import {
 import { selectBackTodayTasks } from "@/lib/workflow/backToday";
 import { canStartLate } from "@/lib/workflow/planStatus";
 import { resolveSelectedArea } from "@/lib/areaAccent";
-import { isFinishedPartial } from "@/lib/workflow/reviewStatus";
+import { selectNeedsDecision } from "@/lib/workflow/reviewStatus";
 import { hasLaunchSequenceStep } from "@/lib/workflow/shared";
 import {
   MS_PER_DAY,
@@ -537,21 +537,24 @@ function deriveRecoveryNudge(
   yesterday.setDate(yesterday.getDate() - 1);
   const area = resolveSelectedArea(state.areas, selectedAreaId);
   if (!area) return null;
-  const partialSessions = state.executionSessions.filter(
-    (session) => session.area_id === area.id && isFinishedPartial(session),
+  const decisions = new Map(
+    selectNeedsDecision(state, area.id, now).map((item) => [
+      item.task.id,
+      item,
+    ]),
   );
   const isPartial = (block: WorkflowState["calendarBlocks"][number]) =>
-    partialSessions.some(
-      (session) =>
-        session.calendar_block_id === block.id &&
-        session.task_id === block.task_id,
-    );
+    !!block.task_id &&
+    decisions.get(block.task_id)?.reason === "partial" &&
+    decisions.get(block.task_id)?.session?.calendar_block_id === block.id;
 
   const missedYesterday = state.calendarBlocks
     .filter(
       (block) =>
         block.area_id === area.id &&
-        (block.status === "missed" ||
+        ((block.status === "missed" &&
+          !!block.task_id &&
+          decisions.get(block.task_id)?.block?.id === block.id) ||
           (block.status === "scheduled" && isPartial(block))) &&
         block.task_id !== null &&
         state.tasks.some((task) => task.id === block.task_id) &&

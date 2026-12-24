@@ -327,3 +327,27 @@ describe("runEndSessionPolicy", () => {
     );
   });
 });
+
+it.each(outcomes)(
+  "keeps the selected %s outcome at zero for generated criteria",
+  async (outcome) => {
+    const deps = dependencies();
+    await runEndSessionPolicy(
+      {
+        outcome,
+        actualMinutes: 25,
+        note: null,
+        capReached: true,
+        task: {
+          id: "t",
+          definitionOfDone:
+            "Complete the first useful move and note the outcome.",
+          taskType: null,
+        },
+      },
+      deps,
+    );
+    expect(deps.prompt).not.toHaveBeenCalled();
+    expect(deps.markSession).toHaveBeenCalledWith(outcome, 25, null);
+  },
+);

@@ -432,7 +432,7 @@ describe("TodayMoments — FR-028 re-entry return ritual", () => {
     expect(
       screen.getByTestId("re-entry-recovery-refused-task").textContent,
     ).toBe("");
-    expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
+    expect(screen.getByTestId("today-moments-toast")).not.toHaveTextContent(
       "Closing the tab can discard your edit.",
     );
   });
