@@ -279,6 +279,46 @@ async function showRestoredFlow(page: Page) {
 }
 
 test.describe("#737 C1 card 1 — session truth", () => {
+  test("a late peer ignores an expired clock and leaves its owner able to save", async ({
+    page,
+    context,
+  }) => {
+    const options = { scheduled: false, blockless: true, ready: true };
+    await openHome(page, options);
+    await page.getByTestId("first-move-start").click();
+    await expect(page.getByTestId("current-block-hero-done")).toBeVisible();
+    const clock = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key)!),
+      RUNNING_SESSION_KEY,
+    );
+    expect(clock.session_id).toBeTruthy();
+    const peer = await context.newPage();
+    try {
+      await peer.clock.setFixedTime(
+        new Date(clock.started_at_ms + 13 * 3600000),
+      );
+      await openHome(peer, options);
+      await peer.getByTestId("moment-switcher-flow").click();
+      await expect(peer.getByTestId("flow-moment-empty")).toBeVisible();
+      expect(
+        await peer.evaluate(
+          (key) => JSON.parse(localStorage.getItem(key) ?? "null")?.session_id,
+          RUNNING_SESSION_KEY,
+        ),
+      ).toBe(clock.session_id);
+      expect(await sessionWrites(peer)).toHaveLength(0);
+      await endSessionAs(page, "partial", 9, "Original tab only");
+      await expect(page.getByTestId("end-session-sheet")).toHaveCount(0);
+      await expect.poll(async () => (await sessionWrites(peer)).length).toBe(1);
+      expect((await sessionWrites(peer))[0]).toMatchObject({
+        client_write_id: clock.session_id,
+        payload: { outcome: "partial", actual_minutes: 9 },
+      });
+    } finally {
+      await peer.close();
+    }
+  });
+
   test("an open tab can save its own clock after twelve hours", async ({
     page,
   }) => {

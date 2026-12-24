@@ -100,6 +100,31 @@ async function runSession(
   await expect(page.getByTestId("start-moment")).toBeVisible();
 }
 
+test("a skipped morning task returns for its new afternoon hour", async ({
+  page,
+}) => {
+  const title = "Check the sample timetable";
+  await doToday(page, title);
+  await page.getByTestId("pipeline-overview-stage-plan").click();
+  await place(page, title, 10);
+  await closeSheet(page);
+  await page.clock.setFixedTime(new Date("2026-09-15T10:00:00Z"));
+  await page.reload();
+  await runSession(page, title, "skipped");
+  await expect(suggestion(page).filter({ hasText: title })).toHaveCount(0);
+  await page.getByTestId("pipeline-overview-stage-plan").click();
+  await place(page, title, 15);
+  await closeSheet(page);
+  await page.clock.setFixedTime(new Date("2026-09-15T15:00:00Z"));
+  await page.reload();
+  await expect(suggestion(page)).toHaveText(title);
+  await expect(page.getByTestId("first-move-start")).toBeEnabled();
+  const rows = page.getByTestId("schedule-block").filter({ hasText: title });
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toHaveAttribute("data-state", "past");
+  await expect(rows.last()).toHaveAttribute("data-state", "now");
+});
+
 test("three tasks together: start late, finish, skip, put off and return next morning", async ({
   page,
 }) => {
