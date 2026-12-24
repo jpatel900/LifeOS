@@ -186,9 +186,10 @@ describe("TodayMoments — moment-switching journeys", () => {
     restoreFetch();
   });
 
-  it.each([false, true])(
-    "checks a missing clock task only after readback (offline %s)",
-    async (offline) => {
+  it.each(["absent", "offline", "signed out"])(
+    "checks a missing clock task only after readback (%s)",
+    async (mode) => {
+      const offline = mode === "offline";
       const original = workflowContext.useWorkflow;
       const status = vi
         .spyOn(window.navigator, "onLine", "get")
@@ -204,19 +205,26 @@ describe("TodayMoments — moment-switching journeys", () => {
       });
       const spy = vi
         .spyOn(workflowContext, "useWorkflow")
-        .mockImplementation(() => ({
-          ...original(),
-          sessionReadComplete: true,
-          resolveSessionTaskId: () => null,
-        }));
+        .mockImplementation(() => {
+          const value = original();
+          return {
+            ...value,
+            syncStatus: {
+              ...value.syncStatus,
+              signedOut: mode === "signed out",
+            },
+            sessionReadComplete: mode !== "signed out",
+            resolveSessionTaskId: () => null,
+          };
+        });
       try {
         renderToday({ initialMoment: "flow" });
-        if (offline) {
+        if (mode !== "absent") {
           fireEvent.click(await screen.findByTestId("current-block-hero-done"));
           fireEvent.click(await screen.findByTestId("end-session-save"));
           await waitFor(() =>
             expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
-              /offline/i,
+              offline ? /offline/i : /sign in/i,
             ),
           );
           expect(window.localStorage.getItem(RUNNING_SESSION_KEY)).toContain(

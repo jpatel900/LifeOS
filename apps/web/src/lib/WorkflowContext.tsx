@@ -1146,8 +1146,23 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           }
           return receipt;
         },
-        syncExecutionSession: (args) =>
-          syncJournaledExecutionSession(client, args),
+        syncExecutionSession: async (args) => {
+          const generation = deviceIdentityGenerationRef.current;
+          const receipt = await syncJournaledExecutionSession(client, args);
+          const localId = "focus-" + args.client_write_id;
+          if (
+            receipt.sessionId &&
+            generation === deviceIdentityGenerationRef.current &&
+            stateRef.current.executionSessions.some(
+              (row) =>
+                row.id === localId &&
+                row.outcome === args.outcome &&
+                row.actual_minutes === args.actual_minutes,
+            )
+          )
+            recordReplayAlias("sessions", localId, receipt.sessionId);
+          return receipt;
+        },
         // Late id resolution: a win journalled while signed out carries only its
         // workflow-local task id. By replay time the account rows have loaded,
         // so the mapping may now exist. If it still does not, the dispatcher
@@ -4068,7 +4083,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         )
       )
         return false;
-      const clock = readRunningSession(Date.now, "active");
+      const clock = readRunningSession();
       const next = releaseMissingClock(
         current,
         clock?.sessionId,

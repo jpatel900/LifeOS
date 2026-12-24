@@ -122,7 +122,7 @@ function reviewSaveMessage(
     case "local-only":
       return `${success} — ${SAVED_ON_THIS_DEVICE_SHORT}`;
     case "refused":
-      return "Your choice was not saved. Check the open-work limit notice.";
+      return "Today is full. Finish or put off one task first.";
     case "unchanged":
       return "Nothing changed. Refresh to check this task.";
     case "refused-google-event":

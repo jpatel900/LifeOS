@@ -118,3 +118,21 @@ it("offers a partial again after hours but keeps a skipped Google task off Start
     ).toBe(outcome === "partial");
   }
 });
+
+it("offers the same task at 15:00 after skipping its morning block", () => {
+  let state = schedule(true);
+  const taskId = state.tasks[0]!.id;
+  state = markCurrentSession(startExecutionSession(state, taskId), "skipped");
+  state = planTaskAtHour(state, taskId, 15);
+  const now = new Date();
+  now.setHours(15, 0, 0, 0);
+  expect(
+    state.calendarBlocks.some(
+      (b) =>
+        b.task_id === taskId &&
+        b.status === "scheduled" &&
+        new Date(b.start_at).getHours() === 15,
+    ),
+  ).toBe(true);
+  expect(buildStartVM(state, { now }).firstMove?.taskId).toBe(taskId);
+});

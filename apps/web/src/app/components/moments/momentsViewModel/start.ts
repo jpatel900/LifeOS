@@ -777,7 +777,7 @@ export function buildStartVM(
   const areas = buildAreaHealth(state, now, waitingOn);
   const skipped = options.skippedTaskIds;
   // The verdict distinguishes Skip from Partial even for an open Google block.
-  const skippedBlockTasks = new Set(
+  const skippedBlocks = new Set(
     blocks
       .filter(
         (block) =>
@@ -785,8 +785,24 @@ export function buildStartVM(
             (row) => row.calendar_block_id === block.id,
           )?.outcome === "skipped",
       )
-      .map((block) => findRawBlock(state, block.id)?.task_id),
+      .map((block) => block.id),
   );
+  const skippedBlockTasks = new Set<string>();
+  for (const id of skippedBlocks) {
+    const skippedBlock = findRawBlock(state, id);
+    if (!skippedBlock?.task_id) continue;
+    const replaced = blocks.some((block) => {
+      const raw = findRawBlock(state, block.id);
+      return (
+        raw &&
+        raw.task_id === skippedBlock.task_id &&
+        !skippedBlocks.has(raw.id) &&
+        ["scheduled", "running"].includes(raw.status) &&
+        Date.parse(raw.start_at) > Date.parse(skippedBlock.start_at)
+      );
+    });
+    if (!replaced) skippedBlockTasks.add(skippedBlock.task_id);
+  }
   const suggestions =
     skipped?.size || skippedBlockTasks.size
       ? {
@@ -797,10 +813,10 @@ export function buildStartVM(
         }
       : state;
   const candidateBlocks =
-    skipped?.size || skippedBlockTasks.size
+    skipped?.size || skippedBlocks.size
       ? blocks.filter(
           (block) =>
-            !skippedBlockTasks.has(findRawBlock(state, block.id)?.task_id) &&
+            !skippedBlocks.has(block.id) &&
             !skipped?.has(findRawBlock(state, block.id)?.task_id ?? null),
         )
       : blocks;

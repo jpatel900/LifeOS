@@ -128,10 +128,7 @@ export function readRunningSession(
   // Only a new mount asks whether to offer an abandoned clock. An open
   // tab still needs the identity to pause, extend or finish its own work.
   if (purpose === "restore" && now() - parsed.started_at_ms >= STALE_AFTER_MS) {
-    // Abandoned, not running. Drop it rather than offering the user a way
-    // back into a session they left behind — and record nothing, because
-    // they never chose an outcome for it.
-    clearRunningSession();
+    // Another tab may still be finishing this exact clock. Ignore it here.
     return null;
   }
 

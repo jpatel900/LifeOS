@@ -760,7 +760,7 @@ describe("ReviewSheet account save truth", () => {
     );
     await waitFor(() =>
       expect(toast).toHaveBeenCalledWith(
-        expect.stringContaining("open-work limit"),
+        expect.stringContaining("Today is full"),
       ),
     );
     expect(screen.getByTestId("task-status")).toHaveTextContent("backlog");

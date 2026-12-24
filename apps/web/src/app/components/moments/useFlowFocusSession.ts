@@ -98,6 +98,7 @@ interface UseFlowFocusSessionOptions {
   releaseOrphanedSession: ReturnType<
     typeof useWorkflow
   >["releaseOrphanedSession"];
+  signedOut: boolean;
   sessionReadComplete: boolean;
   resolveSessionTaskId: ReturnType<typeof useWorkflow>["resolveSessionTaskId"];
   startTaskSession: ReturnType<typeof useWorkflow>["startTaskSession"];
@@ -176,6 +177,7 @@ export function useFlowFocusSession({
   setMoment,
   startTaskSession,
   resolveSessionTaskId,
+  signedOut,
   sessionReadComplete,
   releaseOrphanedSession,
   markSession,
@@ -272,9 +274,7 @@ export function useFlowFocusSession({
             : row.task_id !== session.activeTaskId)),
     );
     if (orphan && releaseOrphanedSession(orphan.id))
-      showToast(
-        "The previous clock ended. No additional minutes were recorded in this tab.",
-      );
+      showToast("The previous clock ended. Nothing was recorded.");
   }, [
     hydrated,
     session,
@@ -589,7 +589,7 @@ export function useFlowFocusSession({
       };
 
       if (
-        readRunningSession(Date.now, "active") ||
+        readRunningSession() ||
         session.total > 0 ||
         state.executionSessions.some((row) => row.outcome === "in_progress")
       ) {
@@ -729,7 +729,9 @@ export function useFlowFocusSession({
         showToast(
           navigator.onLine === false
             ? "You’re offline. Your clock is kept on this device. Reconnect to save."
-            : "Your session task is still loading. Try again when it is available.",
+            : signedOut
+              ? "Sign in to the account that started this session. Your clock is kept on this device."
+              : "Your session task is still loading. Try again when it is available.",
         );
         return;
       }
@@ -839,6 +841,7 @@ export function useFlowFocusSession({
       showToast(endSessionToast(outcome, result));
     },
     [
+      signedOut,
       deferTaskWithSession,
       discardUnrecorded,
       session.activeTaskId,

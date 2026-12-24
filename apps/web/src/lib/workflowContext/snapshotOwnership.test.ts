@@ -946,14 +946,19 @@ describe("snapshot state ownership (#967)", () => {
   });
 });
 
+import { syncJournaledExecutionSession } from "../data/workflow/execution";
 import { markCurrentSession } from "../workflow/execution";
 it.each(["partial", "skipped", "stuck"] as const)(
   "clears pending work on a confirmed %s session read",
-  (status) => {
+  async (status) => {
     const initial = accountTask();
+    const sessionId = "93f353a7-a0c0-4a47-b02d-6865dcaf96b0";
     const started = trackSnapshotChanges(
       initial,
-      startExecutionSession(initial, TASK_ID),
+      startExecutionSession(initial, TASK_ID, {
+        sessionId,
+        startedAtMs: Date.now(),
+      }),
     );
     const ended = trackSnapshotChanges(
       started,
@@ -972,10 +977,52 @@ it.each(["partial", "skipped", "stuck"] as const)(
             : ("stuck" as const),
     };
     const ids = aliases();
-    ids.sessions.set(local.id, remote.id);
-    const synced = workflowReducer(ended, {
+
+    const input = {
+      client_write_id: sessionId,
+      task_id: TASK_ID,
+      calendar_block_id: null,
+      outcome: remote.outcome,
+      actual_minutes: 7,
+      paused_minutes: 0,
+      distraction_minutes: 0,
+      productivity_rating: 1,
+      notes: remote.notes ?? null,
+      cap_outcome: null,
+      defer_task: false,
+    };
+    const send = (key: string) =>
+      syncJournaledExecutionSession(
+        {
+          from: () => {
+            throw new Error("unexpected query");
+          },
+          auth: {
+            getUser: async () => ({
+              data: { user: { id: remote.user_id } },
+              error: null,
+            }),
+          },
+          rpc: async () => ({
+            data: { session: { ...remote, client_write_id: key } },
+            error: null,
+          }),
+        },
+        input,
+      );
+    const unrelated = await send("unrelated");
+    expect(unrelated.sessionId).toBeUndefined();
+    const receipt = await send(sessionId);
+    expect(receipt.sessionId).toBe(remote.id);
+    const confirmed = workflowReducer(ended, {
+      type: "recordAccountId",
+      family: "sessions",
+      localId: "focus-" + input.client_write_id,
+      accountId: receipt.sessionId!,
+    });
+    const synced = workflowReducer(confirmed, {
       type: "syncPersistedWorkflow",
-      cursor: snapshotCursor(ended),
+      cursor: snapshotCursor(confirmed),
       payload: {
         captures: [],
         tasks: ended.tasks,

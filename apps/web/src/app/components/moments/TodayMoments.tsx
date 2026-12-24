@@ -1515,6 +1515,7 @@ function TodayMomentsContent({
     handleAbandonDrift,
     hasActiveSession,
   } = useFlowFocusSession({
+    signedOut: !!syncStatus.signedOut,
     state,
     sheetActive: Boolean(activeSheet),
     now,
