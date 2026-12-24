@@ -945,3 +945,47 @@ describe("snapshot state ownership (#967)", () => {
     expect(switched.snapshotOwnership?.rows.tasks).toBeUndefined();
   });
 });
+
+import { markCurrentSession } from "../workflow/execution";
+it.each(["partial", "skipped", "stuck"] as const)(
+  "clears pending work on a confirmed %s session read",
+  (status) => {
+    const initial = accountTask();
+    const started = trackSnapshotChanges(
+      initial,
+      startExecutionSession(initial, TASK_ID),
+    );
+    const ended = trackSnapshotChanges(
+      started,
+      markCurrentSession(started, status, { actualMinutes: 7 }),
+    );
+    const local = ended.executionSessions[0]!;
+    const remote = {
+      ...local,
+      id: "928547ac-521d-475b-9390-b1257c89d384",
+      productivity_rating: 1,
+      status:
+        status === "partial"
+          ? ("paused" as const)
+          : status === "skipped"
+            ? ("missed" as const)
+            : ("stuck" as const),
+    };
+    const ids = aliases();
+    ids.sessions.set(local.id, remote.id);
+    const synced = workflowReducer(ended, {
+      type: "syncPersistedWorkflow",
+      cursor: snapshotCursor(ended),
+      payload: {
+        captures: [],
+        tasks: ended.tasks,
+        proposals: [],
+        blocks: [],
+        sessions: [remote],
+        reviewLog: [],
+        idAliases: ids,
+      },
+    });
+    expect(hasSnapshotWork(synced)).toBe(false);
+  },
+);

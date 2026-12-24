@@ -55,7 +55,13 @@ function blockAfterUnfinishedSession(block: CalendarBlock): CalendarBlock {
 export function startExecutionSession(
   state: WorkflowState,
   taskId: string,
+  identity?: { sessionId: string; startedAtMs: number },
 ): WorkflowState {
+  if (findLiveSession(state)) return state;
+  const localId = identity && `focus-${identity.sessionId}`;
+  if (localId && state.executionSessions.some((row) => row.id === localId)) {
+    return state;
+  }
   const task = state.tasks.find(
     (item) =>
       item.id === taskId && STARTABLE_TASK_STATUSES.includes(item.status),
@@ -67,27 +73,21 @@ export function startExecutionSession(
     (holder) => holder.task_id !== taskId,
   );
   if (holdersWithoutThisTask.length >= WIP_ENFORCEMENT_LIMIT) {
-    return withWipRefusal(
-      {
-        ...state,
-        calendarBlocks: state.calendarBlocks.filter(
-          (block) => block.task_id !== taskId,
-        ),
-      },
-      task,
-      "execute_start",
-    );
+    return withWipRefusal(state, task, "execute_start");
   }
 
   const block =
     state.calendarBlocks.find(
       (item) =>
         item.task_id === taskId &&
-        isSameCalendarDay(item.start_at, new Date()) &&
+        isSameCalendarDay(
+          item.start_at,
+          new Date(identity?.startedAtMs ?? Date.now()),
+        ) &&
         ["scheduled", "running"].includes(item.status),
     ) ?? null;
   const session: Phase2MockExecutionSession = {
-    id: nextId("session"),
+    id: localId ?? nextId("session"),
     user_id: task.user_id,
     area_id: task.area_id ?? "area-main-job",
     task_id: task.id,
@@ -116,7 +116,9 @@ export function startExecutionSession(
     // the account row carries (`execution_sessions.created_at`), and stamped
     // with the same `nowIso()` the other reducers in this layer already use
     // for `updated_at`.
-    created_at: nowIso(),
+    created_at: identity
+      ? new Date(identity.startedAtMs).toISOString()
+      : nowIso(),
   };
 
   return {
@@ -197,11 +199,15 @@ export function markCurrentSession(
       block.id === current.calendar_block_id && status === "completed"
         ? { ...block, status: "completed" }
         : block.id === current.calendar_block_id &&
-            (status === "missed" ||
-              status === "partial" ||
-              status === "skipped")
-          ? blockAfterUnfinishedSession(block)
-          : block,
+            status === "stuck" &&
+            block.status === "running"
+          ? { ...block, status: "scheduled" }
+          : block.id === current.calendar_block_id &&
+              (status === "missed" ||
+                status === "partial" ||
+                status === "skipped")
+            ? blockAfterUnfinishedSession(block)
+            : block,
     ),
     tasks: state.tasks.map((task) =>
       task.id === current.task_id && status === "completed"
@@ -211,5 +217,37 @@ export function markCurrentSession(
           : task,
     ),
     reviewLog: [`Session marked ${status}`, ...state.reviewLog],
+  };
+}
+
+// A clockless row has no chosen outcome. Release its block without creating
+// a session record or guessing how many minutes were worked.
+export function releaseMissingClock(
+  state: WorkflowState,
+  sessionId?: string,
+  taskId?: string | null,
+): WorkflowState {
+  const orphaned = state.executionSessions.filter(
+    (row) =>
+      row.outcome === "in_progress" &&
+      !(
+        taskId &&
+        (row.id.startsWith("focus-")
+          ? row.id === "focus-" + sessionId
+          : row.task_id === taskId)
+      ),
+  );
+  if (!orphaned.length) return state;
+  return {
+    ...state,
+    executionSessions: state.executionSessions.filter(
+      (row) => !orphaned.includes(row),
+    ),
+    calendarBlocks: state.calendarBlocks.map((block) =>
+      block.status === "running" &&
+      orphaned.some((row) => row.calendar_block_id === block.id)
+        ? { ...block, status: "scheduled" }
+        : block,
+    ),
   };
 }

@@ -66,6 +66,7 @@ import type { WorkflowState } from "../workflow";
 import type { AccountIdAliasFamily } from "../workflow/shared";
 import {
   persistedAreaIdForWorkflowId as findPersistedAreaIdForWorkflowId,
+  isUuid,
   persistedIdForLocalId,
 } from "./reducerCore";
 
@@ -153,6 +154,12 @@ function recordableOutcomeForStatus(
     default:
       return null;
   }
+}
+
+function clockWriteId(localId?: string): string | undefined {
+  if (!localId?.startsWith("focus-")) return undefined;
+  const id = localId.slice("focus-".length);
+  return isUuid(id) ? id : undefined;
 }
 
 export function createPersistenceSync(deps: PersistenceSyncDeps) {
@@ -1152,6 +1159,7 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     let journalled;
     try {
       journalled = await journalExecutionSessionWrite({
+        clientWriteId: clockWriteId(localSession.id),
         workflowTaskId: localSession.task_id,
         persistedTaskId,
         workflowBlockId: localSession.calendar_block_id,
@@ -1221,6 +1229,7 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     let journalled;
     try {
       journalled = await journalExecutionSessionWrite({
+        clientWriteId: clockWriteId(localSession?.id),
         workflowTaskId: localTaskId,
         persistedTaskId,
         workflowBlockId: localSession?.calendar_block_id ?? null,

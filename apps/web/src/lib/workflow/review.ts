@@ -1,3 +1,4 @@
+import { canAdmitWipTask, withWipRefusal } from "./wip";
 import {
   acceptedTaskDueAt,
   nowIso,
@@ -27,6 +28,8 @@ export function carryForwardTask(
     return state;
   }
 
+  if (!canAdmitWipTask(state, taskId))
+    return withWipRefusal(state, task, "plan_scheduling");
   return {
     ...state,
     calendarBlocks: cancelOpenBlocksForTask(state, taskId),

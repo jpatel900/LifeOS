@@ -6,6 +6,7 @@
 // pure reducer, persisted/local row merge helpers, and the policy-decision
 // key helpers. None of this closes over WorkflowProvider's hooks/refs, so it
 // is safe to import from anywhere.
+import { executionSessionStatuses } from "../types";
 import {
   Phase2AmbiguityAssessmentResponseSchema,
   Phase2CaptureItemSchema,
@@ -699,15 +700,7 @@ const CALENDAR_BLOCK_STATUSES = new Set([
   "missed",
   "cancelled",
 ]);
-const EXECUTION_SESSION_STATUSES = new Set([
-  "running",
-  "paused",
-  "completed",
-  "missed",
-  "distracted",
-  "stuck",
-  "stopped",
-]);
+const EXECUTION_SESSION_STATUSES = new Set<string>(executionSessionStatuses);
 const EXECUTION_OUTCOMES = new Set([
   // #737 C1 card 1: device-only "no verdict yet" (see Phase2MockExecutionSession).
   "in_progress",

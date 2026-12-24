@@ -134,9 +134,10 @@ export function selectNeedsDecision(
   const open = (task: Phase2MockTask) =>
     task.area_id === areaId &&
     latest.get(task.id)?.outcome !== "in_progress" &&
-    (task.status === "blocked" || task.status === "backlog"
-      ? !placed.has(task.id)
-      : needsPlacement(state, task, now) || canStartLate(state, task, now));
+    (task.status === "blocked" ||
+      (task.status === "backlog"
+        ? !placed.has(task.id)
+        : needsPlacement(state, task, now) || canStartLate(state, task, now)));
   const fromSessions = Array.from(latest.values())
     .filter(
       (session) =>

@@ -101,3 +101,20 @@ it("Skip excludes only the missed block, not another unstarted task", () => {
   expect(vm.blocks[1].state).toBe("past");
   expect(vm.focusItems.map((item) => item.taskId)).not.toContain(id);
 });
+
+it("offers a partial again after hours but keeps a skipped Google task off Start", () => {
+  for (const outcome of ["partial", "skipped"] as const) {
+    const state = schedule(true);
+    const block = state.calendarBlocks[0]!;
+    if (outcome === "skipped") block.google_event_id = "synthetic";
+    const result = markCurrentSession(
+      startExecutionSession(state, block.task_id!),
+      outcome,
+    );
+    const now = new Date();
+    now.setHours(20, 0, 0, 0);
+    expect(
+      buildStartVM(result, { now }).firstMove?.taskId === block.task_id,
+    ).toBe(outcome === "partial");
+  }
+});

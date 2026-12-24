@@ -78,3 +78,101 @@ it("uses the latest verdict even when the older partial arrived first", () => {
     ["open"],
   );
 });
+
+import {
+  startExecutionSession,
+  markCurrentSession,
+} from "@/lib/workflow/execution";
+import { carryForwardTask } from "@/lib/workflow/review";
+import {
+  loadStoredStateFromSession,
+  STORAGE_KEY,
+} from "@/lib/workflowContext/reducerCore";
+function placedTrial() {
+  const { state } = fixture();
+  state.executionSessions = [];
+  return planLatestActiveTask(state, 9);
+}
+it("keeps a placed Stuck task in Review", () => {
+  const state = placedTrial(),
+    task = state.tasks[0]!;
+  const stuck = markCurrentSession(
+    startExecutionSession(state, task.id),
+    "stuck",
+  );
+  expect(selectNeedsDecision(stuck, task.area_id)[0]?.reason).toBe("stuck");
+});
+it("refuses a fourth carry or start without removing the block", () => {
+  const state = placedTrial(),
+    task = state.tasks[0]!;
+  state.tasks = [
+    ...[1, 2, 3].map((n) => ({
+      ...task,
+      id: "holder-" + n,
+      status: "active" as const,
+    })),
+    task,
+  ];
+  const denied = startExecutionSession(state, task.id);
+  expect(denied.executionSessions).toHaveLength(0);
+  expect(denied.calendarBlocks).toEqual(state.calendarBlocks);
+  task.status = "blocked";
+  expect(carryForwardTask(state, task.id).wipRefusal?.refused_task_id).toBe(
+    task.id,
+  );
+});
+it("requires finishing the first clock before a second start", () => {
+  const { state, task } = fixture();
+  state.tasks.push({ ...task, id: "other" });
+  const first = startExecutionSession(state, task.id);
+  expect(startExecutionSession(first, "other")).toBe(first);
+  const next = startExecutionSession(
+    markCurrentSession(first, "partial", { actualMinutes: 7 }),
+    "other",
+  );
+  const done = markCurrentSession(next, "completed");
+  expect(
+    done.executionSessions.find((row) => row.task_id === task.id)
+      ?.actual_minutes,
+  ).toBe(7);
+  expect(
+    selectNeedsDecision(done, task.area_id).some(
+      (row) => row.task.id === task.id,
+    ),
+  ).toBe(true);
+});
+it.each(["partial", "skipped"] as const)(
+  "loads the whole tab after %s",
+  (status) => {
+    const state = placedTrial();
+    const ended = markCurrentSession(
+      startExecutionSession(state, state.tasks[0]!.id),
+      status,
+    );
+    try {
+      window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(ended));
+      expect(
+        loadStoredStateFromSession().state?.executionSessions[0]?.status,
+      ).toBe(status);
+    } finally {
+      window.sessionStorage.removeItem(STORAGE_KEY);
+    }
+  },
+);
+
+import { releaseMissingClock } from "@/lib/workflow/execution";
+it("releases a clockless row without inventing a verdict or removing its placement", () => {
+  const state = placedTrial();
+  const task = state.tasks[0]!;
+  const live = startExecutionSession(state, task.id, {
+    sessionId: "sample",
+    startedAtMs: Date.now(),
+  });
+  expect(releaseMissingClock(live, "sample", task.id)).toBe(live);
+  const released = releaseMissingClock(live);
+  expect(released.executionSessions).toEqual([]);
+  expect(released.calendarBlocks[0]?.status).toBe("scheduled");
+  expect(
+    startExecutionSession(released, task.id).executionSessions,
+  ).toHaveLength(1);
+});

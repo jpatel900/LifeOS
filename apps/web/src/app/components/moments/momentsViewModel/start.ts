@@ -776,26 +776,34 @@ export function buildStartVM(
   const waitingOn = buildWaitingOn(state, now);
   const areas = buildAreaHealth(state, now, waitingOn);
   const skipped = options.skippedTaskIds;
-  // Skip marks a block missed. An expired, unstarted block is still usable.
-  const missedTasks = new Set(
+  // The verdict distinguishes Skip from Partial even for an open Google block.
+  const skippedBlockTasks = new Set(
     blocks
-      .filter((block) => findRawBlock(state, block.id)?.status === "missed")
+      .filter(
+        (block) =>
+          state.executionSessions.find(
+            (row) => row.calendar_block_id === block.id,
+          )?.outcome === "skipped",
+      )
       .map((block) => findRawBlock(state, block.id)?.task_id),
   );
   const suggestions =
-    skipped?.size || missedTasks.size
+    skipped?.size || skippedBlockTasks.size
       ? {
           ...state,
           tasks: state.tasks.filter(
-            (task) => !skipped?.has(task.id) && !missedTasks.has(task.id),
+            (task) => !skipped?.has(task.id) && !skippedBlockTasks.has(task.id),
           ),
         }
       : state;
-  const candidateBlocks = skipped?.size
-    ? blocks.filter(
-        (block) => !skipped.has(findRawBlock(state, block.id)?.task_id ?? null),
-      )
-    : blocks;
+  const candidateBlocks =
+    skipped?.size || skippedBlockTasks.size
+      ? blocks.filter(
+          (block) =>
+            !skippedBlockTasks.has(findRawBlock(state, block.id)?.task_id) &&
+            !skipped?.has(findRawBlock(state, block.id)?.task_id ?? null),
+        )
+      : blocks;
   const firstMove = deriveFirstMove(
     suggestions,
     candidateBlocks,

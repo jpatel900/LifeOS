@@ -109,6 +109,27 @@ describe("#737 C1 card 1 — starting a session", () => {
     ).toHaveLength(1);
   });
 
+  it("restores the original start time once across completion", () => {
+    const state = emptyState({ tasks: [task("task-1", "active")] });
+    const identity = {
+      sessionId: "b1eb28a3-7040-4c82-93db-bca6d3c11487",
+      startedAtMs: Date.UTC(2026, 6, 25, 23, 45),
+    };
+    const started = startExecutionSession(state, "task-1", identity);
+    expect(started.executionSessions[0]).toMatchObject({
+      id: `focus-${identity.sessionId}`,
+      created_at: "2026-07-25T23:45:00.000Z",
+    });
+    expect(startExecutionSession(started, "task-1", identity)).toBe(started);
+    const completed = markCurrentSession(started, "completed", {
+      actualMinutes: 10,
+    });
+
+    expect(startExecutionSession(completed, "task-1", identity)).toBe(
+      completed,
+    );
+  });
+
   it("refuses to start on a task that is done", () => {
     // The widening is to STARTABLE statuses, not to everything: finished and
     // dropped work must not be startable.
@@ -281,4 +302,33 @@ describe("findLiveSession", () => {
       ),
     ).toBeNull();
   });
+});
+
+it("refusing a restore at capacity never removes the fourth task's blocks", () => {
+  const tasks = ["a", "b", "c", "d"].map((id) => task(id, "active"));
+  const state = emptyState({
+    tasks,
+    calendarBlocks: [
+      {
+        id: "old",
+        task_id: "d",
+        status: "scheduled",
+        user_id: USER_ID,
+        area_id: AREA_ID,
+        proposal_id: null,
+        google_event_id: null,
+        start_at: "2026-07-26T10:00:00Z",
+        end_at: "2026-07-26T11:00:00Z",
+        created_at: "2026-07-26T09:00:00Z",
+        updated_at: "2026-07-26T09:00:00Z",
+      },
+    ],
+  });
+  const next = startExecutionSession(state, "d", {
+    sessionId: "fourth",
+    startedAtMs: Date.now(),
+  });
+  expect(next.wipRefusal?.refused_task_id).toBe("d");
+  expect(next.calendarBlocks).toEqual(state.calendarBlocks);
+  expect(next.executionSessions).toHaveLength(0);
 });

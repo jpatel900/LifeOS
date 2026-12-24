@@ -1,5 +1,7 @@
 "use client";
 
+import { releaseMissingClock } from "./workflow/execution";
+import { readRunningSession } from "./execute/runningSession";
 import {
   createContext,
   type ReactNode,
@@ -44,6 +46,7 @@ import {
   type WipRefusal,
   type WorkflowState,
 } from "./workflow";
+import { MOCK_USER_ID } from "./mockData";
 import { taskHasGoogleBackedOpenBlock } from "./workflow/shared";
 import type { SessionSaveResult } from "./workflowContext/persistenceSync";
 import {
@@ -3304,9 +3307,47 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     return Boolean(localBlock);
   }
 
-  function startTaskSessionWithPersistence(taskId: string) {
+  function resolveSessionTaskId(taskId: string): string | null {
+    const tasks = stateRef.current.tasks;
+    const canonical = persistedIdForLocalId(
+      taskId,
+      persistedTaskIdByLocalIdRef.current,
+    );
+    const account = getDeviceAccount();
+    if (typeof account === "string") {
+      if (!areasReadbackSettled || !canonical) return null;
+      const matched = tasks.find((task) => task.id === canonical);
+      if (matched) return matched.user_id === account ? canonical : null;
+      return tasks.some(
+        (task) => task.id === taskId && task.user_id === account,
+      )
+        ? canonical
+        : null;
+    }
+    if (createSupabaseBrowserClient()) {
+      // Unknown identity must wait. A signed-out browser can resume only
+      // its own local task, never a parked snapshot or an account alias.
+      if (
+        account !== null ||
+        stateRef.current.snapshotOwnership?.userId ||
+        canonical
+      )
+        return null;
+      return tasks.some(
+        (task) => task.id === taskId && task.user_id === MOCK_USER_ID,
+      )
+        ? taskId
+        : null;
+    }
+    return tasks.some((task) => task.id === taskId) ? taskId : null;
+  }
+
+  function startTaskSessionWithPersistence(
+    taskId: string,
+    identity?: { sessionId: string; startedAtMs: number },
+  ) {
     const previous = stateRef.current;
-    const next = startExecutionSession(previous, taskId);
+    const next = startExecutionSession(previous, taskId, identity);
     const localSession = next.executionSessions.find(
       (session) =>
         !previous.executionSessions.some((item) => item.id === session.id),
@@ -3320,6 +3361,16 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         markPersistedSaveFailure(error);
       });
     }
+    return (
+      !!localSession ||
+      (!!identity &&
+        next.executionSessions.some(
+          (row) =>
+            row.id === "focus-" + identity.sessionId &&
+            row.task_id === taskId &&
+            row.outcome === "in_progress",
+        ))
+    );
   }
 
   async function markSessionWithPersistence(
@@ -3996,6 +4047,25 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       }
     },
     startTaskSession: startTaskSessionWithPersistence,
+    resolveSessionTaskId,
+    releaseOrphanedSession: (expectedId) => {
+      const current = stateRef.current;
+      if (
+        !current.executionSessions.some(
+          (row) => row.id === expectedId && row.outcome === "in_progress",
+        )
+      )
+        return false;
+      const clock = readRunningSession(Date.now, "active");
+      const next = releaseMissingClock(
+        current,
+        clock?.sessionId,
+        clock?.activeTaskId,
+      );
+      if (next === current) return false;
+      applyWorkflowState(next);
+      return true;
+    },
     markSession: markSessionWithPersistence,
     carryForwardTask: async (taskId) => {
       const previous = stateRef.current;

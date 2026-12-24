@@ -270,7 +270,12 @@ export interface WorkflowContextValue {
   planTaskAtHour: (taskId: string, hour: number) => boolean;
   updateTaskFirstTinyStep: (taskId: string, firstTinyStep: string) => void;
   unplanTask: (blockId: string) => void;
-  startTaskSession: (taskId: string) => void;
+  startTaskSession: (
+    taskId: string,
+    identity?: { sessionId: string; startedAtMs: number },
+  ) => boolean;
+  releaseOrphanedSession: (expectedId: string) => boolean;
+  resolveSessionTaskId: (taskId: string) => string | null;
   /**
    * #572 (state truth, execute/review contract): resolves only once the
    * outcome is persisted (or truthfully falls back to local-only). Local

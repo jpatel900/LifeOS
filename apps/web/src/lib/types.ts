@@ -24,6 +24,17 @@ export type Phase2MockProject = SharedProject;
 
 export type Phase2MockCalendarBlock = SharedCalendarBlock;
 
+export const executionSessionStatuses = [
+  "running",
+  "paused",
+  "completed",
+  "missed",
+  "distracted",
+  "stuck",
+  "stopped",
+  "partial",
+  "skipped",
+] as const;
 export interface Phase2MockExecutionSession {
   id: string;
   user_id: string;
@@ -35,16 +46,7 @@ export interface Phase2MockExecutionSession {
   paused_minutes?: number | null;
   distraction_minutes?: number | null;
   productivity_rating?: number | null;
-  status:
-    | "running"
-    | "paused"
-    | "completed"
-    | "missed"
-    | "distracted"
-    | "stuck"
-    | "stopped"
-    | "partial"
-    | "skipped";
+  status: (typeof executionSessionStatuses)[number];
   /**
    * #737 C1 card 1 — "user-chosen outcome only, never a silent 'partial'".
    *

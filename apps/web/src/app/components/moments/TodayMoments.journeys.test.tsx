@@ -1,6 +1,8 @@
 // #737-A slice 2: closing the day journals the review to IndexedDB before any
 // account write. jsdom has no IndexedDB, so without this polyfill the close-day
 // path would take the "the device refused to hold it" branch.
+import * as workflowContext from "@/lib/WorkflowContext";
+import { RUNNING_SESSION_KEY } from "@/lib/execute/runningSession";
 import "fake-indexeddb/auto";
 
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
@@ -52,6 +54,52 @@ afterEach(() => {
  * cases), capture-during-flow, and the close-day journey.
  */
 describe("TodayMoments — moment-switching journeys", () => {
+  it("does not open Flow or write a clock for a refused fourth start", async () => {
+    const restoreFetch = stubParseCaptureFetch();
+    const original = workflowContext.useWorkflow;
+    const refused = vi.fn(() => false);
+    const spy = vi
+      .spyOn(workflowContext, "useWorkflow")
+      .mockImplementation(() => {
+        const value = original();
+        const task = value.state.tasks[0];
+        if (!task) return value;
+        return {
+          ...value,
+          startTaskSession: refused,
+          state: {
+            ...value.state,
+            tasks: [
+              ...[1, 2, 3].map((n) => ({
+                ...task,
+                id: "holder-" + n,
+                status: "active" as const,
+                area_id: "different-area",
+              })),
+              task,
+            ],
+          },
+        };
+      });
+    try {
+      renderToday({ initialMoment: "start" });
+      fireEvent.click(screen.getByTestId("seed-submit"));
+      await waitFor(() =>
+        expect(screen.getByTestId("seed-draft-count")).toHaveTextContent("1"),
+      );
+      fireEvent.click(screen.getByTestId("seed-accept"));
+      fireEvent.click(await screen.findByTestId("first-move-start"));
+      expect(refused).toHaveBeenCalled();
+      expect(window.localStorage.getItem(RUNNING_SESSION_KEY)).toBeNull();
+      expect(screen.queryByTestId("flow-moment")).not.toBeInTheDocument();
+      expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
+        "Today is full",
+      );
+    } finally {
+      spy.mockRestore();
+      restoreFetch();
+    }
+  });
   beforeEach(async () => {
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "");
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "");

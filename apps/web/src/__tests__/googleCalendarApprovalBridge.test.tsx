@@ -198,6 +198,29 @@ describe("Google Calendar approval bridge", () => {
     expect(screen.getByText(GOOGLE_CALENDAR_UNAVAILABLE_HERE)).toBeDefined();
   });
 
+  it("refuses an expired draft without sending a Google event request", async () => {
+    const calls = stubFetch({
+      "/api/google-calendar/connection": connectedResponse,
+    });
+    const state = stateWithSyncedProposal();
+    state.timeBlockProposals[0]!.proposed_start = new Date(
+      Date.now() - 7200000,
+    ).toISOString();
+    state.timeBlockProposals[0]!.proposed_end = new Date(
+      Date.now() - 3600000,
+    ).toISOString();
+    await renderPlanStage(state);
+    const approve = await screen.findByRole("button", {
+      name: `Approve Google event for ${TASK_TITLE}`,
+    });
+    await waitFor(() => expect(approve).toBeEnabled());
+    fireEvent.click(approve);
+    expect(await screen.findByText(/Choose a future time/)).toBeDefined();
+    expect(calls.some((call) => call.url.includes("/create-event"))).toBe(
+      false,
+    );
+  });
+
   it("creates the Google event from an explicit approval and surfaces the cancel control", async () => {
     const calls = stubFetch({
       "/api/google-calendar/connection": connectedResponse,

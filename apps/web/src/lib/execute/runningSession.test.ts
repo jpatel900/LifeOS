@@ -33,6 +33,7 @@ describe("running session device record", () => {
     );
 
     expect(readRunningSession(at(0))).toEqual({
+      startedAtMs: START_MS,
       activeTaskId: "task-1",
       running: true,
       remaining: 1500,
@@ -123,4 +124,22 @@ describe("running session device record", () => {
     window.localStorage.setItem(RUNNING_SESSION_KEY, JSON.stringify({ a: 1 }));
     expect(readRunningSession(at(0))).toBeNull();
   });
+});
+
+it("checks a still-open tab's clock identity beyond twelve hours without expiring it", () => {
+  const sessionId = "a37b6f10-6242-4a1b-8a68-6829c04a1610";
+  writeRunningSession(
+    {
+      sessionId,
+      activeTaskId: "task-1",
+      running: false,
+      remaining: 10,
+      total: 90,
+    },
+    at(0),
+  );
+  expect(readRunningSession(at(STALE_AFTER_MS + 1), "active")?.sessionId).toBe(
+    sessionId,
+  );
+  expect(readRunningSession(at(STALE_AFTER_MS + 1))).toBeNull();
 });

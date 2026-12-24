@@ -258,6 +258,29 @@ function SIGNED_OUT_ERROR() {
 
 let observedWorkflow: ReturnType<typeof useWorkflow>;
 
+it("resumes a local session task after confirmed sign-out but refuses an account task", async () => {
+  seedSessionStorageWithPresyncedTask();
+  const state = JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!);
+  state.tasks.push({
+    ...state.tasks[0],
+    id: "task-251",
+    user_id: "00000000-0000-0000-0000-000000000001",
+  });
+  window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  mockGetUser.mockResolvedValue({ data: { user: null }, error: null });
+  render(
+    <WorkflowProvider>
+      <Harness />
+    </WorkflowProvider>,
+  );
+  await waitFor(() => expect(authListener.callback).toBeTypeOf("function"));
+  await act(async () => {
+    authListener.callback?.("SIGNED_OUT", null);
+  });
+  expect(observedWorkflow.resolveSessionTaskId("task-251")).toBe("task-251");
+  expect(observedWorkflow.resolveSessionTaskId(PRESYNCED_TASK_ID)).toBeNull();
+});
+
 function Harness() {
   observedWorkflow = useWorkflow();
   const {

@@ -161,6 +161,11 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
       };
     }
 
+    if (!(Date.parse(proposal.proposed_start) > Date.now()))
+      return {
+        outcome: "failed",
+        message: "Choose a future time before adding this to Google Calendar.",
+      };
     const sent = await postGoogleCalendarRoute(
       "/api/google-calendar/create-event",
       session.accessToken,
