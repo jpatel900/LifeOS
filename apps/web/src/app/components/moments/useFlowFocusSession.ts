@@ -34,6 +34,7 @@ import {
 import { taskHasGoogleBackedOpenBlock } from "@/lib/workflow/shared";
 import {
   clearRunningSession,
+  sameClockTask,
   hasRunningSession,
   readRunningSession,
   RUNNING_SESSION_KEY,
@@ -336,7 +337,11 @@ export function useFlowFocusSession({
     }
     if (
       !matching &&
-      !(live?.task_id === task.id && !live.id.startsWith("focus-"))
+      !(
+        live &&
+        !live.id.startsWith("focus-") &&
+        sameClockTask(live.task_id, task.id, resolveSessionTaskId)
+      )
     ) {
       if (
         (live && !releaseOrphanedSession(live.id)) ||
@@ -743,7 +748,11 @@ export function useFlowFocusSession({
         (!live ||
           (live.id.startsWith("focus-")
             ? live.id !== `focus-${session.sessionId}`
-            : live.task_id !== session.activeTaskId))
+            : !sameClockTask(
+                live.task_id,
+                session.activeTaskId,
+                resolveSessionTaskId,
+              )))
       ) {
         discardUnrecorded(session.sessionId);
         return;
@@ -842,6 +851,7 @@ export function useFlowFocusSession({
     },
     [
       signedOut,
+      resolveSessionTaskId,
       deferTaskWithSession,
       discardUnrecorded,
       session.activeTaskId,

@@ -1,3 +1,5 @@
+import { composeTelegramBrief } from "@/lib/brief/telegram";
+import { formatClock } from "@/app/components/moments/formatTime";
 import { it, expect } from "vitest";
 import {
   planTaskAtHour,
@@ -51,6 +53,36 @@ function placed() {
   expect(state.tasks[0].status).toBe("scheduled");
   return state;
 }
+it("includes the returned task in the 11 UTC Telegram brief at 16:30 in India", () => {
+  const state = placed();
+  const block = state.calendarBlocks[0]!;
+  block.start_at = "2026-12-21T04:30:00.000Z";
+  block.end_at = "2026-12-21T05:30:00.000Z";
+  const now = new Date("2026-12-24T11:00:00.000Z");
+  expect(
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Kolkata",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(now),
+  ).toBe("16:30");
+  const vm = buildStartVM(state, { now });
+  const text = composeTelegramBrief({
+    greeting: vm.greeting,
+    daySynthesis: vm.daySynthesis,
+    firstMoveTitle: vm.firstMove?.title ?? null,
+    todayBlocks: vm.blocks.map((b) => ({
+      title: b.title,
+      startLabel: formatClock(b.startAt),
+    })),
+    waitingOn: vm.waitingOn.map((w) => ({
+      title: w.title,
+      daysWaiting: w.daysWaiting,
+    })),
+  });
+  expect(vm.blocks).toHaveLength(0);
+  expect(text).toContain("First move: " + state.tasks[0]!.title);
+});
 function morning(start: string, days: number) {
   const now = new Date(start);
   now.setDate(now.getDate() + days);

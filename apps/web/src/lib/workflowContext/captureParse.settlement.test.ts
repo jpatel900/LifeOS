@@ -103,6 +103,20 @@ describe("Sort settlement after local staging", () => {
     },
   );
 
+  it("sets the proposed duration from the estimate at the device handoff", async () => {
+    const h = harness();
+    const task = h.parsed.taskDrafts[0]!;
+    task.estimated_minutes_high = 55;
+    h.parsed.timeBlockProposalDrafts[0]!.task_draft_id = task.id;
+    await h.ops().parseCaptureIntoDrafts(h.capture, "auto");
+    const proposal = h.stateRef.current.timeBlockProposalDrafts.find(
+      (p) => p.task_draft_id === task.id,
+    )!;
+    expect(
+      Date.parse(proposal.proposed_end) - Date.parse(proposal.proposed_start),
+    ).toBe(55 * 60000);
+  });
+
   it("reports kept drafts with a screen warning after real apply mutates the ref then dispatch throws", async () => {
     const h = harness();
     h.dispatch.mockImplementation(() => {

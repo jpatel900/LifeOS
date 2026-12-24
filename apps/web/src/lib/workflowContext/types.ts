@@ -489,6 +489,7 @@ export interface GoogleCalendarBridgeResult {
 }
 
 export interface GoogleCalendarWriteRoutePayload {
+  google_event_created?: boolean;
   ok?: boolean;
   error?: string;
   first_write_warning_required?: boolean;

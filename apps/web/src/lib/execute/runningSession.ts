@@ -41,6 +41,22 @@
  * which is correct, because no outcome was ever chosen for it.
  */
 
+// A pre-upgrade session can still name the device task after the clock
+// and task list have switched to its account ID. Never equate two misses.
+export function sameClockTask(
+  rowId: string | null,
+  taskId: string,
+  resolve: (id: string) => string | null,
+) {
+  if (!rowId) return false;
+  if (rowId === taskId) return true;
+  const canonical = resolve(rowId);
+  return (
+    canonical !== null &&
+    (canonical === taskId || canonical === resolve(taskId))
+  );
+}
+
 export const RUNNING_SESSION_KEY = "lifeos.running-session";
 
 /**

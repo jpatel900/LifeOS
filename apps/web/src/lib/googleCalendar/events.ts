@@ -9,6 +9,7 @@ interface GoogleCalendarEventReadParams {
 }
 
 interface InsertGoogleCalendarEventParams {
+  recoverOnly?: boolean;
   connection: GoogleCalendarStoredConnection;
   description: string | null;
   proposalId: string;
@@ -327,6 +328,16 @@ export async function insertGoogleCalendarEventForConnection(
       supabaseAccessToken: params.supabaseAccessToken,
     }));
   const calendarId = encodeURIComponent(params.connection.calendar_id);
+  if (params.recoverOnly) {
+    return confirmExistingApprovedEvent({
+      accessToken,
+      calendarId,
+      eventId,
+      proposalId: params.proposalId,
+      proposedStart: params.proposedStart,
+      proposedEnd: params.proposedEnd,
+    });
+  }
   const response = await fetch(
     `https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events`,
     {

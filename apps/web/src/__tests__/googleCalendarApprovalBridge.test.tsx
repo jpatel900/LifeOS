@@ -198,6 +198,44 @@ describe("Google Calendar approval bridge", () => {
     expect(screen.getByText(GOOGLE_CALENDAR_UNAVAILABLE_HERE)).toBeDefined();
   });
 
+  it("remembers only an exact Google receipt after reopening the page", async () => {
+    const state = stateWithSyncedProposal();
+    const proposal = state.timeBlockProposals[0]!;
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse(proposal.proposed_start) - 60000);
+    const headers: (string | null)[] = [];
+    stubFetch({
+      "/api/google-calendar/connection": connectedResponse,
+      "/api/google-calendar/create-event": () => {
+        const init = vi.mocked(fetch).mock.calls.at(-1)?.[1];
+        headers.push(new Headers(init?.headers).get("X-LifeOS-Recover-Only"));
+        return jsonResponse(502, {
+          ok: false,
+          google_event_created: true,
+          error: "Synthetic receipt",
+        });
+      },
+    });
+    try {
+      for (const n of [1, 2]) {
+        const mounted = await renderPlanStage(state);
+        const button = await screen.findByRole("button", {
+          name: "Approve Google event for " + TASK_TITLE,
+        });
+        await waitFor(() => expect(button).toBeEnabled());
+        fireEvent.click(button);
+        await screen.findByText("Synthetic receipt");
+        expect(headers).toHaveLength(n);
+        mounted.unmount();
+        clock.mockReturnValue(Date.parse(proposal.proposed_start) + 60000);
+      }
+      expect(headers).toEqual([null, "1"]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("refuses an expired draft without sending a Google event request", async () => {
     const calls = stubFetch({
       "/api/google-calendar/connection": connectedResponse,

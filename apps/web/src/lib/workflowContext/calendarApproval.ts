@@ -98,6 +98,7 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
     path: string,
     accessToken: string,
     body: Record<string, unknown>,
+    recoverOnly = false,
   ): Promise<
     | {
         ok: true;
@@ -112,6 +113,7 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
         headers: {
           Authorization: `Bearer ${accessToken}`,
           "Content-Type": "application/json",
+          ...(recoverOnly ? { "X-LifeOS-Recover-Only": "1" } : {}),
         },
         body: JSON.stringify(body),
       });
@@ -161,7 +163,20 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
       };
     }
 
-    if (!(Date.parse(proposal.proposed_start) > Date.now()))
+    // A receipt permits a read-only provider check, never a new Google event.
+    // Keep it only in this tab and only for the exact approved time.
+    const receipt = "lifeos.google-retry." + persistedProposalId;
+    const approvedTime = JSON.stringify([
+      Date.parse(proposal.proposed_start),
+      Date.parse(proposal.proposed_end),
+    ]);
+    let recoverOnly = false;
+    try {
+      recoverOnly = window.sessionStorage.getItem(receipt) === approvedTime;
+    } catch {
+      // Without a receipt a past first attempt must remain blocked.
+    }
+    if (!recoverOnly && !(Date.parse(proposal.proposed_start) > Date.now()))
       return {
         outcome: "failed",
         message: "Choose a future time before adding this to Google Calendar.",
@@ -180,12 +195,30 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
         approved_start: proposal.proposed_start,
         approved_end: proposal.proposed_end,
       },
+      recoverOnly,
     );
     if (!sent.ok) {
       return sent.result;
     }
 
     const { response, payload } = sent;
+    if (payload?.google_event_created === true) {
+      try {
+        window.sessionStorage.setItem(receipt, approvedTime);
+      } catch {
+        return {
+          outcome: "failed",
+          message:
+            "The event is in Google Calendar. LifeOS could not save it or remember the retry. Open the event in Google Calendar to remove it.",
+        };
+      }
+    } else if (payload?.ok && response.ok) {
+      try {
+        window.sessionStorage.removeItem(receipt);
+      } catch {
+        /* optional tab storage */
+      }
+    }
 
     if (response.status === 428 && payload?.first_write_warning_required) {
       return {

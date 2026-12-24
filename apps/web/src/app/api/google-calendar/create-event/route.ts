@@ -245,6 +245,17 @@ export async function POST(request: Request) {
       );
     }
 
+    const recoverOnly = request.headers.get("X-LifeOS-Recover-Only") === "1";
+    if (!recoverOnly && !(Date.parse(proposal.proposed_start) > Date.now())) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: "Choose a future time before adding this to Google Calendar.",
+        },
+        { status: 409 },
+      );
+    }
+
     const existingBlock = await getCalendarBlockForProposalForAccessToken(
       accessToken,
       proposal.id,
@@ -360,6 +371,7 @@ export async function POST(request: Request) {
     auditEventId = auditEvent.id;
 
     const insertResult = await insertGoogleCalendarEventForConnection({
+      recoverOnly,
       connection,
       description:
         "Created by LifeOS from an explicitly approved local time-block proposal.",

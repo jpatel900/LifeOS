@@ -86,8 +86,42 @@ import {
 import { carryForwardTask } from "@/lib/workflow/review";
 import {
   loadStoredStateFromSession,
+  serializeTabSnapshot,
   STORAGE_KEY,
 } from "@/lib/workflowContext/reducerCore";
+import { sameClockTask } from "@/lib/execute/runningSession";
+it("reloads one legacy local task session and finishes its verified account task at the original start", () => {
+  const { state, task } = fixture();
+  state.executionSessions = [];
+  const account = "11111111-1111-4111-8111-111111111111";
+  const started = startExecutionSession(state, task.id);
+  const original = started.executionSessions[0]!;
+  started.accountIdByLocalId.tasks[task.id] = account;
+  started.tasks = started.tasks.map((t) =>
+    t.id === task.id ? { ...t, id: account } : t,
+  );
+  try {
+    window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(started));
+    const restored = loadStoredStateFromSession().state!;
+    const resolve = (id: string) =>
+      restored.accountIdByLocalId.tasks[id] ?? null;
+    expect(sameClockTask(original.task_id, account, resolve)).toBe(true);
+    expect(sameClockTask("unknown", "other", resolve)).toBe(false);
+    const saved = markCurrentSession(restored, "completed", {
+      actualMinutes: 7,
+    });
+    expect(saved.executionSessions).toHaveLength(1);
+    expect(saved.executionSessions[0]).toMatchObject({
+      id: original.id,
+      created_at: original.created_at,
+      actual_minutes: 7,
+      outcome: "completed",
+    });
+    expect(saved.tasks.find((t) => t.id === account)?.status).toBe("done");
+  } finally {
+    window.sessionStorage.removeItem(STORAGE_KEY);
+  }
+});
 function placedTrial() {
   const { state } = fixture();
   state.executionSessions = [];
@@ -150,6 +184,15 @@ it.each(["partial", "skipped"] as const)(
       status,
     );
     try {
+      const wire = serializeTabSnapshot(ended);
+      expect(JSON.parse(wire).executionSessions[0]).toMatchObject({
+        status: "stopped",
+        outcome: status,
+      });
+      window.sessionStorage.setItem(STORAGE_KEY, wire);
+      expect(
+        loadStoredStateFromSession().state?.executionSessions[0],
+      ).toMatchObject({ status, outcome: status });
       window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(ended));
       expect(
         loadStoredStateFromSession().state?.executionSessions[0]?.status,

@@ -145,6 +145,9 @@ export function markCurrentSession(
     return state;
   }
 
+  const taskId =
+    current.task_id &&
+    (state.accountIdByLocalId.tasks[current.task_id] ?? current.task_id);
   const outcome =
     status === "completed"
       ? "completed"
@@ -210,9 +213,11 @@ export function markCurrentSession(
             : block,
     ),
     tasks: state.tasks.map((task) =>
-      task.id === current.task_id && status === "completed"
+      (task.id === taskId || task.id === current.task_id) &&
+      status === "completed"
         ? { ...task, status: "done" }
-        : task.id === current.task_id && status === "stuck"
+        : (task.id === taskId || task.id === current.task_id) &&
+            status === "stuck"
           ? { ...task, status: "blocked" }
           : task,
     ),

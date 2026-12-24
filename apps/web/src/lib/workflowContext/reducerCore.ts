@@ -951,6 +951,20 @@ function normalizeStoredAccountIdAliases(value: unknown): AccountIdAliases {
   return empty;
 }
 
+// The previous reader accepts both outcomes but rejects their new statuses.
+// Only the wire copy uses "stopped". The actual verdict remains in outcome.
+export function serializeTabSnapshot(state: WorkflowState): string {
+  return JSON.stringify({
+    ...state,
+    executionSessions: state.executionSessions.map((row) =>
+      (row.status === "partial" || row.status === "skipped") &&
+      row.outcome === row.status
+        ? { ...row, status: "stopped", trialStatus: row.status }
+        : row,
+    ),
+  });
+}
+
 function normalizeStoredWorkflowState(value: unknown): unknown {
   if (!isRecord(value)) {
     return value;
@@ -958,6 +972,19 @@ function normalizeStoredWorkflowState(value: unknown): unknown {
 
   return {
     ...value,
+    executionSessions: Array.isArray(value.executionSessions)
+      ? value.executionSessions.map((row) => {
+          if (
+            !isRecord(row) ||
+            row.status !== "stopped" ||
+            row.trialStatus !== row.outcome ||
+            (row.outcome !== "partial" && row.outcome !== "skipped")
+          )
+            return row;
+          const { trialStatus, ...rest } = row;
+          return { ...rest, status: trialStatus };
+        })
+      : value.executionSessions,
     projectDrafts: value.projectDrafts ?? [],
     projects: value.projects ?? [],
     wipRefusal: value.wipRefusal ?? null,

@@ -129,6 +129,7 @@ import { historyReplaceState } from "./rawHistory";
 import { workflowAreaIdForPersistedArea } from "./workflowAreaMapping";
 import {
   STORAGE_KEY,
+  serializeTabSnapshot,
   createSyncedInitialState,
   decidedPolicyKeysFromSuggestionRecords,
   isUuid,
@@ -2865,7 +2866,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
 
     syncWorkflowIdCounterFromState(state);
     try {
-      window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      window.sessionStorage.setItem(STORAGE_KEY, serializeTabSnapshot(state));
     } catch {
       setSyncStatus((current) => ({
         ...current,
@@ -3555,7 +3556,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
 
     if (!client) {
       try {
-        window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+        window.sessionStorage.setItem(STORAGE_KEY, serializeTabSnapshot(next));
       } catch {
         markDeviceStorageBlocked();
         return { status: "failure" };

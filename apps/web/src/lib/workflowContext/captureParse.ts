@@ -26,6 +26,7 @@ import {
 } from "../data/workflow";
 import { createSupabaseBrowserClient } from "../supabase/browser";
 import { enqueueCapture } from "../capture/offlineQueue";
+import { deviceTaskMinutes } from "../planning/taskMinutes";
 import { buildParsedWorkflowResult } from "../ai/parseCaptureWorkflow";
 import { buildParseCaptureClock } from "../ai/parseCaptureClock";
 import {
@@ -204,6 +205,18 @@ export function createCaptureParseOps(deps: CaptureParseDeps) {
               workflowAreaId: capture.area_id,
               areas: stateRef.current.areas,
             });
+            // Set the device duration at the handoff, after parsing and
+            // before any proposal can be edited or accepted.
+            for (const proposal of built.timeBlockProposalDrafts) {
+              const draft = built.taskDrafts.find(
+                (t) => t.id === proposal.task_draft_id,
+              );
+              if (draft)
+                proposal.proposed_end = new Date(
+                  Date.parse(proposal.proposed_start) +
+                    deviceTaskMinutes(draft) * 60000,
+                ).toISOString();
+            }
             // Bug hunt #9: a sort that found no task leaves the thought in
             // "not sorted yet" (never marked sorted with nothing to show),
             // and says so below.
