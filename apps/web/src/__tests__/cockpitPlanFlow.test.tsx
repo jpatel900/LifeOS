@@ -54,6 +54,13 @@ afterEach(() => {
   }
 });
 
+// The row's hour and its label are separate inline spans. The real page puts a
+// gap between them with `grid`, which jsdom does not apply, so whether the
+// computed name has a space there depends on the jsdom version (25 adds one, 27
+// does not). The name must still start with this row's own hour.
+const EMPTY_TEN_AM_ROW = /^10a\s*Drop here$/i;
+const PLACED_TEN_AM_ROW = /^10a\s*Draft agenda/i;
+
 describe("cockpit plan flow", () => {
   it("schedules the only ready task from the hour rail without selecting it first", async () => {
     await renderCalendarWithStoredJourney();
@@ -63,10 +70,10 @@ describe("cockpit plan flow", () => {
     expect(await screen.findAllByText(/Draft agenda/i)).toHaveLength(4);
     expect(screen.getAllByText("Drop here")).toHaveLength(11);
 
-    fireEvent.click(screen.getByRole("button", { name: /10a\s+Drop here/i }));
+    fireEvent.click(screen.getByRole("button", { name: EMPTY_TEN_AM_ROW }));
 
     const tenAmSlot = screen.getByRole("button", {
-      name: /10a\s+Draft agenda/i,
+      name: PLACED_TEN_AM_ROW,
     });
     expect(within(tenAmSlot).getByText("Tap to unplan")).toBeDefined();
     expect(screen.queryByText(/No do-today tasks waiting/i)).toBeDefined();
@@ -98,7 +105,7 @@ describe("cockpit plan flow", () => {
     await renderCalendarWithStoredJourney();
     await screen.findAllByText(/Draft agenda/i);
 
-    fireEvent.click(screen.getByRole("button", { name: /10a\s+Drop here/i }));
+    fireEvent.click(screen.getByRole("button", { name: EMPTY_TEN_AM_ROW }));
 
     const placedRow = screen.getByTestId("hour-row-10");
     expect(placedRow).not.toHaveClass("hidden");
