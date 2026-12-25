@@ -350,8 +350,8 @@ export function CloseMoment({
                     <span aria-hidden className="text-emerald-500">
                       ✓
                     </span>
-                    <span className="min-w-0 truncate">{win.title}</span>
-                    <span className="ml-auto shrink-0 text-xs text-muted-foreground">
+                    <span className="min-w-0">{win.title}</span>
+                    <span className="ml-auto max-w-28 shrink-0 text-xs text-muted-foreground sm:max-w-none">
                       {win.areaLabel}
                     </span>
                   </li>
@@ -376,7 +376,7 @@ export function CloseMoment({
                 className="grid gap-2 rounded-md border border-border/50 p-3"
                 data-testid={`close-moment-rollup-${draft.areaId}`}
               >
-                <div className="flex items-baseline justify-between gap-2">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
                   <span className="flex min-w-0 flex-wrap items-center gap-2">
                     <span className="text-sm font-medium">
                       {draft.areaLabel}
@@ -391,7 +391,7 @@ export function CloseMoment({
                       </span>
                     ) : null}
                   </span>
-                  <span className="text-xs tabular-nums text-muted-foreground">
+                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                     {draft.periodLabel}
                   </span>
                 </div>
@@ -462,7 +462,7 @@ export function CloseMoment({
                     <span aria-hidden className="text-emerald-500">
                       ✓
                     </span>
-                    <span className="min-w-0 truncate">{rollup.areaLabel}</span>
+                    <span className="min-w-0">{rollup.areaLabel}</span>
                     <span className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground">
                       {rollup.periodLabel}
                     </span>
@@ -492,7 +492,7 @@ export function CloseMoment({
                   className="grid gap-2 rounded-md border border-border/50 p-3"
                   data-testid={`close-moment-monthly-rollup-${draft.areaId}`}
                 >
-                  <div className="flex items-baseline justify-between gap-2">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <span className="flex min-w-0 flex-wrap items-center gap-2">
                       <span className="text-sm font-medium">
                         {draft.areaLabel}
@@ -507,7 +507,7 @@ export function CloseMoment({
                         </span>
                       ) : null}
                     </span>
-                    <span className="text-xs tabular-nums text-muted-foreground">
+                    <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                       {draft.periodLabel}
                     </span>
                   </div>
@@ -591,7 +591,7 @@ export function CloseMoment({
                     <span aria-hidden className="text-emerald-500">
                       ✓
                     </span>
-                    <span className="min-w-0 truncate">{rollup.areaLabel}</span>
+                    <span className="min-w-0">{rollup.areaLabel}</span>
                     <span className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground">
                       {rollup.periodLabel}
                     </span>
@@ -690,7 +690,7 @@ export function CloseMoment({
                     key={entry.taskId}
                     className="flex items-center justify-between gap-2 text-sm"
                   >
-                    <span className="min-w-0 truncate">{entry.title}</span>
+                    <span className="min-w-0">{entry.title}</span>
                     <Button
                       type="button"
                       variant="ghost"

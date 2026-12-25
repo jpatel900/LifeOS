@@ -207,6 +207,289 @@ test.describe("44px hit-target inventory at 390px (#594) — /capture route", ()
 });
 
 /**
+ * One long unbroken word (a pasted link, an email) in the owner's own text
+ * must wrap, never widen the page or a sheet. Before the `.moments-home` wrap
+ * rule (globals.css) one saved link made Start 621px wide on a 390px phone and
+ * pushed Triage's Close button off the screen.
+ */
+test.describe("long unbroken text on a phone", () => {
+  const LINK =
+    "https://www.example.com/articles/2026/12/how-to-water-sample-plants-in-the-winter";
+  const NOON = Date.parse("2026-09-15T12:00:00Z");
+  const at = (minutes: number) =>
+    new Date(NOON + minutes * 60_000).toISOString();
+
+  test.use({ timezoneId: "UTC" });
+
+  function buildLongTitleState(areaName = "Main Job") {
+    const owner = { user_id: "e2e-user", area_id: "e2e-area" };
+    const task = (id: string, status: string, extra = {}) => ({
+      ...owner,
+      id,
+      title: LINK,
+      description: null,
+      status,
+      project_id: null,
+      source_capture_item_id: null,
+      priority_score: null,
+      priority_confidence: null,
+      task_type: null,
+      energy_type: null,
+      estimated_minutes_low: 25,
+      estimated_minutes_high: 60,
+      due_at: null,
+      definition_of_done: null,
+      first_tiny_step: "Open the page",
+      created_at: at(-7200),
+      updated_at: at(-60),
+      ...extra,
+    });
+    const block = (
+      task_id: string,
+      start: number,
+      end: number,
+      status: string,
+    ) => ({
+      ...owner,
+      id: `block-${task_id}`,
+      task_id,
+      proposal_id: null,
+      google_event_id: null,
+      start_at: at(start),
+      end_at: at(end),
+      status,
+      created_at: at(-300),
+      updated_at: at(-300),
+    });
+    return {
+      ...ZERO_WORKFLOW_STATE,
+      areas: [
+        {
+          id: owner.area_id,
+          user_id: owner.user_id,
+          name: areaName,
+          color: "#2563eb",
+          created_at: at(-7200),
+        },
+      ],
+      captureItems: [
+        {
+          ...owner,
+          id: "raw-thought",
+          raw_text: LINK,
+          capture_mode: "text",
+          inferred_area_confidence: null,
+          status: "new",
+          created_at: at(-60),
+        },
+      ],
+      tasks: [
+        task("now", "scheduled"),
+        task("missed", "active"),
+        task("later", "backlog"),
+        task("finished", "done"),
+        task("waiting", "active", {
+          waiting_on_person_id: "11111111-1111-4111-8111-111111111111",
+          waiting_on_since: at(-7200),
+        }),
+      ],
+      calendarBlocks: [
+        block("now", -5, 55, "scheduled"),
+        block("missed", -180, -135, "missed"),
+        block("finished", -240, -200, "completed"),
+      ],
+    };
+  }
+
+  /** Page and open sheet fit `width`, and every copy of the link is whole. */
+  async function assertLinkFits(
+    page: import("@playwright/test").Page,
+    width: number,
+    screen: string,
+  ) {
+    await page.setViewportSize({ width, height: 844 });
+    const result = await page.evaluate((link) => {
+      const sheet = document.querySelector(
+        '[data-testid="moment-sheet-dialog"]',
+      );
+      const walker = document.createTreeWalker(
+        document.querySelector("main")!,
+        NodeFilter.SHOW_TEXT,
+      );
+      const cutOff: string[] = [];
+      let copies = 0;
+      while (walker.nextNode()) {
+        const parent = walker.currentNode.parentElement!;
+        if (!walker.currentNode.textContent!.includes(link)) continue;
+        if (parent.getClientRects().length === 0) continue;
+        copies += 1;
+        const range = document.createRange();
+        range.selectNodeContents(walker.currentNode);
+        const textRight = range.getBoundingClientRect().right;
+        // A clipped box keeps the page narrow while hiding the text, so the
+        // page width alone would pass on a cut-off title.
+        for (
+          let box: HTMLElement | null = parent;
+          box;
+          box = box.parentElement
+        ) {
+          if (textRight > box.getBoundingClientRect().right + 1) {
+            cutOff.push(box.dataset.testid ?? box.className);
+            break;
+          }
+        }
+      }
+      return {
+        copies,
+        cutOff,
+        sideways:
+          document.documentElement.scrollWidth -
+          document.documentElement.clientWidth,
+        sheetOverflow: sheet ? sheet.scrollWidth - sheet.clientWidth : 0,
+      };
+    }, LINK);
+    const label = `${screen} at ${width}px`;
+    expect(result.copies, `${label}: link shown`).toBeGreaterThan(0);
+    expect(result.cutOff, `${label}: link cut off`).toEqual([]);
+    expect(result.sideways, `${label}: page scrolls sideways`).toBe(0);
+    expect(result.sheetOverflow, `${label}: sheet overflow`).toBe(0);
+  }
+
+  /** Fills the tab's saved state before every load, at a fixed noon. */
+  async function seedState(
+    page: import("@playwright/test").Page,
+    state: object,
+  ) {
+    await page.clock.install({ time: NOON });
+    await page.addInitScript(
+      ([key, value]) => window.sessionStorage.setItem(key, value),
+      [WORKFLOW_STORAGE_KEY, JSON.stringify(state)] as const,
+    );
+  }
+
+  async function assertScreenHolds(
+    page: import("@playwright/test").Page,
+    screen: string,
+    testId: string,
+  ) {
+    // The screen is painted before the saved state arrives: wait for the link.
+    await expect(
+      page
+        .getByTestId(testId)
+        .getByText(LINK)
+        .filter({ visible: true })
+        .first(),
+    ).toBeVisible();
+    for (const width of [320, 390]) {
+      await assertLinkFits(page, width, screen);
+    }
+  }
+
+  test.beforeEach(async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+  });
+
+  test("a saved link wraps in the Start card that asks for a decision", async ({
+    page,
+  }) => {
+    await seedState(page, {
+      ...buildLongTitleState(),
+      tasks: [],
+      calendarBlocks: [],
+    });
+    await page.goto("/?moment=start");
+    await assertScreenHolds(page, "start", "start-pending-triage-card");
+  });
+
+  test("a link as a task title wraps on every main screen", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    await seedState(page, buildLongTitleState());
+    for (const [url, testId] of [
+      ["/?moment=start&sheet=triage", "triage-sheet-captures"],
+      ["/?moment=start&sheet=plan", "plan-sheet"],
+      ["/?moment=start&sheet=review", "review-sheet"],
+      ["/?moment=start&sheet=everything", "everything-groups"],
+      ["/?moment=close", "close-moment-carry-forward-list"],
+      ["/?moment=start", "first-move-card"],
+    ] as const) {
+      await page.goto(url);
+      await assertScreenHolds(page, url, testId);
+    }
+
+    await page.getByTestId("first-move-start").click();
+    await assertScreenHolds(page, "flow", "current-block-hero");
+  });
+
+  test("a logged win keeps its title readable beside a long area name at 320px", async ({
+    page,
+  }) => {
+    await seedState(
+      page,
+      buildLongTitleState("Extraordinarilylongunbrokenareanamewithnospaces"),
+    );
+    await page.goto("/?moment=close");
+    await page.getByTestId("close-moment-win-confirm-finished").click();
+    const win = page.getByTestId("close-moment-wins-confirmed").getByText(LINK);
+    await expect(win).toBeVisible();
+
+    await assertLinkFits(page, 320, "close with a long area name");
+    // The area label may not squeeze the title into a one-letter column.
+    expect((await win.boundingBox())!.width).toBeGreaterThan(80);
+    // A phone on its side and a tablet: the wide layout wraps too.
+    await assertLinkFits(page, 768, "close with a long area name");
+  });
+
+  for (const width of [390, 320]) {
+    test(`capture keeps its picker, button and confirmation whole at ${width}px`, async ({
+      page,
+    }) => {
+      const area = "Extraordinarilylongunbrokenareanamewithnospaces";
+      await page.setViewportSize({ width, height: 844 });
+      await seedState(page, buildLongTitleState(area));
+      await page.goto("/?moment=start");
+      await expect(page.getByTestId("side-rail").getByText(area)).toBeVisible();
+      await page.getByTestId("bottom-navigator-capture").click();
+
+      const picker = page.getByLabel("Save to area (optional)");
+      await expect(picker.locator("option", { hasText: area })).toHaveCount(1);
+      const save = page.getByTestId("capture-overlay-save");
+      for (const control of [picker, save]) {
+        const box = (await control.boundingBox())!;
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(width);
+      }
+
+      await page.getByTestId("capture-overlay-textarea").fill("Buy milk");
+      await save.click();
+      const action = page.getByTestId("today-moments-toast-undo");
+      await expect(action).toHaveText("Open triage");
+      // One line of text: a squeezed button used to split "triage".
+      const lines = await action.evaluate((node) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return new Set(
+          Array.from(range.getClientRects(), (rect) => Math.round(rect.top)),
+        ).size;
+      });
+      expect(lines).toBe(1);
+      // The message beside it has room: the pill is not held to half a screen.
+      const pill = (await page
+        .getByTestId("today-moments-toast")
+        .locator("> div")
+        .boundingBox())!;
+      expect(pill.width).toBeGreaterThan(width / 2);
+      expect(pill.x).toBeGreaterThanOrEqual(0);
+      expect(pill.x + pill.width).toBeLessThanOrEqual(width);
+      // The pill takes taps, so it must not lie over the bottom tabs.
+      const tabs = (await page.getByTestId("bottom-navigator").boundingBox())!;
+      expect(pill.y + pill.height).toBeLessThanOrEqual(tabs.y);
+    });
+  }
+});
+
+/**
  * #615 — bounded follow-on to #594: verifies the same >=44x44 CSS px
  * hit-target contract at 390px for the legacy cockpit stage screens
  * (PlanView.tsx, ReviewView.tsx). Reachable-by-e2e scope only: PlanView's

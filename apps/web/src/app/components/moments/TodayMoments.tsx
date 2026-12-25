@@ -2616,13 +2616,16 @@ function TodayMomentsContent({
 
         <div
           aria-live="polite"
-          className="pointer-events-none fixed bottom-20 left-1/2 z-50 -translate-x-1/2"
+          // `inset-x-4`, not `left-1/2`: that capped the pill at half the
+          // screen, which left a phone one word per line. Below 384px the
+          // bottom tabs take two rows (~111px), so the pill sits above both.
+          className="pointer-events-none fixed inset-x-4 bottom-32 z-50 flex justify-center min-[384px]:bottom-20"
           data-testid="today-moments-toast"
         >
           {toast ? (
             <div
               className={
-                "flex items-center gap-3 rounded-full border border-border bg-card px-4 py-2 text-sm shadow-lg motion-reduce:transition-none motion-reduce:duration-0" +
+                "flex max-w-xl items-center gap-3 rounded-full border border-border bg-card px-4 py-2 text-sm shadow-lg motion-reduce:transition-none motion-reduce:duration-0" +
                 (toast.action ? " pointer-events-auto" : "")
               }
               style={{
@@ -2645,7 +2648,7 @@ function TodayMomentsContent({
                       clearTimeout(toastTimeoutRef.current);
                     }
                   }}
-                  className="font-semibold text-primary underline-offset-2 hover:underline"
+                  className="shrink-0 font-semibold whitespace-nowrap text-primary underline-offset-2 hover:underline"
                   data-testid="today-moments-toast-undo"
                 >
                   {toast.action.label}

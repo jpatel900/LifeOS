@@ -199,7 +199,7 @@ function OpenAreasSheet({
                     <span aria-hidden="true">{row.area.name}</span>
                     <span
                       aria-hidden="true"
-                      className="tabular-nums text-muted-foreground"
+                      className="shrink-0 tabular-nums text-muted-foreground"
                     >
                       {row.openCount}
                     </span>

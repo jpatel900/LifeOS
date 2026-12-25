@@ -95,7 +95,7 @@ export function CaptureOverlay({
         role="dialog"
         aria-modal="true"
         aria-label="Capture a thought"
-        className="workflow-primary-card relative z-10 m-4 grid w-full max-w-lg gap-3 rounded-xl border border-border bg-card p-5 motion-reduce:transition-none motion-reduce:duration-0"
+        className="workflow-primary-card relative z-10 m-4 grid w-full max-w-lg grid-cols-1 gap-3 rounded-xl border border-border bg-card p-5 motion-reduce:transition-none motion-reduce:duration-0"
         style={{
           transitionDuration: "var(--motion-base)",
           transitionTimingFunction: "var(--motion-ease)",
@@ -127,7 +127,7 @@ export function CaptureOverlay({
                 disabled={locked}
                 className={cn(
                   HIT_TARGET_ROW,
-                  "rounded-md border border-input bg-background px-3 py-2 text-sm font-normal text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+                  "w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm font-normal text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
                 )}
               >
                 <option value="">No area selected</option>
