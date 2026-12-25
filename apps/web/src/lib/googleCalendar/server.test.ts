@@ -129,12 +129,10 @@ describe("Google Calendar server persistence helpers", () => {
         const query = {
           eq: vi.fn().mockReturnThis(),
           select: vi.fn().mockReturnThis(),
-          maybeSingle: vi
-            .fn()
-            .mockResolvedValue({
-              data: null,
-              error: { code, message: "private detail", hint: "private hint" },
-            }),
+          maybeSingle: vi.fn().mockResolvedValue({
+            data: null,
+            error: { code, message: "private detail", hint: "private hint" },
+          }),
         };
         mocks.requireSupabaseServiceRoleClient.mockReturnValue({
           from: () => ({ update: () => query }),
