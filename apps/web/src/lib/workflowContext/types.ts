@@ -479,6 +479,7 @@ export type TaskEditResult =
   | { status: "failure" };
 
 export interface GoogleCalendarBridgeResult {
+  eventNotFound?: boolean;
   outcome:
     | "created"
     | "cancelled"

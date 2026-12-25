@@ -115,25 +115,7 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
         getTimeBlockProposalForAccessToken(accessToken, proposalId),
       ]);
 
-      // "primary" can refer to a different Google account after reconnect.
-      // Neither a hit nor a miss there can settle the original insert.
-      const claim = audit.request_summary_json;
-      if (
-        !connection ||
-        connection.status !== "connected" ||
-        !connection.connected_at ||
-        !claim ||
-        typeof claim !== "object" ||
-        Array.isArray(claim) ||
-        !("calendar_id" in claim) ||
-        !("claim_connection_id" in claim) ||
-        !("claim_connected_at" in claim) ||
-        claim.calendar_id !== connection.calendar_id ||
-        claim.claim_connection_id !== connection.id ||
-        typeof claim.claim_connected_at !== "string" ||
-        Date.parse(claim.claim_connected_at) !==
-          Date.parse(connection.connected_at)
-      ) {
+      if (!connection || connection.status !== "connected") {
         result.leftPending += 1;
         continue;
       }
@@ -145,9 +127,13 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
         supabaseAccessToken: accessToken,
       });
 
-      // Calendar hunt #7: a cancelled event (deleted in Google, which keeps
-      // it readable with status "cancelled") is not a write that landed.
-      if (remote.exists && remote.status !== "cancelled") {
+      // "primary" may now be a different account. A matching private
+      // marker proves this insert even if the original claim was lost.
+      if (
+        remote.exists &&
+        remote.status !== "cancelled" &&
+        remote.lifeosProposalId === proposal.id
+      ) {
         // Calendar hunt #1: heal with the same one-transaction placement the
         // create-event route uses, so the task is scheduled as well.
         const placement = await recordGoogleCalendarPlacementForAccessToken(
@@ -173,6 +159,30 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
         );
         result.succeeded += 1;
       } else {
+        // A 404 can mean hidden. Only a tombstone or 410 on the original
+        // connection can prove the event is gone.
+        const removed = remote.exists
+          ? remote.status === "cancelled"
+          : remote.notFound === false;
+        const claim = audit.request_summary_json;
+        if (
+          !removed ||
+          !connection.connected_at ||
+          !claim ||
+          typeof claim !== "object" ||
+          Array.isArray(claim) ||
+          !("calendar_id" in claim) ||
+          !("claim_connection_id" in claim) ||
+          !("claim_connected_at" in claim) ||
+          claim.calendar_id !== connection.calendar_id ||
+          claim.claim_connection_id !== connection.id ||
+          typeof claim.claim_connected_at !== "string" ||
+          Date.parse(claim.claim_connected_at) !==
+            Date.parse(connection.connected_at)
+        ) {
+          result.leftPending += 1;
+          continue;
+        }
         await updateExternalWriteEventResultForAccessToken(
           accessToken,
           audit.id,

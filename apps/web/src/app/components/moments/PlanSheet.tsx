@@ -22,6 +22,7 @@ import {
   localNoonIsoForDay,
 } from "@/lib/workflow/backToday";
 import { Button } from "@/components/ui/button";
+import { useCalendarCancellationWarning } from "../useCalendarCancellationWarning";
 import { GoogleCalendarApprovalBridge } from "../GoogleCalendarApprovalBridge";
 // Reused, not re-derived: the same hour label, the same estimate fallback and
 // the same proposal-length maths the legacy Plan screen uses, so the ported
@@ -354,6 +355,8 @@ export function PlanSheet({
     editBacklogTask,
   } = useWorkflow();
 
+  const { show: showCalendarWarning, warning: calendarWarning } =
+    useCalendarCancellationWarning();
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [firstMoveDrafts, setFirstMoveDrafts] = useState<
     Record<string, string>
@@ -1279,10 +1282,12 @@ export function PlanSheet({
             Calendar until you approve it here, one block at a time.
           </p>
           <GoogleCalendarApprovalBridge
+            onCalendarWarning={showCalendarWarning}
             cancelAreaId={selectedAreaId}
             proposals={vm.proposals}
             planned={vm.planned}
           />
+          {calendarWarning}
         </section>
       </div>
     </MomentSheet>

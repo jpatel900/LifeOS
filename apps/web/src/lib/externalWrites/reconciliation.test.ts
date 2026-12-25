@@ -146,7 +146,9 @@ describe("external write reconciliation", () => {
         leftPending: 1,
         succeeded: 0,
       });
-      expect(mocks.getGoogleCalendarEventForConnection).not.toHaveBeenCalled();
+      expect(mocks.getGoogleCalendarEventForConnection).toHaveBeenCalledTimes(
+        1,
+      );
       expect(
         mocks.updateExternalWriteEventResultForAccessToken,
       ).not.toHaveBeenCalled();
@@ -156,10 +158,116 @@ describe("external write reconciliation", () => {
     },
   );
 
+  it.each([
+    {
+      name: "reconnected",
+      claim: {
+        ...auditRow.request_summary_json,
+        claim_connected_at: "2026-05-08T00:00:00Z",
+      },
+    },
+    { name: "legacy", claim: {} },
+  ])(
+    "recovers a verified event after a connection change ($name)",
+    async ({ claim }) => {
+      mockPendingRows([{ ...auditRow, request_summary_json: claim }]);
+      mocks.getGoogleCalendarEventForConnection.mockResolvedValue({
+        exists: true,
+        status: "confirmed",
+        lifeosProposalId: proposal.id,
+      });
+      const result =
+        await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+          "synthetic",
+        );
+      expect(result).toEqual({
+        checked: 1,
+        failed: 0,
+        leftPending: 0,
+        succeeded: 1,
+      });
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).toHaveBeenCalledWith(
+        "synthetic",
+        proposal.id,
+        "lifeos550e8400e29b41d4a716446655440501",
+      );
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).toHaveBeenCalledWith(
+        "synthetic",
+        auditRow.id,
+        expect.objectContaining({ resultStatus: "succeeded" }),
+      );
+    },
+  );
+
+  it.each([
+    { exists: false, notFound: true },
+    { exists: true, status: "cancelled", lifeosProposalId: proposal.id },
+    { exists: true, status: "confirmed", lifeosProposalId: "another" },
+    { exists: true, status: "confirmed", lifeosProposalId: null },
+  ])(
+    "cannot settle an unverified insert from an inconclusive read (%o)",
+    async (remote) => {
+      mockPendingRows([{ ...auditRow, request_summary_json: {} }]);
+      mocks.getGoogleCalendarEventForConnection.mockResolvedValue(remote);
+      const result =
+        await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+          "synthetic",
+        );
+      expect(mocks.getGoogleCalendarEventForConnection).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(result).toEqual({
+        checked: 1,
+        failed: 0,
+        leftPending: 1,
+        succeeded: 0,
+      });
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { exists: false, notFound: true },
+    { exists: true, status: "confirmed", lifeosProposalId: "another" },
+    { exists: true, status: "confirmed", lifeosProposalId: null },
+  ])(
+    "keeps an ambiguous event pending even on the original connection (%o)",
+    async (remote) => {
+      mockPendingRows([auditRow]);
+      mocks.getGoogleCalendarEventForConnection.mockResolvedValue(remote);
+      const result =
+        await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+          "synthetic",
+        );
+      expect(result).toEqual({
+        checked: 1,
+        failed: 0,
+        leftPending: 1,
+        succeeded: 0,
+      });
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
   it("resolves a crash-window pending insert as succeeded when the deterministic remote event exists", async () => {
     const { lte } = mockPendingRows([auditRow]);
     mocks.getGoogleCalendarEventForConnection.mockResolvedValue({
       exists: true,
+      lifeosProposalId: proposal.id,
     });
 
     const result =
@@ -199,32 +307,35 @@ describe("external write reconciliation", () => {
   });
 
   // Calendar hunt #7: a cancelled Google event is not an event that exists.
-  it("does not count a cancelled remote event as a successful write", async () => {
-    mockPendingRows([auditRow]);
-    mocks.getGoogleCalendarEventForConnection.mockResolvedValue({
-      exists: true,
-      status: "cancelled",
-    });
+  it.each([
+    { exists: true, status: "cancelled" },
+    { exists: false, notFound: false },
+  ])(
+    "treats confirmed removal on the original connection as a failed insert (%o)",
+    async (remote) => {
+      mockPendingRows([auditRow]);
+      mocks.getGoogleCalendarEventForConnection.mockResolvedValue(remote);
 
-    const result =
-      await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+      const result =
+        await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+          "supabase-access-token",
+          { now: () => new Date("2026-05-10T16:00:00.000Z") },
+        );
+
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).toHaveBeenCalledWith(
         "supabase-access-token",
-        { now: () => new Date("2026-05-10T16:00:00.000Z") },
+        auditRow.id,
+        expect.objectContaining({ resultStatus: "failed" }),
       );
-
-    expect(
-      mocks.recordGoogleCalendarPlacementForAccessToken,
-    ).not.toHaveBeenCalled();
-    expect(
-      mocks.updateExternalWriteEventResultForAccessToken,
-    ).toHaveBeenCalledWith(
-      "supabase-access-token",
-      auditRow.id,
-      expect.objectContaining({ resultStatus: "failed" }),
-    );
-    expect(result.succeeded).toBe(0);
-    expect(result.failed).toBe(1);
-  });
+      expect(result.succeeded).toBe(0);
+      expect(result.failed).toBe(1);
+    },
+  );
 
   it("leaves stale pending rows pending when Google is unreachable", async () => {
     mockPendingRows([auditRow]);

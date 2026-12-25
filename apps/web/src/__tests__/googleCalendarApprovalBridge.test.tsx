@@ -479,6 +479,16 @@ describe("Google Calendar approval bridge", () => {
       fireEvent.click(cancelButton);
 
       expect(await screen.findByText(expected)).toBeDefined();
+      if (notFound) {
+        const alert = screen.getByText(expected).closest('[role="alert"]');
+        expect(alert).toHaveClass("bg-[var(--amb-sf)]");
+        fireEvent.click(
+          screen.getByRole("button", { name: "Dismiss calendar warning" }),
+        );
+        expect(screen.queryByText(expected)).toBeNull();
+      } else {
+        expect(screen.getByText(expected)).toHaveAttribute("role", "status");
+      }
       expect(
         screen.queryByRole("button", {
           name: `Cancel Google event for ${TASK_TITLE}`,
