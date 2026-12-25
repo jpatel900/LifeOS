@@ -1676,6 +1676,11 @@ h4 {
       transparent 60%
     ),
     var(--bd);
+  /* Titles and thoughts are the owner's own text: a pasted link or an email
+     is one word wider than a phone. Inherited by every screen and sheet in
+     the shell. `anywhere`, not `break-word`: only `anywhere` also lowers the
+     text's minimum width, so the grid and flex items around it can shrink. */
+  overflow-wrap: anywhere;
 }
 
 /* Base elevated surface — prototype's shared `.card`/`.sched`/`.firstmove`

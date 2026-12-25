@@ -121,7 +121,9 @@ export function SideRail({
                   className="flex items-center gap-3 py-1.5 text-sm first:pt-0 last:pb-0"
                   data-testid={`side-rail-waiting-row-${entry.taskId}`}
                 >
-                  <span className="min-w-0 flex-1 truncate">{entry.title}</span>
+                  <span className="min-w-0 flex-1 sm:truncate">
+                    {entry.title}
+                  </span>
                   <span className="flex shrink-0 flex-col items-end gap-1">
                     <span
                       className="text-xs font-bold tabular-nums"

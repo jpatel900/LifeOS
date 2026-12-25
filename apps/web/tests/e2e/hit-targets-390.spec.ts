@@ -207,6 +207,194 @@ test.describe("44px hit-target inventory at 390px (#594) — /capture route", ()
 });
 
 /**
+ * One long unbroken word (a pasted link, an email) in the owner's own text
+ * must wrap, never widen the page or a sheet. Before the `.moments-home` wrap
+ * rule (globals.css) one saved link made Start 621px wide on a 390px phone and
+ * pushed Triage's Close button off the screen.
+ */
+test.describe("long unbroken text on a phone", () => {
+  const LINK =
+    "https://www.example.com/articles/2026/12/how-to-water-sample-plants-in-the-winter";
+  const NOON = Date.parse("2026-09-15T12:00:00Z");
+  const at = (minutes: number) =>
+    new Date(NOON + minutes * 60_000).toISOString();
+
+  test.use({ timezoneId: "UTC" });
+
+  function buildLongTitleState() {
+    const owner = { user_id: "e2e-user", area_id: "e2e-area" };
+    const task = (id: string, status: string, extra = {}) => ({
+      ...owner,
+      id,
+      title: LINK,
+      description: null,
+      status,
+      project_id: null,
+      source_capture_item_id: null,
+      priority_score: null,
+      priority_confidence: null,
+      task_type: null,
+      energy_type: null,
+      estimated_minutes_low: 25,
+      estimated_minutes_high: 60,
+      due_at: null,
+      definition_of_done: null,
+      first_tiny_step: "Open the page",
+      created_at: at(-7200),
+      updated_at: at(-60),
+      ...extra,
+    });
+    const block = (
+      task_id: string,
+      start: number,
+      end: number,
+      status: string,
+    ) => ({
+      ...owner,
+      id: `block-${task_id}`,
+      task_id,
+      proposal_id: null,
+      google_event_id: null,
+      start_at: at(start),
+      end_at: at(end),
+      status,
+      created_at: at(-300),
+      updated_at: at(-300),
+    });
+    return {
+      ...ZERO_WORKFLOW_STATE,
+      areas: [
+        {
+          id: owner.area_id,
+          user_id: owner.user_id,
+          name: "Main Job",
+          color: "#2563eb",
+          created_at: at(-7200),
+        },
+      ],
+      captureItems: [
+        {
+          ...owner,
+          id: "raw-thought",
+          raw_text: LINK,
+          capture_mode: "text",
+          inferred_area_confidence: null,
+          status: "new",
+          created_at: at(-60),
+        },
+      ],
+      tasks: [
+        task("now", "scheduled"),
+        task("missed", "active"),
+        task("later", "backlog"),
+        task("waiting", "active", {
+          waiting_on_person_id: "11111111-1111-4111-8111-111111111111",
+          waiting_on_since: at(-7200),
+        }),
+      ],
+      calendarBlocks: [
+        block("now", -5, 55, "scheduled"),
+        block("missed", -180, -135, "missed"),
+      ],
+    };
+  }
+
+  /** Page and open sheet fit `width`, and every copy of the link is whole. */
+  async function assertLinkFits(
+    page: import("@playwright/test").Page,
+    width: number,
+    screen: string,
+  ) {
+    await page.setViewportSize({ width, height: 844 });
+    const result = await page.evaluate((link) => {
+      const sheet = document.querySelector(
+        '[data-testid="moment-sheet-dialog"]',
+      );
+      const walker = document.createTreeWalker(
+        document.querySelector("main")!,
+        NodeFilter.SHOW_TEXT,
+      );
+      const cutOff: string[] = [];
+      let copies = 0;
+      while (walker.nextNode()) {
+        const parent = walker.currentNode.parentElement!;
+        if (!walker.currentNode.textContent!.includes(link)) continue;
+        if (parent.getClientRects().length === 0) continue;
+        copies += 1;
+        const range = document.createRange();
+        range.selectNodeContents(walker.currentNode);
+        const textRight = range.getBoundingClientRect().right;
+        // A clipped box keeps the page narrow while hiding the text, so the
+        // page width alone would pass on a cut-off title.
+        for (
+          let box: HTMLElement | null = parent;
+          box;
+          box = box.parentElement
+        ) {
+          if (textRight > box.getBoundingClientRect().right + 1) {
+            cutOff.push(box.dataset.testid ?? box.className);
+            break;
+          }
+        }
+      }
+      return {
+        copies,
+        cutOff,
+        page: document.documentElement.scrollWidth,
+        sheetOverflow: sheet ? sheet.scrollWidth - sheet.clientWidth : 0,
+      };
+    }, LINK);
+    const label = `${screen} at ${width}px`;
+    expect(result.copies, `${label}: link shown`).toBeGreaterThan(0);
+    expect(result.cutOff, `${label}: link cut off`).toEqual([]);
+    expect(result.page, `${label}: page width`).toBeLessThanOrEqual(width);
+    expect(result.sheetOverflow, `${label}: sheet overflow`).toBe(0);
+  }
+
+  test("a pasted link wraps on every main screen at 320 and 390px", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.clock.install({ time: NOON });
+    const full = buildLongTitleState();
+    const thoughtOnly = { ...full, tasks: [], calendarBlocks: [] };
+
+    const screens = [
+      ["/?moment=start", "start-pending-triage-card", thoughtOnly],
+      ["/?moment=start", "first-move-card", full],
+      ["/?moment=start&sheet=triage", "triage-sheet-captures", full],
+      ["/?moment=start&sheet=plan", "plan-sheet", full],
+      ["/?moment=start&sheet=review", "review-sheet", full],
+      ["/?moment=start&sheet=everything", "everything-groups", full],
+      ["/?moment=close", "close-moment-carry-forward-list", full],
+    ] as const;
+    // Any page of the app's own origin works for filling its storage.
+    await page.goto("/");
+    await expect(page.getByTestId("today-moments")).toBeVisible();
+    for (const [url, testId, state] of screens) {
+      await page.evaluate(
+        ([key, value]) => window.sessionStorage.setItem(key, value),
+        [WORKFLOW_STORAGE_KEY, JSON.stringify(state)] as const,
+      );
+      await page.goto(url);
+      await expect(page.getByTestId(testId)).toBeVisible();
+      for (const width of [320, 390]) {
+        await assertLinkFits(page, width, url);
+      }
+    }
+
+    // Flow: start the running block's task from Start.
+    await page.goto("/?moment=start");
+    await page.getByTestId("first-move-start").click();
+    await expect(page.getByTestId("current-block-hero")).toBeVisible();
+    for (const width of [320, 390]) {
+      await assertLinkFits(page, width, "flow");
+    }
+  });
+});
+
+/**
  * #615 — bounded follow-on to #594: verifies the same >=44x44 CSS px
  * hit-target contract at 390px for the legacy cockpit stage screens
  * (PlanView.tsx, ReviewView.tsx). Reachable-by-e2e scope only: PlanView's

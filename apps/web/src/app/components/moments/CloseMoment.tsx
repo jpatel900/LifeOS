@@ -350,7 +350,7 @@ export function CloseMoment({
                     <span aria-hidden className="text-emerald-500">
                       ✓
                     </span>
-                    <span className="min-w-0 truncate">{win.title}</span>
+                    <span className="min-w-0 sm:truncate">{win.title}</span>
                     <span className="ml-auto shrink-0 text-xs text-muted-foreground">
                       {win.areaLabel}
                     </span>
@@ -690,7 +690,7 @@ export function CloseMoment({
                     key={entry.taskId}
                     className="flex items-center justify-between gap-2 text-sm"
                   >
-                    <span className="min-w-0 truncate">{entry.title}</span>
+                    <span className="min-w-0 sm:truncate">{entry.title}</span>
                     <Button
                       type="button"
                       variant="ghost"
