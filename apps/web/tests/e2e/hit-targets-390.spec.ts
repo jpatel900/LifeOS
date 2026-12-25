@@ -342,14 +342,16 @@ test.describe("long unbroken text on a phone", () => {
       return {
         copies,
         cutOff,
-        page: document.documentElement.scrollWidth,
+        sideways:
+          document.documentElement.scrollWidth -
+          document.documentElement.clientWidth,
         sheetOverflow: sheet ? sheet.scrollWidth - sheet.clientWidth : 0,
       };
     }, LINK);
     const label = `${screen} at ${width}px`;
     expect(result.copies, `${label}: link shown`).toBeGreaterThan(0);
     expect(result.cutOff, `${label}: link cut off`).toEqual([]);
-    expect(result.page, `${label}: page width`).toBeLessThanOrEqual(width);
+    expect(result.sideways, `${label}: page scrolls sideways`).toBe(0);
     expect(result.sheetOverflow, `${label}: sheet overflow`).toBe(0);
   }
 
@@ -435,7 +437,53 @@ test.describe("long unbroken text on a phone", () => {
     await assertLinkFits(page, 320, "close with a long area name");
     // The area label may not squeeze the title into a one-letter column.
     expect((await win.boundingBox())!.width).toBeGreaterThan(80);
+    // A phone on its side and a tablet: the wide layout wraps too.
+    await assertLinkFits(page, 768, "close with a long area name");
   });
+
+  for (const width of [390, 320]) {
+    test(`capture keeps its picker, button and confirmation whole at ${width}px`, async ({
+      page,
+    }) => {
+      const area = "Extraordinarilylongunbrokenareanamewithnospaces";
+      await page.setViewportSize({ width, height: 844 });
+      await seedState(page, buildLongTitleState(area));
+      await page.goto("/?moment=start");
+      await expect(page.getByTestId("side-rail").getByText(area)).toBeVisible();
+      await page.getByTestId("bottom-navigator-capture").click();
+
+      const picker = page.getByLabel("Save to area (optional)");
+      await expect(picker.locator("option", { hasText: area })).toHaveCount(1);
+      const save = page.getByTestId("capture-overlay-save");
+      for (const control of [picker, save]) {
+        const box = (await control.boundingBox())!;
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(width);
+      }
+
+      await page.getByTestId("capture-overlay-textarea").fill("Buy milk");
+      await save.click();
+      const action = page.getByTestId("today-moments-toast-undo");
+      await expect(action).toHaveText("Open triage");
+      // One line of text: a squeezed button used to split "triage".
+      const lines = await action.evaluate((node) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return new Set(
+          Array.from(range.getClientRects(), (rect) => Math.round(rect.top)),
+        ).size;
+      });
+      expect(lines).toBe(1);
+      // The message beside it has room: the pill is not held to half a screen.
+      const pill = (await page
+        .getByTestId("today-moments-toast")
+        .locator("> div")
+        .boundingBox())!;
+      expect(pill.width).toBeGreaterThan(width / 2);
+      expect(pill.x).toBeGreaterThanOrEqual(0);
+      expect(pill.x + pill.width).toBeLessThanOrEqual(width);
+    });
+  }
 });
 
 /**

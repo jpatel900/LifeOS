@@ -350,7 +350,7 @@ export function CloseMoment({
                     <span aria-hidden className="text-emerald-500">
                       ✓
                     </span>
-                    <span className="min-w-0 sm:truncate">{win.title}</span>
+                    <span className="min-w-0">{win.title}</span>
                     <span className="ml-auto max-w-28 shrink-0 text-xs text-muted-foreground sm:max-w-none">
                       {win.areaLabel}
                     </span>
@@ -391,7 +391,7 @@ export function CloseMoment({
                       </span>
                     ) : null}
                   </span>
-                  <span className="text-xs tabular-nums text-muted-foreground">
+                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                     {draft.periodLabel}
                   </span>
                 </div>
@@ -462,7 +462,7 @@ export function CloseMoment({
                     <span aria-hidden className="text-emerald-500">
                       ✓
                     </span>
-                    <span className="min-w-0 truncate">{rollup.areaLabel}</span>
+                    <span className="min-w-0">{rollup.areaLabel}</span>
                     <span className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground">
                       {rollup.periodLabel}
                     </span>
@@ -507,7 +507,7 @@ export function CloseMoment({
                         </span>
                       ) : null}
                     </span>
-                    <span className="text-xs tabular-nums text-muted-foreground">
+                    <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                       {draft.periodLabel}
                     </span>
                   </div>
@@ -591,7 +591,7 @@ export function CloseMoment({
                     <span aria-hidden className="text-emerald-500">
                       ✓
                     </span>
-                    <span className="min-w-0 truncate">{rollup.areaLabel}</span>
+                    <span className="min-w-0">{rollup.areaLabel}</span>
                     <span className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground">
                       {rollup.periodLabel}
                     </span>
@@ -690,7 +690,7 @@ export function CloseMoment({
                     key={entry.taskId}
                     className="flex items-center justify-between gap-2 text-sm"
                   >
-                    <span className="min-w-0 sm:truncate">{entry.title}</span>
+                    <span className="min-w-0">{entry.title}</span>
                     <Button
                       type="button"
                       variant="ghost"

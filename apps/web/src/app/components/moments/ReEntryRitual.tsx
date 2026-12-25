@@ -176,11 +176,11 @@ export function ReEntryRitual({
                   >
                     <span>{deferral.taskTitle ?? "Task"} → backlog</span>
                     {demoMode ? (
-                      <span className="text-xs text-muted-foreground">
+                      <span className="shrink-0 text-xs text-muted-foreground">
                         not saved in demo mode
                       </span>
                     ) : outcome?.ok !== true ? (
-                      <span className="text-xs text-muted-foreground">
+                      <span className="shrink-0 text-xs text-muted-foreground">
                         needs a hand
                       </span>
                     ) : (
@@ -209,11 +209,11 @@ export function ReEntryRitual({
                   >
                     <span>{blockUnplanLabel(unplan, summary)}</span>
                     {demoMode ? (
-                      <span className="text-xs text-muted-foreground">
+                      <span className="shrink-0 text-xs text-muted-foreground">
                         not saved in demo mode
                       </span>
                     ) : outcome?.ok !== true ? (
-                      <span className="text-xs text-muted-foreground">
+                      <span className="shrink-0 text-xs text-muted-foreground">
                         needs a hand
                       </span>
                     ) : (

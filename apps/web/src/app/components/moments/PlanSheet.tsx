@@ -249,7 +249,7 @@ function TaskEditForm({
           disabled={pending}
           className={cn(
             HIT_TARGET_ROW,
-            "rounded-md border border-input bg-background px-3 text-sm font-normal text-foreground disabled:opacity-60",
+            "w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm font-normal text-foreground disabled:opacity-60",
           )}
           data-testid={`plan-sheet-edit-area-input-${task.id}`}
         >

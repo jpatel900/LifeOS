@@ -496,7 +496,7 @@ function OpenEverythingSheet({
                         {group.label}
                       </span>
                       <span
-                        className="font-normal tabular-nums"
+                        className="shrink-0 font-normal tabular-nums"
                         data-testid={`everything-count-${group.id}`}
                       >
                         {group.items.length}

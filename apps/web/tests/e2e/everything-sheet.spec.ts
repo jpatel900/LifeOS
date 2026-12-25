@@ -338,6 +338,10 @@ test.describe("FR-050 — Everything sheet", () => {
       await page.keyboard.press("1");
       await expect(page.getByTestId("start-moment")).toBeVisible();
       await expect(page.getByTestId("pipeline-overview")).toBeVisible();
+      // The screen paints empty before the saved area arrives: wait for it.
+      await expect(
+        page.getByTestId("side-rail").getByText(LONG_AREA_NAME),
+      ).toBeVisible();
 
       const measured = await page.evaluate(() => {
         const rightEdge = (testId: string) =>
