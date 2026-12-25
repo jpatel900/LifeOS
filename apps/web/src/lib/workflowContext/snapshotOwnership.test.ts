@@ -540,6 +540,65 @@ describe("snapshot state ownership (#967)", () => {
     },
   );
 
+  it("releases the placement's superseded suggestion after a later undo and full proposal read", () => {
+    const base = accountTask();
+    const existing = {
+      ...planLatestActiveTask(base).timeBlockProposals[0],
+      id: "77777777-7777-4777-8777-777777777777",
+      task_id: TASK_ID,
+      status: "proposed" as const,
+    };
+    const initial = { ...base, timeBlockProposals: [existing] };
+    const placed = trackSnapshotChanges(initial, planLatestActiveTask(initial));
+    const block = placed.calendarBlocks[0];
+    const undone = trackSnapshotChanges(placed, unplanTask(placed, block.id));
+    const refused = workflowReducer(undone, {
+      type: "refusePlacement",
+      taskId: TASK_ID,
+      blockId: block.id,
+      proposalId: block.proposal_id,
+    });
+    const read = workflowReducer(refused, {
+      type: "syncPersistedWorkflow",
+      payload: {
+        captures: [],
+        tasks: [{ ...initial.tasks[0], status: "done" }],
+        proposals: [existing],
+        blocks: [],
+        sessions: [],
+        reviewLog: [],
+        idAliases: aliases(),
+      },
+    });
+    expect(read.timeBlockProposals).toEqual([existing]);
+    expect(hasSnapshotWork(read)).toBe(false);
+  });
+  it("releases a proposal whose account id replaced its local id", () => {
+    const base = accountTask();
+    const placed = trackSnapshotChanges(base, planLatestActiveTask(base));
+    const block = placed.calendarBlocks[0];
+    const id = "77777777-7777-4777-8777-777777777777";
+    const swapped = workflowReducer(placed, {
+      type: "recordAccountId",
+      family: "proposals",
+      localId: block.proposal_id!,
+      accountId: id,
+    });
+    const state = {
+      ...swapped,
+      timeBlockProposals: swapped.timeBlockProposals.map((row) =>
+        row.id === block.proposal_id ? { ...row, id } : row,
+      ),
+    };
+    const next = workflowReducer(state, {
+      type: "refusePlacement",
+      taskId: TASK_ID,
+      blockId: block.id,
+      proposalId: block.proposal_id,
+    });
+    expect(next.timeBlockProposals.some((row) => row.id === id)).toBe(false);
+  });
+
   it("keeps established echo deduplication when another tab delivered the local block", () => {
     const initial = accountTask();
     const planned = trackSnapshotChanges(

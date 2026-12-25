@@ -556,6 +556,8 @@ async function markPendingWriteAttemptSynced(
             row.entity === "execution_session" &&
             attempted.payload.workflow_block_id &&
             payload.workflow_block_id === attempted.payload.workflow_block_id &&
+            (!payload.placement_write_id ||
+              payload.placement_write_id === attempted.client_write_id) &&
             !payload.persisted_block_id &&
             (payload.persisted_task_id
               ? payload.persisted_task_id === refusal.taskId

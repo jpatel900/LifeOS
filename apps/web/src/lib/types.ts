@@ -22,7 +22,9 @@ export type Phase2MockTask = SharedTask;
 
 export type Phase2MockProject = SharedProject;
 
-export type Phase2MockCalendarBlock = SharedCalendarBlock;
+export type Phase2MockCalendarBlock = SharedCalendarBlock & {
+  placement_write_id?: string;
+};
 
 export const executionSessionStatuses = [
   "running",

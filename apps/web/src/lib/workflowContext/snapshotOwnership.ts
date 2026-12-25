@@ -271,6 +271,48 @@ function accountId(
     id
   );
 }
+/** Only inspect unconfirmed device placements present before this account read.
+ * A missing journal or an account echo is never evidence of refusal. */
+export function orphanedPlacements(
+  state: WorkflowState,
+  cursor: SnapshotCursor,
+  closed: Set<string>,
+  remote: WorkflowState["calendarBlocks"],
+  queued: ReadonlyArray<{
+    client_write_id: string;
+    payload: Record<string, unknown>;
+  }>,
+) {
+  return state.calendarBlocks.flatMap((block) => {
+    const taskId = block.task_id && accountId(state, "tasks", block.task_id);
+    const creation =
+      state.snapshotOwnership?.rows.calendarBlocks?.[block.id]?.creation;
+    if (
+      !taskId ||
+      !closed.has(taskId) ||
+      block.google_event_id ||
+      !creation?.pending ||
+      creation.revision > cursor.revision ||
+      accountId(state, "calendarBlocks", block.id) !== block.id ||
+      queued.some((row) =>
+        block.placement_write_id
+          ? row.client_write_id === block.placement_write_id
+          : row.payload.workflow_block_id === block.id,
+      ) ||
+      remote.some(
+        (row) =>
+          row.task_id === taskId &&
+          (row.id === block.id ||
+            Date.parse(row.start_at) === Date.parse(block.start_at)),
+      )
+    )
+      return [];
+    return [
+      { taskId, blockId: block.id, proposalId: block.proposal_id ?? null },
+    ];
+  });
+}
+
 /** Undo only the optimistic rows and status debt for a refused placement.
  * The authoritative state (done, dropped or archived) comes from readback. */
 export function releaseRefusedPlacement(
@@ -292,9 +334,17 @@ export function releaseRefusedPlacement(
       !item.google_event_id,
   );
   const proposal = state.timeBlockProposals.find(
-    (item) => item.id === refusal.proposalId && ownsTask(item.task_id),
+    (item) =>
+      refusal.proposalId !== null &&
+      accountId(state, "timeBlockProposals", item.id) ===
+        accountId(state, "timeBlockProposals", refusal.proposalId) &&
+      ownsTask(item.task_id),
   );
   if (!block && !proposal) return state;
+  const placementRevision = block
+    ? metadata.rows.calendarBlocks?.[ownerId(state, "calendarBlocks", block.id)]
+        ?.creation?.revision
+    : undefined;
   if (block)
     delete metadata.rows.calendarBlocks?.[
       ownerId(state, "calendarBlocks", block.id)
@@ -304,7 +354,6 @@ export function releaseRefusedPlacement(
       ownerId(state, "timeBlockProposals", proposal.id)
     ];
   const task = metadata.rows.tasks?.[ownerId(state, "tasks", target)];
-  const placementRevision = task?.fields.status?.revision;
   delete task?.fields.status;
   // Placement also superseded other open suggestions. Only release marks
   // written together with this status change. Keep later edits intact.

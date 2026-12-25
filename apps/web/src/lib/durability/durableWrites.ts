@@ -117,11 +117,8 @@ export async function hasPendingWrite(clientWriteId: string): Promise<boolean> {
  *
  * ## When the target is NOT queued
  *
- * Then the placement already reached the account, and the compensating entry
- * is a real server undo — it stays in the journal and its handler sends
- * `unplan_calendar_block` / the `dropped` transition. Both directions are
- * needed; `hasPendingWrite` is what tells them apart at journal time, and this
- * pass is what tells them apart at replay time.
+ * Leave the undo queued. Another tab may have delivered the placement, or
+ * the account may have refused it. The handler checks the original key.
  */
 const SUPERSEDES_KEY = "supersedes_client_write_id";
 
@@ -281,6 +278,7 @@ export interface ReviewWritePayload {
  * exactly that.
  */
 export interface ExecutionSessionWritePayload {
+  placement_write_id?: string;
   /** Workflow-local task id, so replay can re-resolve if needed. */
   workflow_task_id: string;
   /** Account task id when it was already known at save time. */
@@ -313,6 +311,7 @@ export interface ExecutionSessionWritePayload {
  * server call.
  */
 export interface PlanPlacementWritePayload {
+  placement_write_id?: string;
   /** Workflow-local task id, so replay can re-resolve if needed. */
   workflow_task_id: string;
   /** Account task id when it was already known at placement time. */
@@ -394,6 +393,7 @@ export interface JournalWinInput {
 }
 
 export interface JournalExecutionSessionInput {
+  placementWriteId?: string;
   /** Shared by all tabs restoring the same running clock. */
   clientWriteId?: string;
   workflowTaskId: string;
@@ -509,6 +509,9 @@ export function journalExecutionSessionWrite(
     entity: "execution_session",
     clientWriteId: input.clientWriteId,
     payload: {
+      ...(input.placementWriteId
+        ? { placement_write_id: input.placementWriteId }
+        : {}),
       workflow_task_id: input.workflowTaskId,
       persisted_task_id: input.persistedTaskId,
       workflow_block_id: input.workflowBlockId,
@@ -543,6 +546,7 @@ export function journalReviewWrite(
 }
 
 export interface JournalPlanPlacementInput {
+  clientWriteId?: string;
   workflowTaskId: string;
   persistedTaskId: string | null;
   workflowProposalId: string | null;
@@ -588,7 +592,11 @@ export function journalPlanPlacementWrite(
 ): Promise<PendingWrite<PlanPlacementWritePayload>> {
   return enqueuePendingWrite<PlanPlacementWritePayload>({
     entity: "plan_placement",
+    clientWriteId: input.clientWriteId,
     payload: {
+      ...(input.clientWriteId
+        ? { placement_write_id: input.clientWriteId }
+        : {}),
       workflow_task_id: input.workflowTaskId,
       persisted_task_id: input.persistedTaskId,
       workflow_proposal_id: input.workflowProposalId,
@@ -676,6 +684,7 @@ export interface RollupWritePayload {
  * placement, or unplan a block the account already holds.
  */
 export interface PlanUnplacementWritePayload extends CompensatingWritePayload {
+  persisted_task_id?: string | null;
   /** Workflow-local block id, so replay can re-resolve if needed. */
   workflow_block_id: string;
   /** Account block id when it was already known at unplan time. */
@@ -763,6 +772,7 @@ export interface JournalRollupInput {
 }
 
 export interface JournalPlanUnplacementInput {
+  persistedTaskId?: string | null;
   workflowBlockId: string;
   persistedBlockId: string | null;
   supersedesClientWriteId: string | null;
@@ -827,6 +837,9 @@ export function journalPlanUnplacementWrite(
   return enqueuePendingWrite<PlanUnplacementWritePayload>({
     entity: "plan_unplacement",
     payload: {
+      ...(input.persistedTaskId
+        ? { persisted_task_id: input.persistedTaskId }
+        : {}),
       workflow_block_id: input.workflowBlockId,
       persisted_block_id: input.persistedBlockId,
       supersedes_client_write_id: input.supersedesClientWriteId,
@@ -1077,6 +1090,10 @@ export interface DurableWriteServerOps {
   syncPlanUnplacement?(
     args: SyncPlanUnplacementArgs,
   ): Promise<{ provider: "mock" | "supabase" }>;
+  /** Only a successful account lookup can establish that the placement is absent. */
+  findPlacementBlockId?(key: string): Promise<string | null>;
+  closedTaskHasNoBlocks?(taskId: string): Promise<boolean>;
+  resolvePlacementTaskId?(blockId: string): string | null;
   /** Late resolution of the block id for an unplan journalled before it synced. */
   resolvePlanUnplacementBlockId?(
     payload: PlanUnplacementWritePayload,
@@ -1269,6 +1286,40 @@ function reviewHandler(ops: DurableWriteServerOps) {
   };
 }
 
+// Another runtime may already have consumed the placement while the
+// originating tab was still running its clock. Undefined means wait, null
+// means the account positively confirmed that no block needs this write.
+async function recoverMissingBlock(
+  ops: DurableWriteServerOps,
+  localId: string,
+  key: string | null | undefined,
+  taskId: string | null | undefined,
+): Promise<string | null | undefined> {
+  const session = guardDeviceAccount();
+  const placements = await listPendingWrites("plan_placement");
+  session.assertCurrent();
+  if (
+    placements.some((row) =>
+      key
+        ? row.client_write_id === key
+        : row.payload.workflow_block_id === localId,
+    )
+  )
+    return undefined;
+  if (key && ops.findPlacementBlockId) {
+    const block = await ops.findPlacementBlockId(key);
+    session.assertCurrent();
+    return block;
+  }
+  // Older tabs did not save the key. Never detach by a local block id alone.
+  if (!key && taskId && ops.closedTaskHasNoBlocks) {
+    const absent = await ops.closedTaskHasNoBlocks(taskId);
+    session.assertCurrent();
+    if (absent) return null;
+  }
+  return undefined;
+}
+
 function executionSessionHandler(ops: DurableWriteServerOps) {
   return async (write: PendingWrite): Promise<void> => {
     const payload = write.payload as ExecutionSessionWritePayload;
@@ -1295,15 +1346,22 @@ function executionSessionHandler(ops: DurableWriteServerOps) {
       );
     }
 
-    // A null block is NOT a missing id — it is the blockless session (P0#2).
-    // Only a block the user actually had, whose account id has not synced
-    // yet, is a reason to wait.
-    const blockId =
+    const session = guardDeviceAccount();
+    let blockId =
       payload.persisted_block_id ?? resolved?.persistedBlockId ?? null;
     if (payload.workflow_block_id !== null && blockId === null) {
-      throw new Error(
-        "Cannot send this session yet: its account block is not known on this device.",
+      const recovered = await recoverMissingBlock(
+        ops,
+        payload.workflow_block_id,
+        payload.placement_write_id,
+        taskId,
       );
+      session.assertCurrent();
+      if (recovered === undefined)
+        throw new Error(
+          "Cannot send this session yet: its account block is not known on this device.",
+        );
+      blockId = recovered;
     }
 
     const request = {
@@ -1574,11 +1632,8 @@ function rollupHandler(ops: DurableWriteServerOps) {
 }
 
 /**
- * Handle an unplan whose placement ALREADY reached the account.
- *
- * The queued-placement case never gets here — `resolveSupersededWrites` has
- * already annulled both halves before dispatch. So reaching this handler means
- * there is a real `calendar_blocks` row to unplan.
+ * A placement that left the journal may have succeeded or been refused.
+ * Only a confirmed missing block can retire an undo without sending it.
  */
 function planUnplacementHandler(ops: DurableWriteServerOps) {
   return async (write: PendingWrite): Promise<void> => {
@@ -1590,19 +1645,27 @@ function planUnplacementHandler(ops: DurableWriteServerOps) {
       );
     }
 
-    const blockId =
+    const session = guardDeviceAccount();
+    let blockId =
       payload.persisted_block_id ??
       (await ops.resolvePlanUnplacementBlockId?.(payload)) ??
       null;
-
+    session.assertCurrent();
     if (!blockId) {
-      // The block has no account id yet AND no queued placement was annulled,
-      // so the placement is somewhere in between — mid-flight, or queued
-      // behind this entry after an id-resolution failure. Waiting is right:
-      // unplanning a guessed block id would delete someone else's hour.
-      throw new Error(
-        "Cannot send this plan change yet: its account block is not known on this device.",
+      const recovered = await recoverMissingBlock(
+        ops,
+        payload.workflow_block_id,
+        payload.supersedes_client_write_id,
+        payload.persisted_task_id ??
+          ops.resolvePlacementTaskId?.(payload.workflow_block_id),
       );
+      session.assertCurrent();
+      if (recovered === null) return;
+      if (!recovered)
+        throw new Error(
+          "Cannot send this plan change yet: its account block is not known on this device.",
+        );
+      blockId = recovered;
     }
 
     let result;

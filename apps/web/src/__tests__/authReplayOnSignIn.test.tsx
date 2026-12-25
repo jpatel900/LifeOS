@@ -456,30 +456,33 @@ afterEach(async () => {
   await clearPendingWrites();
 });
 
-it("S1: the mounted provider clears a refused placement and keeps Done after reload", async () => {
-  seedSessionStorageWithPresyncedTask();
-  const task = {
-    ...JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!).tasks[0],
-    area_id: PERSISTED_AREA.id,
-    first_tiny_step: "Open the checklist",
-  };
-  mockListAreas.mockResolvedValue({
-    provider: "supabase",
-    areas: [PERSISTED_AREA],
-  });
-  const read = (status: string) =>
-    mockListExecutionReviewItems.mockResolvedValue({
+it.each(["immediate", "online", "other tab"] as const)(
+  "S1: the mounted provider clears a refused placement and keeps Done after reload (%s)",
+  async (path) => {
+    seedSessionStorageWithPresyncedTask();
+    const task = {
+      ...JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!).tasks[0],
+      area_id: PERSISTED_AREA.id,
+      first_tiny_step: "Open the checklist",
+    };
+    mockListAreas.mockResolvedValue({
       provider: "supabase",
-      tasks: [{ ...task, status }],
-      blocks: [],
-      sessions: [],
-      reviewEntries: [],
+      areas: [PERSISTED_AREA],
     });
-  read("active");
-  const api = await import("@/lib/data/workflow");
-  const place = vi
-    .spyOn(api, "placeTimeBlock")
-    .mockImplementationOnce(async () => {
+    const read = (status: string) =>
+      mockListExecutionReviewItems.mockResolvedValue({
+        provider: "supabase",
+        tasks: [{ ...task, status }],
+        blocks: [],
+        sessions: [],
+        reviewEntries: [],
+      });
+    read("active");
+    const api = await import("@/lib/data/workflow");
+    const place = vi.spyOn(api, "placeTimeBlock");
+    let offline = path !== "immediate";
+    place.mockImplementation(async () => {
+      if (offline) throw new Error("offline");
       read("done");
       return {
         provider: "supabase",
@@ -489,47 +492,72 @@ it("S1: the mounted provider clears a refused placement and keeps Done after rel
         refused: "task_finished",
       };
     });
-  const mount = () =>
-    render(
-      <WorkflowProvider>
-        <Harness />
-      </WorkflowProvider>,
-    );
-  const check = async () => {
-    await waitFor(() => {
+    const mount = () =>
+      render(
+        <WorkflowProvider>
+          <Harness />
+        </WorkflowProvider>,
+      );
+    const check = async () => {
+      await waitFor(() => {
+        expect(
+          observedWorkflow.state.tasks.find(
+            (row) => row.id === PRESYNCED_TASK_ID,
+          )?.status,
+        ).toBe("done");
+        expect(observedWorkflow.state.calendarBlocks).toHaveLength(0);
+        expect(observedWorkflow.state.timeBlockProposals).toHaveLength(0);
+        expect(observedWorkflow.syncStatus.account).toBe("synced");
+        expect(observedWorkflow.syncStatus.pendingLocalChanges).toBeFalsy();
+      });
+      expect(await listPendingWrites()).toEqual([]);
+    };
+    try {
+      const view = mount();
+      await waitFor(() =>
+        expect(observedWorkflow.syncStatus.account).toBe("synced"),
+      );
+      act(() => {
+        expect(observedWorkflow.planTaskAtHour(PRESYNCED_TASK_ID, 11)).toBe(
+          true,
+        );
+      });
+      await waitFor(() => expect(place).toHaveBeenCalled());
+      if (path !== "immediate") {
+        await waitFor(async () =>
+          expect(
+            (await listPendingWrites("plan_placement"))[0]?.last_attempt_failed,
+          ).toBe(true),
+        );
+        place.mockClear();
+        offline = false;
+        if (path === "other tab") {
+          await clearPendingWrites();
+          read("done");
+          view.unmount();
+          mount();
+        } else {
+          act(() => {
+            window.dispatchEvent(new Event("online"));
+          });
+          await waitFor(() => expect(place).toHaveBeenCalledTimes(1));
+        }
+      }
+      await check();
+      expect(observedWorkflow.syncStatus.placementRefused).toBe(true);
+      if (path === "other tab") return;
+      view.unmount();
       expect(
-        observedWorkflow.state.tasks.find((row) => row.id === PRESYNCED_TASK_ID)
-          ?.status,
+        JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!).tasks[0].status,
       ).toBe("done");
-      expect(observedWorkflow.state.calendarBlocks).toHaveLength(0);
-      expect(observedWorkflow.state.timeBlockProposals).toHaveLength(0);
-      expect(observedWorkflow.syncStatus.account).toBe("synced");
-      expect(observedWorkflow.syncStatus.pendingLocalChanges).toBeFalsy();
-    });
-    expect(await listPendingWrites()).toEqual([]);
-  };
-  try {
-    const view = mount();
-    await waitFor(() =>
-      expect(observedWorkflow.syncStatus.account).toBe("synced"),
-    );
-    act(() => {
-      expect(observedWorkflow.planTaskAtHour(PRESYNCED_TASK_ID, 11)).toBe(true);
-    });
-    await waitFor(() => expect(place).toHaveBeenCalledTimes(1));
-    await check();
-    expect(observedWorkflow.syncStatus.placementRefused).toBe(true);
-    view.unmount();
-    expect(
-      JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!).tasks[0].status,
-    ).toBe("done");
-    mount();
-    await check();
-    expect(place).toHaveBeenCalledTimes(1);
-  } finally {
-    place.mockRestore();
-  }
-});
+      mount();
+      await check();
+      expect(place).toHaveBeenCalledTimes(1);
+    } finally {
+      place.mockRestore();
+    }
+  },
+);
 
 describe("#967 cross-runtime compensation replay", () => {
   it("finds an acknowledged placement by its client write id, unplans it, and acknowledges the queued undo", async () => {

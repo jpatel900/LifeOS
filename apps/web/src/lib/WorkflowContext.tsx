@@ -86,6 +86,7 @@ import {
   unplanCalendarBlock,
   type MinimalSupabaseClient,
 } from "./data/workflow";
+import { closedTaskHasNoBlocks } from "./durability/closedPlacement";
 import { findPlacedCalendarBlockIdByClientWriteId } from "./data/workflow/calendar";
 import { findJournaledTaskIdByClientWriteId } from "./data/workflow/draftAccept";
 import {
@@ -160,6 +161,7 @@ import { createApplyWorkflowState } from "./workflowContext/applyWorkflowState";
 import {
   hasSnapshotWork,
   acceptsSnapshotRead,
+  orphanedPlacements,
   snapshotCursor,
   snapshotReceipt,
   snapshotAreaId,
@@ -966,6 +968,45 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      const closed = new Set(
+        executionResult.tasks
+          .filter((task) =>
+            ["done", "dropped", "archived"].includes(task.status),
+          )
+          .map((task) => task.id),
+      );
+      if (
+        closed.size &&
+        typeof indexedDB !== "undefined" &&
+        stateRef.current.calendarBlocks.some(
+          (block) =>
+            stateRef.current.snapshotOwnership?.rows.calendarBlocks?.[block.id]
+              ?.creation?.pending,
+        )
+      ) {
+        const placements = await listPendingWrites("plan_placement").catch(
+          () => null,
+        );
+        if (!accountSnapshotReadIsCurrent(read)) return;
+        if (placements) {
+          const stale = orphanedPlacements(
+            stateRef.current,
+            cursor,
+            closed,
+            executionResult.blocks.map((block) =>
+              toWorkflowBlock(block, areas),
+            ),
+            placements,
+          );
+          for (const refusal of stale)
+            dispatch({ type: "refusePlacement", ...refusal });
+          if (stale.length)
+            setSyncStatus((current) => ({
+              ...current,
+              placementRefused: true,
+            }));
+        }
+      }
       dispatch({
         type: "syncPersistedWorkflow",
         cursor,
@@ -1256,6 +1297,14 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             throw new Error(
               "Placement response no longer belongs to this view.",
             );
+          const local = stateRef.current.calendarBlocks.find(
+            (row) => row.id === payload.workflow_block_id,
+          );
+          if (
+            local?.placement_write_id &&
+            local.placement_write_id !== payload.placement_write_id
+          )
+            return;
           dispatch({
             type: "refusePlacement",
             taskId,
@@ -1362,21 +1411,23 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           const result = await unplanCalendarBlock(client, args.block_id);
           return { provider: result.provider };
         },
-        resolvePlanUnplacementBlockId: async (payload) => {
-          const localAlias = persistedIdForLocalId(
-            String(payload.workflow_block_id),
-            persistedBlockIdByLocalIdRef.current,
-          );
-          if (localAlias) return localAlias;
-
-          const originalClientWriteId = payload.supersedes_client_write_id;
-          return originalClientWriteId
-            ? findPlacedCalendarBlockIdByClientWriteId(
-                client,
-                originalClientWriteId,
-              )
+        findPlacementBlockId: (key) =>
+          findPlacedCalendarBlockIdByClientWriteId(client, key),
+        closedTaskHasNoBlocks: (taskId) =>
+          closedTaskHasNoBlocks(client, taskId),
+        resolvePlacementTaskId: (blockId) => {
+          const taskId = stateRef.current.calendarBlocks.find(
+            (row) => row.id === blockId,
+          )?.task_id;
+          return taskId
+            ? persistedIdForLocalId(taskId, persistedTaskIdByLocalIdRef.current)
             : null;
         },
+        resolvePlanUnplacementBlockId: async (payload) =>
+          persistedIdForLocalId(
+            String(payload.workflow_block_id),
+            persistedBlockIdByLocalIdRef.current,
+          ),
         syncTaskDrop: async (args) => {
           const result = await applyTaskReviewTransition(
             client,
@@ -1471,6 +1522,9 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     mountedRef.current &&
     snapshotCursor(stateRef.current).epoch === persistenceEpoch;
   const persistenceOps: PersistenceSyncOps = createPersistenceSync({
+    resolvePlacementKey: (blockId) =>
+      stateRef.current.calendarBlocks.find((row) => row.id === blockId)
+        ?.placement_write_id,
     persistedAreasRef,
     persistedCaptureIdByLocalIdRef,
     persistedTaskIdByLocalIdRef,
@@ -4126,9 +4180,14 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       applyWorkflowState(next);
 
       if (next !== previous) {
-        void persistenceOps.persistUnplannedBlock(blockId).catch((error) => {
-          markPersistedSaveFailure(error);
-        });
+        void persistenceOps
+          .persistUnplannedBlock(
+            blockId,
+            previous.calendarBlocks.find((row) => row.id === blockId),
+          )
+          .catch((error) => {
+            markPersistedSaveFailure(error);
+          });
       }
     },
     startTaskSession: startTaskSessionWithPersistence,
