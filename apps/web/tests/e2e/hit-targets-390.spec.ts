@@ -221,7 +221,7 @@ test.describe("long unbroken text on a phone", () => {
 
   test.use({ timezoneId: "UTC" });
 
-  function buildLongTitleState() {
+  function buildLongTitleState(areaName = "Main Job") {
     const owner = { user_id: "e2e-user", area_id: "e2e-area" };
     const task = (id: string, status: string, extra = {}) => ({
       ...owner,
@@ -267,7 +267,7 @@ test.describe("long unbroken text on a phone", () => {
         {
           id: owner.area_id,
           user_id: owner.user_id,
-          name: "Main Job",
+          name: areaName,
           color: "#2563eb",
           created_at: at(-7200),
         },
@@ -287,6 +287,7 @@ test.describe("long unbroken text on a phone", () => {
         task("now", "scheduled"),
         task("missed", "active"),
         task("later", "backlog"),
+        task("finished", "done"),
         task("waiting", "active", {
           waiting_on_person_id: "11111111-1111-4111-8111-111111111111",
           waiting_on_since: at(-7200),
@@ -295,6 +296,7 @@ test.describe("long unbroken text on a phone", () => {
       calendarBlocks: [
         block("now", -5, 55, "scheduled"),
         block("missed", -180, -135, "missed"),
+        block("finished", -240, -200, "completed"),
       ],
     };
   }
@@ -391,6 +393,36 @@ test.describe("long unbroken text on a phone", () => {
     for (const width of [320, 390]) {
       await assertLinkFits(page, width, "flow");
     }
+  });
+
+  test("a logged win keeps its title readable beside a long area name at 320px", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.clock.install({ time: NOON });
+    await page.addInitScript(
+      ([key, value]) => {
+        if (!window.sessionStorage.getItem(key)) {
+          window.sessionStorage.setItem(key, value);
+        }
+      },
+      [
+        WORKFLOW_STORAGE_KEY,
+        JSON.stringify(
+          buildLongTitleState(
+            "Extraordinarilylongunbrokenareanamewithnospaces",
+          ),
+        ),
+      ] as const,
+    );
+    await page.goto("/?moment=close");
+    await page.getByTestId("close-moment-win-confirm-finished").click();
+    const win = page.getByTestId("close-moment-wins-confirmed").getByText(LINK);
+    await expect(win).toBeVisible();
+
+    await assertLinkFits(page, 320, "close with a long area name");
+    // The area label may not squeeze the title into a one-letter column.
+    expect((await win.boundingBox())!.width).toBeGreaterThan(80);
   });
 });
 

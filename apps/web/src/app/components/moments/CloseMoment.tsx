@@ -351,7 +351,7 @@ export function CloseMoment({
                       ✓
                     </span>
                     <span className="min-w-0 sm:truncate">{win.title}</span>
-                    <span className="ml-auto shrink-0 text-xs text-muted-foreground">
+                    <span className="ml-auto max-w-28 shrink-0 text-xs text-muted-foreground sm:max-w-none">
                       {win.areaLabel}
                     </span>
                   </li>
