@@ -999,6 +999,7 @@ export interface SyncTaskDraftAcceptArgs {
 
 /** What the account gave back for an accept, so ids can be mapped locally. */
 export interface SyncTaskDraftAcceptResult {
+  deduplicated?: boolean;
   provider: "mock" | "supabase";
   persistedTaskId: string | null;
   persistedProposalId: string | null;

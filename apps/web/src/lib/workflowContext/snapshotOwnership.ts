@@ -590,6 +590,40 @@ export function acknowledgeSnapshotCreation(
   return next;
 }
 
+/** A retried acceptance can be acknowledged without a proposal when a
+ * different placement already exists. Retire only the original suggestion,
+ * never a subsequent edit or a proposal that has acquired its own identity. */
+export function retireMissingSuggestion(
+  state: WorkflowState,
+  taskId: string,
+  receipt: { id: string; start: string; end: string },
+) {
+  const { id, start, end } = receipt;
+  const row = state.timeBlockProposals.find((item) => item.id === id);
+  if (
+    !row ||
+    row.status !== "proposed" ||
+    !row.task_id ||
+    accountId(state, "tasks", row.task_id) !==
+      accountId(state, "tasks", taskId) ||
+    row.proposed_start !== start ||
+    row.proposed_end !== end ||
+    accountId(state, "timeBlockProposals", id) !== id ||
+    !state.snapshotOwnership?.rows.timeBlockProposals?.[id]?.creation?.pending
+  )
+    return state;
+  const next = acknowledgeSnapshotCreation(state, "proposals", id);
+  const metadata = copy(next);
+  delete metadata.rows.timeBlockProposals?.[id];
+  return {
+    ...next,
+    snapshotOwnership: metadata,
+    timeBlockProposals: next.timeBlockProposals.filter(
+      (item) => item.id !== id,
+    ),
+  };
+}
+
 export function registerDraftTransfer(
   state: WorkflowState,
   draftId: string,

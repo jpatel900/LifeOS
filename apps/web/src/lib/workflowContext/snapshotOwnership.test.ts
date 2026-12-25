@@ -599,6 +599,37 @@ describe("snapshot state ownership (#967)", () => {
     expect(next.timeBlockProposals.some((row) => row.id === id)).toBe(false);
   });
 
+  it("S2: a repeat acceptance with no returned proposal retires only its unsaved suggestion", () => {
+    const initial = accountTask();
+    const suggestion = {
+      ...planLatestActiveTask(initial).timeBlockProposals[0],
+      status: "proposed" as const,
+    };
+    const state = trackSnapshotChanges(initial, {
+      ...initial,
+      timeBlockProposals: [suggestion, ...initial.timeBlockProposals],
+    });
+    expect(hasSnapshotWork(state)).toBe(true);
+    const receipt = {
+      type: "recordAccountId" as const,
+      family: "tasks" as const,
+      localId: TASK_ID,
+      accountId: TASK_ID,
+      missingProposal: {
+        id: suggestion.id,
+        start: suggestion.proposed_start,
+        end: suggestion.proposed_end,
+      },
+    };
+    const ignored = workflowReducer(state, {
+      ...receipt,
+      missingProposal: { ...receipt.missingProposal, start: "newer edit" },
+    });
+    expect(ignored.timeBlockProposals).toContainEqual(suggestion);
+    const replay = workflowReducer(state, receipt);
+    expect(replay.timeBlockProposals).toEqual(initial.timeBlockProposals);
+    expect(hasSnapshotWork(replay)).toBe(false);
+  });
   it("keeps established echo deduplication when another tab delivered the local block", () => {
     const initial = accountTask();
     const planned = trackSnapshotChanges(

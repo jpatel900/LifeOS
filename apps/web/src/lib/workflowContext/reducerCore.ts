@@ -87,6 +87,7 @@ import {
   acknowledgeSnapshotCreation,
   reconcileSnapshotRead,
   releaseRefusedPlacement,
+  retireMissingSuggestion,
   registerDraftTransfer,
   resetSnapshotOwnership,
   restoreSnapshotOwnership,
@@ -145,6 +146,7 @@ export type WorkflowAction =
        * protects. See `AccountIdAliases` (workflow/shared.ts).
        */
       type: "recordAccountId";
+      missingProposal?: { id: string; start: string; end: string };
       family: AccountIdAliasFamily;
       localId: string;
       accountId: string;
@@ -1193,6 +1195,12 @@ function reduceWorkflowState(
       );
     }
     case "recordAccountId": {
+      if (action.family === "tasks" && action.missingProposal)
+        state = retireMissingSuggestion(
+          state,
+          action.localId,
+          action.missingProposal,
+        );
       // A uuid workflow id IS the account id — recording it would only bloat
       // the map. Same-value re-records are no-ops so replay-heavy paths never
       // trigger a render for nothing.

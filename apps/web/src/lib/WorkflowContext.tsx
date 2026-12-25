@@ -804,7 +804,12 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   // path that learns an account id goes through here; a ref.set with no
   // dispatch is the bug this fixes.
   const recordAccountAlias = useCallback(
-    (family: AccountIdAliasFamily, localId: string, accountId: string) => {
+    (
+      family: AccountIdAliasFamily,
+      localId: string,
+      accountId: string,
+      missingProposal?: { id: string; start: string; end: string },
+    ) => {
       const refByFamily = {
         captures: persistedCaptureIdByLocalIdRef,
         tasks: persistedTaskIdByLocalIdRef,
@@ -813,7 +818,13 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         sessions: persistedSessionIdByLocalIdRef,
       } as const;
       refByFamily[family].current.set(localId, accountId);
-      dispatch({ type: "recordAccountId", family, localId, accountId });
+      dispatch({
+        type: "recordAccountId",
+        family,
+        localId,
+        accountId,
+        missingProposal,
+      });
     },
     [dispatch],
   );
@@ -1355,6 +1366,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           const result = await syncJournaledTaskDraftAccept(client, args);
           return {
             provider: result.provider,
+            deduplicated: result.deduplicated,
             persistedTaskId: result.task?.id ?? null,
             persistedProposalId: result.proposal?.id ?? null,
           };
@@ -1380,6 +1392,18 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
               "tasks",
               String(payload.workflow_task_id),
               result.persistedTaskId,
+              getDeviceAccount() === session.account &&
+                result.deduplicated &&
+                !result.persistedProposalId &&
+                payload.workflow_proposal_id &&
+                payload.proposed_start &&
+                payload.proposed_end
+                ? {
+                    id: payload.workflow_proposal_id,
+                    start: payload.proposed_start,
+                    end: payload.proposed_end,
+                  }
+                : undefined,
             );
           }
           if (payload.workflow_proposal_id && result.persistedProposalId) {
