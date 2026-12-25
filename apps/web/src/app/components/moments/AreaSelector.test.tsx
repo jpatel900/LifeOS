@@ -26,9 +26,13 @@ describe("AreaSelector", () => {
     // Colored areas render an inline `background: <hex>` swatch; "All
     // areas" has no color of its own, so its dot is outline-only — a real
     // `--muted-foreground` token border, never a fabricated background hue.
-    const swatch = trigger.querySelector("span[aria-hidden='true']");
+    const swatch = trigger.querySelector<HTMLElement>(
+      "span[aria-hidden='true']",
+    );
     expect(swatch).toHaveClass("border-[1.5px]");
-    expect(swatch).toHaveStyle({ borderColor: "var(--muted-foreground)" });
+    // Read the inline style itself: jsdom 27's computed style replaces a
+    // `var()` border color with the resolved text color.
+    expect(swatch?.style.borderColor).toBe("var(--muted-foreground)");
     expect(swatch?.getAttribute("style") ?? "").not.toContain("background");
   });
 
