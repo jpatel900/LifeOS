@@ -37,9 +37,25 @@
  * the device: a session started yesterday and never ended would show
  * "still running · 00:00 left" on every moment, forever, until they opened
  * Flow and filed an outcome for work they finished in their head a day ago.
- * A record older than `STALE_AFTER_MS` is dropped on read, unrecorded —
+ * A record older than `STALE_AFTER_MS` is dropped on page load, unrecorded —
  * which is correct, because no outcome was ever chosen for it.
  */
+
+// A pre-upgrade session can still name the device task after the clock
+// and task list have switched to its account ID. Never equate two misses.
+export function sameClockTask(
+  rowId: string | null,
+  taskId: string,
+  resolve: (id: string) => string | null,
+) {
+  if (!rowId) return false;
+  if (rowId === taskId) return true;
+  const canonical = resolve(rowId);
+  return (
+    canonical !== null &&
+    (canonical === taskId || canonical === resolve(taskId))
+  );
+}
 
 export const RUNNING_SESSION_KEY = "lifeos.running-session";
 
@@ -54,6 +70,7 @@ export const STALE_AFTER_MS = 12 * 60 * 60 * 1000;
 
 /** Device record of a session in progress. Snake_case: it is stored data. */
 export interface StoredRunningSession {
+  session_id?: string;
   task_id: string | null;
   running: boolean;
   /** Seconds left when the record was written. */
@@ -67,6 +84,8 @@ export interface StoredRunningSession {
 
 /** The in-memory shape the Flow moment works in. */
 export interface RunningSessionState {
+  sessionId?: string;
+  startedAtMs?: number;
   activeTaskId: string | null;
   running: boolean;
   remaining: number;
@@ -82,7 +101,13 @@ function isStoredRunningSession(value: unknown): value is StoredRunningSession {
     typeof record.remaining === "number" &&
     typeof record.total === "number" &&
     typeof record.saved_at_ms === "number" &&
-    typeof record.started_at_ms === "number"
+    typeof record.started_at_ms === "number" &&
+    Number.isFinite(new Date(record.started_at_ms).getTime()) &&
+    (record.session_id === undefined ||
+      (typeof record.session_id === "string" &&
+        /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(
+          record.session_id,
+        )))
   );
 }
 
@@ -97,6 +122,7 @@ export function hasRunningSession(state: RunningSessionState): boolean {
 
 export function readRunningSession(
   now: () => number = Date.now,
+  purpose: "restore" | "active" = "restore",
 ): RunningSessionState | null {
   let raw: string | null = null;
   try {
@@ -115,11 +141,10 @@ export function readRunningSession(
   }
   if (!isStoredRunningSession(parsed)) return null;
 
-  if (now() - parsed.started_at_ms >= STALE_AFTER_MS) {
-    // Abandoned, not running. Drop it rather than offering the user a way
-    // back into a session they left behind — and record nothing, because
-    // they never chose an outcome for it.
-    clearRunningSession();
+  // Only a new mount asks whether to offer an abandoned clock. An open
+  // tab still needs the identity to pause, extend or finish its own work.
+  if (purpose === "restore" && now() - parsed.started_at_ms >= STALE_AFTER_MS) {
+    // Another tab may still be finishing this exact clock. Ignore it here.
     return null;
   }
 
@@ -131,6 +156,8 @@ export function readRunningSession(
   const remaining = Math.max(0, parsed.remaining - elapsedSeconds);
 
   const restored: RunningSessionState = {
+    sessionId: parsed.session_id,
+    startedAtMs: parsed.started_at_ms,
     activeTaskId: parsed.task_id,
     running: parsed.running,
     remaining,
@@ -150,14 +177,15 @@ export function writeRunningSession(
       return;
     }
     const record: StoredRunningSession = {
+      session_id: state.sessionId,
       task_id: state.activeTaskId,
       running: state.running,
       remaining: state.remaining,
       total: state.total,
       saved_at_ms: now(),
-      // Carried forward across the per-second rewrites so the expiry clock
-      // measures the SESSION's age, not the age of the latest tick.
-      started_at_ms: readStartedAtMs() ?? now(),
+      // Pauses, extensions and changes to the task alias keep the original
+      // start. Older callers without an explicit start inherit the record's.
+      started_at_ms: state.startedAtMs ?? readStartedAtMs() ?? now(),
     };
     window.localStorage.setItem(RUNNING_SESSION_KEY, JSON.stringify(record));
   } catch {

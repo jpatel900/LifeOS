@@ -372,7 +372,11 @@ describe("StartMoment — S6 daily brief (#258)", () => {
 
   it("renders the recovery-nudge card with --state-watch (never --state-risk) and a single forward action", () => {
     const vm = baseVM({
-      recoveryNudge: { blockTitle: "Draft the proposal", taskId: "t1" },
+      recoveryNudge: {
+        blockTitle: "Draft the proposal",
+        taskId: "t1",
+        reason: "partial",
+      },
     });
 
     render(
@@ -388,6 +392,11 @@ describe("StartMoment — S6 daily brief (#258)", () => {
     const card = screen.getByTestId("start-recovery-nudge");
     expect(card).toBeInTheDocument();
     expect(card.textContent).toContain("Draft the proposal");
+    expect(card).toHaveTextContent("not finished");
+    expect(card).not.toHaveTextContent("missed");
+    expect(
+      screen.getByRole("button", { name: "Open in Review" }),
+    ).toBeVisible();
     // Side-tab antipattern removal (#483): the card no longer carries an
     // inline border accent. Impeccable follow-up: the "Yesterday" eyebrow is
     // gone too (the body copy already says "yesterday") — the --state-watch
@@ -404,7 +413,11 @@ describe("StartMoment — S6 daily brief (#258)", () => {
   it("recovery-nudge action calls onOpenRecovery with the task id and does not mutate any local state itself", () => {
     const onOpenRecovery = vi.fn();
     const vm = baseVM({
-      recoveryNudge: { blockTitle: "Draft the proposal", taskId: "t1" },
+      recoveryNudge: {
+        blockTitle: "Draft the proposal",
+        taskId: "t1",
+        reason: "missed",
+      },
     });
 
     render(
@@ -426,7 +439,11 @@ describe("StartMoment — S6 daily brief (#258)", () => {
   it("renders both sections together without interfering with the schedule/focus sections", () => {
     const vm = baseVM({
       staleProject: { id: "p1", name: "Side project", ageDays: 20 },
-      recoveryNudge: { blockTitle: "Review notes", taskId: "t2" },
+      recoveryNudge: {
+        blockTitle: "Review notes",
+        taskId: "t2",
+        reason: "missed",
+      },
     });
 
     render(

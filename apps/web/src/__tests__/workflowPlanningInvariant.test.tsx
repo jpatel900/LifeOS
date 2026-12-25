@@ -7,6 +7,9 @@ import {
   captureWorkflow,
   workflowSeed,
 } from "./helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 vi.mock("next/navigation", () => ({
   usePathname: () => "/calendar",
@@ -107,7 +110,7 @@ function renderProbeWithPendingProposals() {
   const task = state.tasks.find((item) => item.status === "active");
   if (!task) throw new Error("No active task in guard fixture.");
   const start = new Date();
-  start.setHours(14, 0, 0, 0);
+  if (start.getHours() < 14) start.setHours(14, 0, 0, 0);
   const end = new Date(start.getTime() + 45 * 60 * 1000);
   state = createLocalProposalFromTask(state, task.id, {
     proposed_start: start.toISOString(),

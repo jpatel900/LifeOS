@@ -9,6 +9,7 @@ interface GoogleCalendarEventReadParams {
 }
 
 interface InsertGoogleCalendarEventParams {
+  recoverOnly?: boolean;
   connection: GoogleCalendarStoredConnection;
   description: string | null;
   proposalId: string;
@@ -89,8 +90,10 @@ export class GoogleCalendarInsertRejectedError extends Error {
  * holds nothing; it only means LifeOS must not confirm the approved time.
  */
 export class GoogleCalendarExistingEventMismatchError extends Error {
-  constructor() {
+  readonly gone: boolean;
+  constructor(gone = false) {
     super("The Google Calendar event no longer matches this approval.");
+    this.gone = gone;
     this.name = "GoogleCalendarExistingEventMismatchError";
   }
 }
@@ -285,7 +288,8 @@ async function confirmExistingApprovedEvent(params: {
   );
 
   if (response.status === 404 || response.status === 410) {
-    throw new GoogleCalendarExistingEventMismatchError();
+    // A 404 can also mean that the current connection cannot see the event.
+    throw new GoogleCalendarExistingEventMismatchError(response.status === 410);
   }
 
   const payload = (await response.json().catch(() => null)) as Record<
@@ -297,8 +301,12 @@ async function confirmExistingApprovedEvent(params: {
     throw new Error("Google Calendar event read failed.");
   }
 
+  if (readEventStatus(payload) === "cancelled") {
+    throw new GoogleCalendarExistingEventMismatchError(
+      payload?.id === params.eventId,
+    );
+  }
   if (
-    readEventStatus(payload) === "cancelled" ||
     readPrivateExtendedProperty(payload, "lifeos_proposal_id") !==
       params.proposalId ||
     !isSameInstant(readEventDateTime(payload, "start"), params.proposedStart) ||
@@ -327,6 +335,16 @@ export async function insertGoogleCalendarEventForConnection(
       supabaseAccessToken: params.supabaseAccessToken,
     }));
   const calendarId = encodeURIComponent(params.connection.calendar_id);
+  if (params.recoverOnly) {
+    return confirmExistingApprovedEvent({
+      accessToken,
+      calendarId,
+      eventId,
+      proposalId: params.proposalId,
+      proposedStart: params.proposedStart,
+      proposedEnd: params.proposedEnd,
+    });
+  }
   const response = await fetch(
     `https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events`,
     {

@@ -945,3 +945,94 @@ describe("snapshot state ownership (#967)", () => {
     expect(switched.snapshotOwnership?.rows.tasks).toBeUndefined();
   });
 });
+
+import { syncJournaledExecutionSession } from "../data/workflow/execution";
+import { markCurrentSession } from "../workflow/execution";
+it.each(["partial", "skipped", "stuck"] as const)(
+  "clears pending work on a confirmed %s session read",
+  async (status) => {
+    const initial = accountTask();
+    const sessionId = "93f353a7-a0c0-4a47-b02d-6865dcaf96b0";
+    const started = trackSnapshotChanges(
+      initial,
+      startExecutionSession(initial, TASK_ID, {
+        sessionId,
+        startedAtMs: Date.now(),
+      }),
+    );
+    const ended = trackSnapshotChanges(
+      started,
+      markCurrentSession(started, status, { actualMinutes: 7 }),
+    );
+    const local = ended.executionSessions[0]!;
+    const remote = {
+      ...local,
+      id: "928547ac-521d-475b-9390-b1257c89d384",
+      productivity_rating: 1,
+      status:
+        status === "partial"
+          ? ("paused" as const)
+          : status === "skipped"
+            ? ("missed" as const)
+            : ("stuck" as const),
+    };
+    const ids = aliases();
+
+    const input = {
+      client_write_id: sessionId,
+      task_id: TASK_ID,
+      calendar_block_id: null,
+      outcome: remote.outcome,
+      actual_minutes: 7,
+      paused_minutes: 0,
+      distraction_minutes: 0,
+      productivity_rating: 1,
+      notes: remote.notes ?? null,
+      cap_outcome: null,
+      defer_task: false,
+    };
+    const send = (key: string) =>
+      syncJournaledExecutionSession(
+        {
+          from: () => {
+            throw new Error("unexpected query");
+          },
+          auth: {
+            getUser: async () => ({
+              data: { user: { id: remote.user_id } },
+              error: null,
+            }),
+          },
+          rpc: async () => ({
+            data: { session: { ...remote, client_write_id: key } },
+            error: null,
+          }),
+        },
+        input,
+      );
+    const unrelated = await send("unrelated");
+    expect(unrelated.sessionId).toBeUndefined();
+    const receipt = await send(sessionId);
+    expect(receipt.sessionId).toBe(remote.id);
+    const confirmed = workflowReducer(ended, {
+      type: "recordAccountId",
+      family: "sessions",
+      localId: "focus-" + input.client_write_id,
+      accountId: receipt.sessionId!,
+    });
+    const synced = workflowReducer(confirmed, {
+      type: "syncPersistedWorkflow",
+      cursor: snapshotCursor(confirmed),
+      payload: {
+        captures: [],
+        tasks: ended.tasks,
+        proposals: [],
+        blocks: [],
+        sessions: [remote],
+        reviewLog: [],
+        idAliases: ids,
+      },
+    });
+    expect(hasSnapshotWork(synced)).toBe(false);
+  },
+);

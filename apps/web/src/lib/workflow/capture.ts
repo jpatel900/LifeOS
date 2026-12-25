@@ -1,3 +1,4 @@
+import { taskMinutes } from "../planning/taskMinutes";
 import {
   MockParseCaptureResponseSchema,
   type MockParseCaptureResponse,
@@ -83,7 +84,10 @@ export function mockParseCapture(
   const proposalDraftId = nextId("proposal-draft");
   const title = makeTitle(rawText);
   const proposedStart = new Date(Date.now() + 60 * 60 * 1000);
-  const proposedEnd = new Date(proposedStart.getTime() + 45 * 60 * 1000);
+  const estimate = { estimated_minutes_low: 30, estimated_minutes_high: 60 };
+  const proposedEnd = new Date(
+    proposedStart.getTime() + taskMinutes(estimate) * 60 * 1000,
+  );
   const firstMove = `Clarify the next concrete step for: ${title}`;
 
   const response = {
@@ -107,8 +111,7 @@ export function mockParseCapture(
       title,
       description: `Draft created from capture: ${rawText}`,
       confidence: 0.78,
-      estimated_minutes_low: 30,
-      estimated_minutes_high: 60,
+      ...estimate,
       first_tiny_step: firstMove,
       breakdown: {
         steps: [

@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo } from "react";
+import { FIRST_MOVE_IN_THIS_TAB } from "@/lib/statusVocabulary";
 import type { WorkflowState } from "@/lib/workflow";
 import { hasLaunchSequenceStep } from "@/lib/workflow/shared";
 import type { RecoveryCandidate } from "./ReEntryRitual";
@@ -59,7 +60,8 @@ export function useReEntryRecovery(input: {
       input.showToast("Add a first step, then try again.");
       return;
     }
-    input.updateTaskFirstTinyStep(taskId, recovery.firstStep);
+    const edited = Object.hasOwn(ritual.checkpoint?.edits ?? {}, taskId);
+    if (edited) input.updateTaskFirstTinyStep(taskId, recovery.firstStep);
     if (task.status === "backlog") input.clearWipRefusal();
     const next =
       task.status === "backlog" ? input.promoteBacklogTask(taskId) : state;
@@ -85,11 +87,11 @@ export function useReEntryRecovery(input: {
       taskId,
       areaId: task.area_id,
       firstStep: recovery.firstStep,
-      edited: Object.hasOwn(ritual.checkpoint?.edits ?? {}, taskId),
+      edited,
     });
     input.setMoment("start");
     input.showToast(
-      "Welcome back — first move queued on this device",
+      edited ? FIRST_MOVE_IN_THIS_TAB : "First move set for this tab.",
       task.status === "backlog"
         ? { label: "Undo", run: () => input.deferTask(taskId) }
         : undefined,

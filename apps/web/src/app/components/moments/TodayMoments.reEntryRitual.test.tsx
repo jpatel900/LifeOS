@@ -259,7 +259,7 @@ describe("TodayMoments — FR-028 re-entry return ritual", () => {
 
     expect(screen.getByTestId("start-moment")).toBeInTheDocument();
     expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
-      "Welcome back — first move queued",
+      "First move set for this tab.",
     );
   });
 
@@ -331,7 +331,7 @@ describe("TodayMoments — FR-028 re-entry return ritual", () => {
       expect(startSession).not.toHaveBeenCalled();
       expect(screen.queryByTestId("flow-moment")).not.toBeInTheDocument();
       expect(screen.getByTestId("today-moments-toast")).not.toHaveTextContent(
-        "first move queued",
+        "First move set for this tab",
       );
       expect(
         screen.queryByTestId("today-moments-toast-undo"),
@@ -411,7 +411,7 @@ describe("TodayMoments — FR-028 re-entry return ritual", () => {
       "Today is full. Finish or put off a task first.",
     );
     expect(screen.getByTestId("today-moments-toast")).not.toHaveTextContent(
-      "first move queued",
+      "First move set for this tab",
     );
     expect(
       screen.queryByTestId("today-moments-toast-undo"),
@@ -432,8 +432,8 @@ describe("TodayMoments — FR-028 re-entry return ritual", () => {
     expect(
       screen.getByTestId("re-entry-recovery-refused-task").textContent,
     ).toBe("");
-    expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
-      "first move queued on this device",
+    expect(screen.getByTestId("today-moments-toast")).not.toHaveTextContent(
+      "Closing the tab can discard your edit.",
     );
   });
 

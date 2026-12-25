@@ -1,5 +1,6 @@
 import type { Phase2MockTask } from "@/lib/types";
 import type { WorkflowState } from "./shared";
+import { findLiveSession } from "./liveSession";
 
 /**
  * Final UX Loop C2-S2 — one definition of "this still needs placing".
@@ -22,9 +23,8 @@ import type { WorkflowState } from "./shared";
  *
  * ## The rule
  *
- * Something needs placing when it is a do-today task in this area that does
- * not already hold an open block on today's rail. Local calendar day, not UTC
- * — a block is "on today's rail" exactly when the rail would draw it.
+ * Something needs placing when it is a do-today task in this area that
+ * has no open placement today or later. Yesterday remains in history.
  */
 
 export function isSameCalendarDay(value: string, now: Date): boolean {
@@ -36,17 +36,51 @@ export function isSameCalendarDay(value: string, now: Date): boolean {
   );
 }
 
-export function hasOpenBlockToday(
+export function needsPlacement(
   state: WorkflowState,
-  taskId: string,
+  task: Phase2MockTask,
   now: Date,
 ): boolean {
-  return state.calendarBlocks.some(
+  if (task.status !== "active" && task.status !== "scheduled") return false;
+  if (findLiveSession(state)?.task_id === task.id) return false;
+  const midnight = new Date(now);
+  midnight.setHours(0, 0, 0, 0);
+  return !state.calendarBlocks.some(
     (block) =>
-      block.task_id === taskId &&
+      block.task_id === task.id &&
       ["scheduled", "running"].includes(block.status) &&
-      isSameCalendarDay(block.start_at, now),
+      new Date(block.start_at).getTime() >= midnight.getTime(),
   );
+}
+
+// An expired hour is still a placement. Offer the task for a late start
+// and a Review decision without creating another block in Plan.
+export function canStartLate(
+  state: WorkflowState,
+  task: Phase2MockTask,
+  now: Date,
+): boolean {
+  if (
+    !["active", "scheduled"].includes(task.status) ||
+    findLiveSession(state)?.task_id === task.id
+  )
+    return false;
+  let expired = false;
+  for (const block of state.calendarBlocks) {
+    if (
+      block.task_id !== task.id ||
+      !["scheduled", "running"].includes(block.status)
+    )
+      continue;
+    if (new Date(block.end_at) > now) return false;
+    if (
+      block.status === "scheduled" &&
+      isSameCalendarDay(block.start_at, now) &&
+      new Date(block.end_at) <= now
+    )
+      expired = true;
+  }
+  return expired;
 }
 
 /**
@@ -62,9 +96,6 @@ export function selectTasksToPlace(
 ): Phase2MockTask[] {
   if (!areaId) return [];
   return state.tasks.filter(
-    (task) =>
-      task.area_id === areaId &&
-      task.status === "active" &&
-      !hasOpenBlockToday(state, task.id, now),
+    (task) => task.area_id === areaId && needsPlacement(state, task, now),
   );
 }

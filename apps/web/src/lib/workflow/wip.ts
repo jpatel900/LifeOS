@@ -1,4 +1,5 @@
 import type { Phase2TaskDraft } from "@lifeos/schemas";
+import { findLiveSession } from "./liveSession";
 import type { Phase2MockCalendarBlock, Phase2MockTask } from "../types";
 import {
   WIP_ENFORCEMENT_LIMIT,
@@ -10,6 +11,7 @@ import {
 } from "./shared";
 
 export function getWipSlotHolders(state: WorkflowState): WipSlotHolder[] {
+  const liveTaskId = findLiveSession(state)?.task_id;
   const openBlocksByTask = new Map<string, Phase2MockCalendarBlock>();
   for (const block of state.calendarBlocks) {
     if (!block.task_id || !["scheduled", "running"].includes(block.status)) {
@@ -23,12 +25,7 @@ export function getWipSlotHolders(state: WorkflowState): WipSlotHolder[] {
   return state.tasks
     .filter(
       (task) =>
-        ["active", "scheduled"].includes(task.status) ||
-        openBlocksByTask.has(task.id) ||
-        state.executionSessions.some(
-          (session) =>
-            session.task_id === task.id && session.status === "running",
-        ),
+        ["active", "scheduled"].includes(task.status) || task.id === liveTaskId,
     )
     .map((task) => ({
       task_id: task.id,

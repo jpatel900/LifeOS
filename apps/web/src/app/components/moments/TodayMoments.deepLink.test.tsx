@@ -46,6 +46,7 @@ import {
   resetTodayMomentsMountTracking,
   TaskSeedBridge,
 } from "@/__tests__/helpers/todayMomentsHarness";
+import { seedRunningSession } from "@/__tests__/helpers/seedRunningSession";
 import { clearPendingWrites } from "@/lib/durability/pendingWriteJournal";
 import { clearStoredTaskDrafts } from "@/lib/durability/draftStore";
 
@@ -346,21 +347,6 @@ describe("TodayMoments — P6 deep-link shims", () => {
  * (`deepLinkTargetFromSearch`'s own doc comment has the red-first repro).
  */
 describe("TodayMoments — End session form reads the live URL, not the deepLink prop (#687 C2 F2)", () => {
-  function seedRunningSession() {
-    const nowMs = Date.now();
-    window.localStorage.setItem(
-      "lifeos.running-session",
-      JSON.stringify({
-        task_id: "seeded-running-task",
-        running: true,
-        remaining: 1500,
-        total: 1500,
-        saved_at_ms: nowMs,
-        started_at_ms: nowMs,
-      }),
-    );
-  }
-
   beforeEach(() => {
     window.localStorage.clear();
     window.sessionStorage.clear();

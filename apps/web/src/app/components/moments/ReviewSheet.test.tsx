@@ -24,7 +24,8 @@ import { ReviewSheet } from "./ReviewSheet";
  */
 
 const AREA = GOLDEN_AREA_ID;
-const NOW = new Date("2026-08-04T18:00:00");
+// Review and the reducer must agree on the day and the still-open 09:00 block.
+const NOW = new Date("2026-08-04T09:38:00");
 
 function session(
   over: Partial<Phase2MockExecutionSession> & { id: string },
@@ -113,6 +114,7 @@ function probe(id: string) {
 
 describe("ReviewSheet — the ported Review surface", () => {
   beforeEach(() => {
+    vi.setSystemTime(NOW);
     window.sessionStorage.clear();
     closeDay.mockClear();
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "");
@@ -120,6 +122,7 @@ describe("ReviewSheet — the ported Review surface", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     window.sessionStorage.clear();

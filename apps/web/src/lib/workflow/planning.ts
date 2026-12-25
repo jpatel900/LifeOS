@@ -1,3 +1,5 @@
+import { deviceTaskMinutes } from "../planning/taskMinutes";
+import { needsPlacement } from "./planStatus";
 import {
   Phase2TimeBlockProposalSchema,
   type Phase2TimeBlockProposal,
@@ -119,7 +121,7 @@ export function planTaskAtHour(
   hour: number,
 ): WorkflowState {
   const task = state.tasks.find(
-    (item) => item.id === taskId && item.status === "active",
+    (item) => item.id === taskId && needsPlacement(state, item, new Date()),
   );
   if (!task || hour < 8 || hour > 18) {
     return state;
@@ -133,8 +135,7 @@ export function planTaskAtHour(
 
   const start = new Date();
   start.setHours(hour, 0, 0, 0);
-  const minutes =
-    task.estimated_minutes_high ?? task.estimated_minutes_low ?? 45;
+  const minutes = deviceTaskMinutes(task);
   const end = new Date(start.getTime() + minutes * 60 * 1000);
 
   return placeTaskOnSchedule(state, task, {
@@ -211,7 +212,7 @@ export function createLocalProposalFromTask(
   },
 ): WorkflowState {
   const task = state.tasks.find(
-    (item) => item.id === taskId && item.status === "active",
+    (item) => item.id === taskId && needsPlacement(state, item, new Date()),
   );
   if (!task || !hasLaunchSequenceStep(task.first_tiny_step)) {
     return state;
@@ -291,6 +292,20 @@ export function rejectProposal(
   };
 }
 
+// The rail closes previous hours. A short block can also expire before its
+// hour closes. Recheck on tap because a draft may have sat open overnight.
+export function proposalTimeHasPassed(
+  proposal: Pick<Phase2TimeBlockProposal, "proposed_start" | "proposed_end">,
+  now: Date,
+): boolean {
+  const hour = new Date(now);
+  hour.setMinutes(0, 0, 0);
+  return (
+    Date.parse(proposal.proposed_start) < hour.getTime() ||
+    Date.parse(proposal.proposed_end) <= now.getTime()
+  );
+}
+
 export function acceptProposal(
   state: WorkflowState,
   proposalId: string,
@@ -300,7 +315,11 @@ export function acceptProposal(
   );
   // #580: accept = place. Only an active (pending) proposal can be accepted;
   // accepted, rejected, and superseded proposals are settled history.
-  if (!proposal || !isPendingProposal(proposal)) {
+  if (
+    !proposal ||
+    !isPendingProposal(proposal) ||
+    proposalTimeHasPassed(proposal, new Date())
+  ) {
     return state;
   }
   const task = state.tasks.find((item) => item.id === proposal.task_id);
@@ -401,8 +420,8 @@ export function applyGoogleCalendarWriteResult(
 
 /**
  * Records the outcome of an approved, server-executed Google Calendar event
- * cancel. Only blocks that still carry a Google event id qualify; the task is
- * released back to the plannable pool like a local unplan.
+ * cancel. An old event can outlive its task. Only scheduled or blocked
+ * tasks return to active on this device.
  */
 export function applyGoogleCalendarCancelResult(
   state: WorkflowState,
@@ -428,7 +447,8 @@ export function applyGoogleCalendarCancelResult(
         : item,
     ),
     tasks: state.tasks.map((item) =>
-      item.id === block.task_id
+      item.id === block.task_id &&
+      (item.status === "scheduled" || item.status === "blocked")
         ? { ...item, status: "active", updated_at: updatedAt }
         : item,
     ),

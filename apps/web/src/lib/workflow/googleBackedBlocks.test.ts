@@ -12,6 +12,9 @@ import {
   planLatestActiveTask,
   workflowSeed,
 } from "@/__tests__/helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 /**
  * Calendar hunt #2 — unplan, carry forward, put off and drop used to cancel
@@ -32,6 +35,47 @@ function stateWithGoogleBackedBlock() {
 }
 
 describe("Google-backed blocks are only changed through Google (calendar hunt #2)", () => {
+  it.each([
+    "done",
+    "dropped",
+    "archived",
+    "active",
+    "backlog",
+    "draft",
+  ] as const)("cancels an old event without changing a %s task", (status) => {
+    const { state, block, taskId } = stateWithGoogleBackedBlock();
+    const task = state.tasks.find((item) => item.id === taskId)!;
+    task.status = status;
+    const next = applyGoogleCalendarCancelResult(state, block.id);
+    expect(next.calendarBlocks.find((b) => b.id === block.id)?.status).toBe(
+      "cancelled",
+    );
+    expect(next.tasks.find((item) => item.id === taskId)).toBe(task);
+  });
+
+  it("releases a blocked task when its event is cancelled", () => {
+    const { state, block, taskId } = stateWithGoogleBackedBlock();
+    state.tasks.find((item) => item.id === taskId)!.status = "blocked";
+    const next = applyGoogleCalendarCancelResult(state, block.id);
+    expect(next.tasks.find((item) => item.id === taskId)?.status).toBe(
+      "active",
+    );
+  });
+
+  it("records the length of the adjusted block when starting a session", () => {
+    const { state, block, taskId } = stateWithGoogleBackedBlock();
+    state.tasks.find((item) => item.id === taskId)!.estimated_minutes_high = 60;
+    const start = new Date();
+    start.setHours(12, 0, 0, 0);
+    block.start_at = start.toISOString();
+    block.end_at = new Date(start.getTime() + 17 * 60_000).toISOString();
+    const started = startExecutionSession(state, taskId);
+    expect(started.executionSessions[0]).toMatchObject({
+      calendar_block_id: block.id,
+      planned_minutes: 17,
+    });
+  });
+
   it("refuses to unplan a Google-backed block", () => {
     const { state, block } = stateWithGoogleBackedBlock();
     expect(unplanTask(state, block.id)).toBe(state);

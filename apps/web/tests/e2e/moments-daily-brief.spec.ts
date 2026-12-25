@@ -13,9 +13,8 @@ test.beforeEach(async ({ page }) => {
  *
  * Proves two things against `/` (this suite's webServer sets
  * NEXT_PUBLIC_MOMENTS_HOME=true, see playwright.config.ts; live
- * WorkflowContext, live wall-clock — `now` is left undefined so
- * TodayMoments defaults to `new Date()`, same as the existing
- * moments-home-parity spec):
+ * WorkflowContext, with the seeded case pinned at browser-local noon so
+ * yesterday stays yesterday through midnight and daylight-saving changes):
  *
  * 1. The brief's two new S6 sections (stale-project line, recovery-nudge
  *    card) render when their signal is present ("complete" variant, seeded
@@ -62,8 +61,7 @@ function trackMutations(page: Page): string[] {
  * a calendar block that was missed yesterday. Every other collection is an
  * empty array (vacuously valid) or `null` (wipRefusal).
  */
-function buildSeedState() {
-  const nowMs = Date.now();
+function buildSeedState(nowMs: number) {
   const daysBefore = (days: number) =>
     new Date(nowMs - days * MS_PER_DAY).toISOString();
 
@@ -138,7 +136,22 @@ function buildSeedState() {
         updated_at: daysBefore(1),
       },
     ],
-    executionSessions: [],
+    // Account-restored partial sessions have a paused status and a recorded
+    // duration. The calendar block keeps its account status of "missed".
+    executionSessions: [
+      {
+        id: "e2e-session-partial",
+        user_id: "e2e-user",
+        area_id: areaId,
+        task_id: taskId,
+        calendar_block_id: blockId,
+        planned_minutes: 30,
+        actual_minutes: 10,
+        status: "paused",
+        outcome: "partial",
+        created_at: daysBefore(1),
+      },
+    ],
     healthChecks: [],
     reviewLog: [],
     wipRefusal: null,
@@ -150,7 +163,11 @@ test.describe("moments daily brief (/, #258)", () => {
     page,
   }) => {
     const mutations = trackMutations(page);
-    const seed = buildSeedState();
+    const noon = await page.evaluate(() =>
+      new Date(2026, 11, 24, 12).getTime(),
+    );
+    await page.clock.setFixedTime(noon);
+    const seed = buildSeedState(noon);
 
     await page.addInitScript(
       ({ key, value }) => {
@@ -173,13 +190,16 @@ test.describe("moments daily brief (/, #258)", () => {
     const nudgeCard = page.getByTestId("start-recovery-nudge");
     await expect(nudgeCard).toBeVisible();
     await expect(nudgeCard).toContainText("Draft the proposal");
+    await expect(nudgeCard).toContainText("not finished");
+    await expect(nudgeCard).not.toContainText("missed");
 
-    // Interact with the nudge's single forward action — it must route
-    // (switch to Close), never mutate.
+    // Yesterday's task is actionable in Review.
     await page.getByTestId("start-recovery-nudge-open").click();
-    await expect(page.getByTestId("close-moment")).toBeVisible();
-    await page.keyboard.press("1");
-    await expect(page.getByTestId("start-moment")).toBeVisible();
+    const decision = page.getByTestId(
+      "review-sheet-decision-e2e-task-missed-yesterday",
+    );
+    await expect(decision).toContainText("Draft the proposal");
+    await expect(decision).toContainText("not finished");
 
     expect(mutations).toEqual([]);
   });

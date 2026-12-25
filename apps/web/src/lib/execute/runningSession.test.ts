@@ -33,6 +33,7 @@ describe("running session device record", () => {
     );
 
     expect(readRunningSession(at(0))).toEqual({
+      startedAtMs: START_MS,
       activeTaskId: "task-1",
       running: true,
       remaining: 1500,
@@ -80,7 +81,7 @@ describe("running session device record", () => {
     expect(stored.saved_at_ms).toBe(START_MS + 1000);
   });
 
-  it("drops an abandoned session instead of haunting every moment with it", () => {
+  it("ignores an expired clock without deleting another tab’s active timer", () => {
     // Yesterday's session, never ended. Restoring it would show
     // "still running · 00:00 left" until the user filed an outcome for work
     // they finished in their head a day ago — the database ghost, relocated.
@@ -90,7 +91,9 @@ describe("running session device record", () => {
     );
 
     expect(readRunningSession(at(STALE_AFTER_MS))).toBeNull();
-    expect(window.localStorage.getItem(RUNNING_SESSION_KEY)).toBeNull();
+    expect(readRunningSession(at(STALE_AFTER_MS), "active")?.activeTaskId).toBe(
+      "task-1",
+    );
   });
 
   it("still restores a long-paused session inside the window", () => {
@@ -123,4 +126,22 @@ describe("running session device record", () => {
     window.localStorage.setItem(RUNNING_SESSION_KEY, JSON.stringify({ a: 1 }));
     expect(readRunningSession(at(0))).toBeNull();
   });
+});
+
+it("checks a still-open tab's clock identity beyond twelve hours without expiring it", () => {
+  const sessionId = "a37b6f10-6242-4a1b-8a68-6829c04a1610";
+  writeRunningSession(
+    {
+      sessionId,
+      activeTaskId: "task-1",
+      running: false,
+      remaining: 10,
+      total: 90,
+    },
+    at(0),
+  );
+  expect(readRunningSession(at(STALE_AFTER_MS + 1), "active")?.sessionId).toBe(
+    sessionId,
+  );
+  expect(readRunningSession(at(STALE_AFTER_MS + 1))).toBeNull();
 });

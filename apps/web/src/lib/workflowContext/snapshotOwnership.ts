@@ -635,7 +635,21 @@ export function reconcileSnapshotRead(
           acknowledge(stamp);
           continue;
         }
-        if (!protect && equal(localValue, remoteValue)) acknowledge(stamp);
+        // Account reads derive the display status from the chosen outcome.
+        // A different verdict or elapsed time is never this acknowledgement.
+        const sameVerdict =
+          collection === "executionSessions" &&
+          field === "status" &&
+          local.outcome === remote.outcome &&
+          local.actual_minutes === remote.actual_minutes &&
+          ((localValue === "partial" &&
+            remoteValue === "paused" &&
+            local.outcome === "partial") ||
+            (localValue === "skipped" &&
+              remoteValue === "missed" &&
+              local.outcome === "skipped"));
+        if (!protect && (sameVerdict || equal(localValue, remoteValue)))
+          acknowledge(stamp);
         if (stamp.pending || protect) resolved[field] = localValue;
       }
       // A late read may protect the field value while still carrying older

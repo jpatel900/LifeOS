@@ -1,5 +1,6 @@
 "use client";
 
+import { canAdmitWipTask } from "@/lib/workflow/wip";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { WorkflowState } from "@/lib/workflow";
 import type { useWorkflow } from "@/lib/WorkflowContext";
@@ -32,8 +33,11 @@ import {
 } from "@/lib/statusVocabulary";
 import { taskHasGoogleBackedOpenBlock } from "@/lib/workflow/shared";
 import {
+  clearRunningSession,
+  sameClockTask,
   hasRunningSession,
   readRunningSession,
+  RUNNING_SESSION_KEY,
   writeRunningSession,
 } from "@/lib/execute/runningSession";
 import { historyReplaceState } from "@/lib/rawHistory";
@@ -58,6 +62,26 @@ export interface FlowSessionState {
   total: number;
 }
 
+interface TimedSession extends FlowSessionState {
+  endsAt: number | null;
+  sessionId?: string;
+  startedAtMs?: number;
+}
+
+const EMPTY_SESSION: TimedSession = {
+  endsAt: null,
+  activeTaskId: null,
+  running: false,
+  remaining: 0,
+  total: 0,
+};
+
+function secondsRemaining(session: TimedSession, time: number): number {
+  return session.endsAt === null
+    ? session.remaining
+    : Math.max(0, Math.ceil((session.endsAt - time) / 1000));
+}
+
 interface UseFlowFocusSessionOptions {
   state: WorkflowState;
   /**
@@ -70,7 +94,14 @@ interface UseFlowFocusSessionOptions {
   startVM: StartVM;
   fallbackFocusMinutes: number;
   showToast(message: string, action?: ToastAction): void;
+  onSessionEnded?(): void;
   setMoment(moment: MomentValue): void;
+  releaseOrphanedSession: ReturnType<
+    typeof useWorkflow
+  >["releaseOrphanedSession"];
+  signedOut: boolean;
+  sessionReadComplete: boolean;
+  resolveSessionTaskId: ReturnType<typeof useWorkflow>["resolveSessionTaskId"];
   startTaskSession: ReturnType<typeof useWorkflow>["startTaskSession"];
   markSession: ReturnType<typeof useWorkflow>["markSession"];
   // #613: atomic cap-DEFER path (replaces the interim markSession+deferTask
@@ -143,8 +174,13 @@ export function useFlowFocusSession({
   startVM,
   fallbackFocusMinutes,
   showToast,
+  onSessionEnded,
   setMoment,
   startTaskSession,
+  resolveSessionTaskId,
+  signedOut,
+  sessionReadComplete,
+  releaseOrphanedSession,
   markSession,
   deferTaskWithSession,
   taskMapDraft,
@@ -157,12 +193,10 @@ export function useFlowFocusSession({
 }: UseFlowFocusSessionOptions) {
   // Interim local session state — replaced by useFocusSession when packet
   // P0 extracts it from LifeOSCockpit.
-  const [session, setSession] = useState<FlowSessionState>({
-    activeTaskId: null,
-    running: false,
-    remaining: 0,
-    total: 0,
-  });
+  const [session, setSession] = useState<TimedSession>(EMPTY_SESSION);
+  const restoring = useRef(false);
+  const saveInFlightRef = useRef(false);
+  const deviceClockAvailable = useRef(false);
 
   // #737 C1 card 6: a running session is device state, so leaving — a moment
   // switch, a reload, a closed tab — never ends it. Hydration happens in an
@@ -191,7 +225,18 @@ export function useFlowFocusSession({
   useEffect(() => {
     const restored = readRunningSession();
     if (restored) {
-      setSession(restored);
+      restoring.current = true;
+      deviceClockAvailable.current = true;
+      const sessionId = restored.sessionId ?? crypto.randomUUID();
+      // Migrate old clocks once; another tab reading one sees the same id.
+      if (!restored.sessionId) writeRunningSession({ ...restored, sessionId });
+      const running = restored.running && restored.remaining > 0;
+      setSession({
+        ...restored,
+        sessionId,
+        running,
+        endsAt: running ? Date.now() + restored.remaining * 1000 : null,
+      });
     }
     setHydrated(true);
     // Read the LIVE address bar, not the `deepLink` prop: a remount after a
@@ -200,10 +245,161 @@ export function useFlowFocusSession({
       isAffirmativeFlag(new URLSearchParams(window.location.search).get("end")),
     );
   }, [adoptEndFromUrl]);
+
+  const discardUnrecorded = useCallback(
+    (id: string | undefined) => {
+      restoring.current = false;
+      if (id && readRunningSession(Date.now, "active")?.sessionId === id)
+        clearRunningSession();
+      setSession(EMPTY_SESSION);
+      closeEndOverlay();
+      showToast("This session could not be restored. Nothing was recorded.");
+    },
+    [closeEndOverlay, showToast],
+  );
+
   useEffect(() => {
-    if (!hydrated) return;
-    writeRunningSession(session);
-  }, [hydrated, session]);
+    if (
+      !hydrated ||
+      restoring.current ||
+      saveInFlightRef.current ||
+      (session.total && !deviceClockAvailable.current)
+    )
+      return;
+    const orphan = state.executionSessions.find(
+      (row) =>
+        row.outcome === "in_progress" &&
+        (!session.activeTaskId ||
+          (row.id.startsWith("focus-")
+            ? row.id !== "focus-" + session.sessionId
+            : row.task_id !== session.activeTaskId)),
+    );
+    if (orphan && releaseOrphanedSession(orphan.id))
+      showToast("The previous clock ended. Nothing was recorded.");
+  }, [
+    hydrated,
+    session,
+    state.executionSessions,
+    releaseOrphanedSession,
+    showToast,
+  ]);
+
+  // A closed tab loses its workflow row even though the device retains the
+  // clock. Wait for the provider to verify the task in this account.
+  useEffect(() => {
+    if (
+      saveInFlightRef.current ||
+      !session.sessionId ||
+      session.startedAtMs === undefined ||
+      !session.activeTaskId
+    )
+      return;
+    const live = state.executionSessions.find(
+      (row) => row.outcome === "in_progress",
+    );
+    if (!restoring.current && live?.id === "focus-" + session.sessionId) return;
+    if (
+      deviceClockAvailable.current &&
+      readRunningSession(Date.now, "active")?.sessionId !== session.sessionId
+    ) {
+      restoring.current = false;
+      setSession(EMPTY_SESSION);
+      return;
+    }
+    restoring.current = true;
+    const resolved = resolveSessionTaskId(session.activeTaskId);
+    if (!resolved) {
+      if (sessionReadComplete && navigator.onLine !== false)
+        discardUnrecorded(session.sessionId);
+      return;
+    }
+    // A readback can briefly contain both IDs. Prefer the verified account
+    // row before considering the local alias approved by the resolver.
+    const task =
+      state.tasks.find((t) => t.id === resolved) ??
+      state.tasks.find((t) => t.id === session.activeTaskId);
+    if (!task) {
+      if (sessionReadComplete && navigator.onLine !== false)
+        discardUnrecorded(session.sessionId);
+      return;
+    }
+    restoring.current = false;
+    const matching = state.executionSessions.find(
+      (row) => row.id === `focus-${session.sessionId}`,
+    );
+    if (matching && matching.outcome !== "in_progress") {
+      if (
+        readRunningSession(Date.now, "active")?.sessionId === session.sessionId
+      )
+        clearRunningSession();
+      setSession(EMPTY_SESSION);
+      return;
+    }
+    if (
+      !matching &&
+      !(
+        live &&
+        !live.id.startsWith("focus-") &&
+        sameClockTask(live.task_id, task.id, resolveSessionTaskId)
+      )
+    ) {
+      if (
+        (live && !releaseOrphanedSession(live.id)) ||
+        startTaskSession(task.id, {
+          sessionId: session.sessionId,
+          startedAtMs: session.startedAtMs,
+        }) !== true
+      ) {
+        discardUnrecorded(session.sessionId);
+        return;
+      }
+    }
+    if (session.activeTaskId !== task.id)
+      setSession((current) => ({ ...current, activeTaskId: task.id }));
+  }, [
+    session,
+    resolveSessionTaskId,
+    sessionReadComplete,
+    releaseOrphanedSession,
+    startTaskSession,
+    state.tasks,
+    state.executionSessions,
+    discardUnrecorded,
+  ]);
+
+  // A peer can finish or replace this clock. Its next tick must never
+  // recreate that clock or erase a newer one on the device.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== RUNNING_SESSION_KEY || !session.sessionId) return;
+      const stored = readRunningSession(Date.now, "active");
+      if (!stored || stored.sessionId !== session.sessionId) {
+        restoring.current = false;
+        setSession(EMPTY_SESSION);
+      } else {
+        const running = stored.running && stored.remaining > 0;
+        setSession((current) => ({
+          ...current,
+          running,
+          remaining: stored.remaining,
+          total: stored.total,
+          endsAt: running ? Date.now() + stored.remaining * 1000 : null,
+        }));
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [session.sessionId]);
+
+  useEffect(() => {
+    if (!hydrated || !session.sessionId || !session.activeTaskId) return;
+    const stored = readRunningSession(Date.now, "active");
+    if (!stored || stored.sessionId !== session.sessionId) return;
+    const canonical = resolveSessionTaskId(session.activeTaskId);
+    if (canonical && canonical !== stored.activeTaskId) {
+      writeRunningSession({ ...stored, activeTaskId: canonical });
+    }
+  }, [hydrated, session, resolveSessionTaskId]);
 
   const railTaskId = useMemo(
     () => session.activeTaskId ?? startVM.firstMove?.taskId ?? null,
@@ -361,16 +557,28 @@ export function useFlowFocusSession({
 
   useEffect(() => {
     if (!session.running) return undefined;
-    const id = setInterval(() => {
+    function refresh() {
+      const time = Date.now();
       setSession((current) => {
         if (!current.running) return current;
-        if (current.remaining <= 0) {
-          return { ...current, running: false, remaining: 0 };
-        }
-        return { ...current, remaining: current.remaining - 1 };
+        const remaining = secondsRemaining(current, time);
+        if (remaining === current.remaining && remaining > 0) return current;
+        return {
+          ...current,
+          remaining,
+          running: remaining > 0,
+          endsAt: remaining ? current.endsAt : null,
+        };
       });
-    }, 1000);
-    return () => clearInterval(id);
+    }
+    const id = setInterval(refresh, 1000);
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
+    };
   }, [session.running]);
 
   // #687 C2 F2 round 2: which session a save belongs to. A save can still be
@@ -380,18 +588,48 @@ export function useFlowFocusSession({
 
   const startFocus = useCallback(
     (taskId: string | null, minutes: number) => {
+      const identity = {
+        sessionId: crypto.randomUUID(),
+        startedAtMs: Date.now(),
+      };
+
+      if (
+        readRunningSession() ||
+        session.total > 0 ||
+        state.executionSessions.some((row) => row.outcome === "in_progress")
+      ) {
+        showToast("Finish your current session before starting another.");
+        return false;
+      }
+      if (!taskId || !startTaskSession(taskId, identity)) {
+        showToast(
+          taskId && !canAdmitWipTask(state, taskId)
+            ? "Today is full. Finish or put off a task first."
+            : "This task cannot start. Check it in Review.",
+        );
+        return false;
+      }
       sessionGenerationRef.current += 1;
-      setSession({
+      const next = {
+        ...identity,
+        endsAt: identity.startedAtMs + minutes * 60_000,
         activeTaskId: taskId,
         running: true,
         remaining: minutes * 60,
         total: minutes * 60,
+      };
+      restoring.current = false;
+      writeRunningSession({
+        ...next,
+        activeTaskId: taskId && (resolveSessionTaskId(taskId) ?? taskId),
       });
-      if (taskId) {
-        startTaskSession(taskId);
-      }
+      deviceClockAvailable.current =
+        readRunningSession(Date.now, "active")?.sessionId ===
+        identity.sessionId;
+      setSession(next);
+      return true;
     },
-    [startTaskSession],
+    [startTaskSession, resolveSessionTaskId, session.total, state, showToast],
   );
 
   // #572 (execute/review contract): ending a session no longer closes it
@@ -469,7 +707,7 @@ export function useFlowFocusSession({
   // settling, and every open re-primes the form — so the in-flight marker
   // lives here, not in the sheet. The ref is the synchronous guard (two
   // Saves in one tick); the state drives the sheet's "Saving…".
-  const saveInFlightRef = useRef(false);
+
   const [savePending, setSavePending] = useState(false);
 
   const finishFocus = useCallback(() => {
@@ -492,12 +730,44 @@ export function useFlowFocusSession({
       // session/closing the sheet, so no verdict copy claims a save that
       // hasn't resolved yet.
       if (saveInFlightRef.current) return;
+      if (restoring.current && session.activeTaskId) {
+        showToast(
+          navigator.onLine === false
+            ? "You’re offline. Your clock is kept on this device. Reconnect to save."
+            : signedOut
+              ? "Sign in to the account that started this session. Your clock is kept on this device."
+              : "Your session task is still loading. Try again when it is available.",
+        );
+        return;
+      }
+      const live = state.executionSessions.find(
+        (row) => row.outcome === "in_progress",
+      );
+      if (
+        session.activeTaskId &&
+        (!live ||
+          (live.id.startsWith("focus-")
+            ? live.id !== `focus-${session.sessionId}`
+            : !sameClockTask(
+                live.task_id,
+                session.activeTaskId,
+                resolveSessionTaskId,
+              )))
+      ) {
+        discardUnrecorded(session.sessionId);
+        return;
+      }
       saveInFlightRef.current = true;
       setSavePending(true);
       const generation = sessionGenerationRef.current;
-      let result: EndSessionResult;
-      try {
-        result = await runEndSessionPolicy(
+      async function saveCurrentClock(): Promise<EndSessionResult | null> {
+        if (
+          deviceClockAvailable.current &&
+          readRunningSession(Date.now, "active")?.sessionId !==
+            session.sessionId
+        )
+          return null;
+        const saved = await runEndSessionPolicy(
           {
             outcome,
             actualMinutes,
@@ -522,11 +792,35 @@ export function useFlowFocusSession({
               taskHasGoogleBackedOpenBlock(state, taskId),
           },
         );
+        if (
+          saved.status !== "aborted" &&
+          readRunningSession(Date.now, "active")?.sessionId ===
+            session.sessionId
+        ) {
+          clearRunningSession();
+        }
+        return saved;
+      }
+      let result: EndSessionResult | null;
+      try {
+        result =
+          navigator.locks && session.sessionId
+            ? await navigator.locks.request(
+                `lifeos-focus-save-${session.sessionId}`,
+                saveCurrentClock,
+              )
+            : await saveCurrentClock();
       } finally {
         // Released on EVERY settle path — closed, split, aborted, or thrown —
         // so an aborted save can be retried and nothing stays locked.
         saveInFlightRef.current = false;
         setSavePending(false);
+      }
+      if (!result) {
+        if (sessionGenerationRef.current === generation)
+          setSession(EMPTY_SESSION);
+        showToast("This session is no longer available to save.");
+        return;
       }
       if (result.status === "aborted") {
         showToast(
@@ -546,45 +840,76 @@ export function useFlowFocusSession({
       // late settle reports its own result below, but never erases the
       // session the user is in now.
       if (sessionGenerationRef.current === generation) {
-        setSession({
-          activeTaskId: null,
-          running: false,
-          remaining: 0,
-          total: 0,
-        });
+        setSession(EMPTY_SESSION);
         // Clears `?end=1` too: steps back off the entry this tab pushed, or
         // strips the param if the form was adopted from the URL (a reload)
         // or Back already left its entry while the save was in flight.
         closeEndOverlay();
+        onSessionEnded?.();
       }
       showToast(endSessionToast(outcome, result));
     },
     [
+      signedOut,
+      resolveSessionTaskId,
       deferTaskWithSession,
+      discardUnrecorded,
+      session.activeTaskId,
+      session.sessionId,
       focusedTask,
       markSession,
       session.remaining,
       state,
       showToast,
+      onSessionEnded,
       closeEndOverlay,
     ],
   );
 
-  const pauseFocus = useCallback(() => {
-    setSession((current) => ({ ...current, running: !current.running }));
+  const updateClock = useCallback((next: TimedSession) => {
+    const stored = readRunningSession(Date.now, "active");
+    if (deviceClockAvailable.current && stored?.sessionId !== next.sessionId) {
+      setSession(EMPTY_SESSION);
+      return;
+    }
+    if (stored && stored.sessionId === next.sessionId) {
+      writeRunningSession({ ...next, activeTaskId: stored.activeTaskId });
+    }
+    setSession(next);
   }, []);
 
-  const extendFocus = useCallback((minutes: number) => {
-    setSession((current) => ({
-      ...current,
-      remaining: current.remaining + minutes * 60,
-      total: current.total + minutes * 60,
-    }));
-  }, []);
+  const pauseFocus = useCallback(() => {
+    const time = Date.now();
+    const remaining = secondsRemaining(session, time);
+    const running = !session.running && remaining > 0;
+    updateClock({
+      ...session,
+      remaining,
+      running,
+      endsAt: running ? time + remaining * 1000 : null,
+    });
+  }, [session, updateClock]);
+
+  const extendFocus = useCallback(
+    (minutes: number) => {
+      const time = Date.now();
+      updateClock({
+        ...session,
+        remaining: secondsRemaining(session, time) + minutes * 60,
+        endsAt:
+          session.endsAt === null
+            ? null
+            : Math.max(time, session.endsAt) + minutes * 60_000,
+        total: session.total + minutes * 60,
+      });
+    },
+    [session, updateClock],
+  );
 
   const handleStartMove = useCallback(
     (move: FirstMoveVM) => {
-      startFocus(move.taskId, move.estMinutes || fallbackFocusMinutes);
+      if (!startFocus(move.taskId, move.estMinutes || fallbackFocusMinutes))
+        return;
       setMoment("flow");
     },
     [startFocus, fallbackFocusMinutes, setMoment],
@@ -597,10 +922,13 @@ export function useFlowFocusSession({
         pauseFocus();
       }
     } else if (startVM.firstMove) {
-      startFocus(
-        startVM.firstMove.taskId,
-        startVM.firstMove.estMinutes || fallbackFocusMinutes,
-      );
+      if (
+        !startFocus(
+          startVM.firstMove.taskId,
+          startVM.firstMove.estMinutes || fallbackFocusMinutes,
+        )
+      )
+        return;
     }
     showToast("Block reclaimed");
   }, [

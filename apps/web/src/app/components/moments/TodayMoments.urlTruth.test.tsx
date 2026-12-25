@@ -54,6 +54,7 @@ import {
   renderToday,
   resetTodayMomentsMountTracking,
 } from "@/__tests__/helpers/todayMomentsHarness";
+import { seedRunningSession } from "@/__tests__/helpers/seedRunningSession";
 import { stubParseCaptureFetch } from "@/__tests__/helpers/parseCaptureFetch";
 import {
   clearPendingWrites,
@@ -539,21 +540,6 @@ describe("TodayMoments — URL and deep-link parameter truth (#687 finding 1)", 
  * `tests/e2e/session-truth.spec.ts`.
  */
 describe("TodayMoments — End session form URL truth (#687 C2 F2)", () => {
-  function seedRunningSession() {
-    const nowMs = Date.now();
-    window.localStorage.setItem(
-      "lifeos.running-session",
-      JSON.stringify({
-        task_id: "seeded-running-task",
-        running: true,
-        remaining: 1500,
-        total: 1500,
-        saved_at_ms: nowMs,
-        started_at_ms: nowMs,
-      }),
-    );
-  }
-
   function endParam() {
     return new URL(window.location.href).searchParams.get("end");
   }
@@ -979,7 +965,12 @@ describe("TodayMoments — End session form: a pending save across navigation (#
 
   it("a failed deferral settles once: the form closes with the split truth, and Forward cannot reopen it", async () => {
     const first = deferredResult();
-    endPolicy.override = () => first.promise;
+    // The actual defer path finishes the local session before waiting for
+    // the account. A fake verdict alone leaves a clockless running row.
+    endPolicy.override = async (input, actions) => {
+      await actions.deferTaskWithSession(input.task!.id, 3, "Resume tomorrow");
+      return first.promise;
+    };
     await startRealSession();
     fireEvent.click(screen.getByTestId("current-block-hero-done"));
     fireEvent.click(screen.getByTestId("end-session-save"));
@@ -987,6 +978,9 @@ describe("TodayMoments — End session form: a pending save across navigation (#
     await act(async () => {
       first.resolve({ status: "split", resolution: "defer_failed" });
     });
+    await waitFor(() =>
+      expect(screen.queryByTestId("end-session-sheet")).not.toBeInTheDocument(),
+    );
 
     expect(screen.queryByTestId("end-session-sheet")).not.toBeInTheDocument();
     expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
@@ -1002,19 +996,41 @@ describe("TodayMoments — End session form: a pending save across navigation (#
 
   it("an old session's late settle never erases a newer running session", async () => {
     const first = deferredResult();
-    endPolicy.override = () => first.promise;
+    endPolicy.override = async (input, actions) => {
+      await actions.markSession(input.outcome, 3, null);
+      return first.promise;
+    };
     await startRealSession();
+    const oldClock = window.localStorage.getItem("lifeos.running-session");
+    // A completed task cannot be the next first move. Prepare another one.
+    fireEvent.click(screen.getByTestId("seed-submit"));
+    await waitFor(() =>
+      expect(screen.getByTestId("seed-draft-count")).toHaveTextContent("2"),
+    );
+    fireEvent.click(screen.getByTestId("seed-accept"));
     fireEvent.click(screen.getByTestId("current-block-hero-done"));
     fireEvent.click(screen.getByTestId("end-session-save"));
 
-    // Leave the unsettled form and start a new session from Start.
+    // The first verdict is local, but the reply is held. A peer retires
+    // the old clock. A second start while that clock exists is refused.
     goto("/?moment=flow");
+    await waitFor(() => expect(endPolicy.calls).toBe(1));
+    act(() => {
+      window.localStorage.removeItem("lifeos.running-session");
+      window.dispatchEvent(
+        new StorageEvent("storage", { key: "lifeos.running-session" }),
+      );
+    });
     fireEvent.keyDown(window, { key: "1" });
     await waitFor(() => {
       expect(screen.getByTestId("first-move-start")).toBeInTheDocument();
     });
     fireEvent.click(screen.getByTestId("first-move-start"));
     expect(screen.getByTestId("current-block-hero")).toBeInTheDocument();
+    const newClock = window.localStorage.getItem("lifeos.running-session");
+    const newId = JSON.parse(newClock!).session_id;
+    expect(newId).toBeTruthy();
+    expect(newId).not.toEqual(JSON.parse(oldClock!).session_id);
 
     await act(async () => {
       first.resolve({
@@ -1025,12 +1041,21 @@ describe("TodayMoments — End session form: a pending save across navigation (#
     });
 
     // The old save's result is still reported truthfully...
+    await waitFor(() =>
+      expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
+        "Session complete",
+      ),
+    );
     expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
       "Session complete",
     );
     // ...but the newer session is untouched.
     expect(screen.getByTestId("current-block-hero")).toBeInTheDocument();
     expect(window.localStorage.getItem("lifeos.running-session")).toBeTruthy();
+    expect(
+      JSON.parse(window.localStorage.getItem("lifeos.running-session")!)
+        .session_id,
+    ).toBe(newId);
     expect(screen.queryByTestId("end-session-sheet")).not.toBeInTheDocument();
   });
 });
@@ -1042,21 +1067,6 @@ describe("TodayMoments — End session form: a pending save across navigation (#
  * another. Capture/palette keep their own (unchanged) popstate parser.
  */
 describe("TodayMoments — End session form: one ?end= parser on every path (#687 C2 F2)", () => {
-  function seedRunningSession() {
-    const nowMs = Date.now();
-    window.localStorage.setItem(
-      "lifeos.running-session",
-      JSON.stringify({
-        task_id: "seeded-running-task",
-        running: true,
-        remaining: 1500,
-        total: 1500,
-        saved_at_ms: nowMs,
-        started_at_ms: nowMs,
-      }),
-    );
-  }
-
   beforeEach(() => {
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "");
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "");
@@ -1134,21 +1144,6 @@ describe("TodayMoments — End session form: one ?end= parser on every path (#68
  * the selected sheet.
  */
 describe("TodayMoments — End session form: one active sheet (#687 C2 F2)", () => {
-  function seedRunningSession() {
-    const nowMs = Date.now();
-    window.localStorage.setItem(
-      "lifeos.running-session",
-      JSON.stringify({
-        task_id: "seeded-running-task",
-        running: true,
-        remaining: 1500,
-        total: 1500,
-        saved_at_ms: nowMs,
-        started_at_ms: nowMs,
-      }),
-    );
-  }
-
   function activeModalCount() {
     return document.querySelectorAll('[role="dialog"][aria-modal="true"]')
       .length;

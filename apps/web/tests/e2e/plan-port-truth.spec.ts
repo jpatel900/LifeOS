@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { stubParseCaptureRoute } from "./helpers/mockParseCapture";
+import { morningTimeZone } from "./helpers/planClock";
 import { pinMomentPreference } from "./helpers/momentPreference";
 import {
   SEEDED_USERS,
@@ -54,6 +55,12 @@ import {
  */
 
 let env: SupabaseEnv;
+
+test.use({
+  timezoneId: async ({}, use) => {
+    await use(morningTimeZone(new Date()));
+  },
+});
 
 test.beforeAll(() => {
   env = requireSupabaseEnv();
@@ -299,10 +306,9 @@ test.describe("C2-S2 — the ported Plan surface, signed in", () => {
     // be diagnosing the wrong layer. If it passes and the account poll
     // still times out at one row, the loss is in the persistence path
     // (`persistCreatedLocalProposal`'s silent device-only branch).
-    // (the list container's own `li` cards are counted, not the
-    // `plan-sheet-proposal-accept-*` buttons inside them).
+    // Each proposal has one accept button. The parent task is also a list item.
     await expect(
-      page.getByTestId("plan-sheet-proposals").locator("li"),
+      page.locator('[data-testid^="plan-sheet-proposal-accept-"]'),
     ).toHaveCount(2, { timeout: 15_000 });
     await expect
       .poll(async () => proposalStatuses(account), { timeout: 30_000 })

@@ -394,6 +394,8 @@ export interface JournalWinInput {
 }
 
 export interface JournalExecutionSessionInput {
+  /** Shared by all tabs restoring the same running clock. */
+  clientWriteId?: string;
   workflowTaskId: string;
   persistedTaskId: string | null;
   workflowBlockId: string | null;
@@ -505,6 +507,7 @@ export function journalExecutionSessionWrite(
 ): Promise<PendingWrite<ExecutionSessionWritePayload>> {
   return enqueuePendingWrite<ExecutionSessionWritePayload>({
     entity: "execution_session",
+    clientWriteId: input.clientWriteId,
     payload: {
       workflow_task_id: input.workflowTaskId,
       persisted_task_id: input.persistedTaskId,

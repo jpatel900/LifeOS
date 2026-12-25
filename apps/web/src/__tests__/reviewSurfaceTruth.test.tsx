@@ -35,9 +35,8 @@ import {
  * ## The label half, which arithmetic alone does not fix
  *
  * Making the number `reviewQueue.length` makes it agree with the list, and the
- * words "carry over" are still wrong at that number: a `scheduled` task is
- * open work and is deliberately NOT in `reviewQueue` (not active, not backlog,
- * not blocked, no missed block, no failed session). So the count agrees with
+ * words "carry over" are still wrong at that number: a scheduled task is
+ * open work but only returns to Review once its block ends. The count agrees with
  * its list while the words claim a coverage the list does not have. #804's
  * rule for this campaign is that a count says what its label says, so the
  * headline is renamed to the list it heads.
@@ -64,8 +63,8 @@ const STORAGE_KEY = "lifeos.phase2.workflow";
 
 /**
  * The inventory's measured seed: 2 active + 1 backlog + 1 scheduled task, all
- * in one area. Distinct open items: 4. Recovery cards: 3 (the scheduled task
- * is not in the queue). Legacy headline on 873c6ed7: 6.
+ * in one area. Four open items. Three recovery cards before the hour ends
+ * and four afterwards. Legacy headline on 873c6ed7: 6.
  */
 function inventorySeedState() {
   let state = workflowSeed();
@@ -78,7 +77,7 @@ function inventorySeedState() {
   state = captureWorkflow(state, "Something put off for later.");
   state = backlogLatestDraft(state);
   // One of the three actives gets an hour, so it leaves `active` for
-  // `scheduled` and stops being a recovery card while staying open work.
+  // `scheduled` and leaves the queue until its hour ends.
   state = planLatestActiveTask(state, 9);
   return state;
 }
@@ -89,46 +88,60 @@ function seedStorage(state: ReturnType<typeof inventorySeedState>): void {
 
 describe("legacy /review tells the truth (C2-S3 port premises)", () => {
   beforeEach(() => {
+    vi.setSystemTime(new Date(2026, 11, 24, 9, 38));
     window.sessionStorage.clear();
     window.localStorage.clear();
     window.history.replaceState(null, "", "/review");
     routerPush.mockClear();
+    return () => {
+      vi.useRealTimers();
+    };
   });
 
-  it("FINDING 5 — the headline number equals the number of cards under it", () => {
-    const state = inventorySeedState();
-    const vm = buildWorkflowCockpitViewModel(state);
+  it.each([
+    ["before", 3],
+    ["after", 4],
+  ] as const)(
+    "FINDING 5 — the headline number equals the number of cards under it %s the block ends",
+    (when, expected) => {
+      const state = inventorySeedState();
+      if (when === "after") vi.setSystemTime(new Date(2026, 11, 24, 11, 54));
+      expect(Date.parse(state.calendarBlocks[0].end_at) <= Date.now()).toBe(
+        when === "after",
+      );
+      const vm = buildWorkflowCockpitViewModel(state);
 
-    // Preconditions, asserted so a seed drift cannot quietly pass this test.
-    expect(state.tasks.filter((task) => task.status === "active")).toHaveLength(
-      2,
-    );
-    expect(
-      state.tasks.filter((task) => task.status === "backlog"),
-    ).toHaveLength(1);
-    expect(
-      state.tasks.filter((task) => task.status === "scheduled"),
-    ).toHaveLength(1);
+      // Preconditions, asserted so a seed drift cannot quietly pass this test.
+      expect(
+        state.tasks.filter((task) => task.status === "active"),
+      ).toHaveLength(2);
+      expect(
+        state.tasks.filter((task) => task.status === "backlog"),
+      ).toHaveLength(1);
+      expect(
+        state.tasks.filter((task) => task.status === "scheduled"),
+      ).toHaveLength(1);
 
-    render(
-      <ReviewView
-        vm={vm}
-        policyProposals={[]}
-        onDecidePolicy={() => {}}
-        onCarryForward={() => {}}
-        onDefer={() => {}}
-        onDrop={() => {}}
-        onSave={() => {}}
-      />,
-    );
+      render(
+        <ReviewView
+          vm={vm}
+          policyProposals={[]}
+          onDecidePolicy={() => {}}
+          onCarryForward={() => {}}
+          onDefer={() => {}}
+          onDrop={() => {}}
+          onSave={() => {}}
+        />,
+      );
 
-    const headline = screen.getByTestId("review-headline").textContent ?? "";
-    const headlineCount = Number(headline.match(/\d+/)?.[0] ?? NaN);
-    const cards = screen.getAllByRole("button", { name: "Carry forward" });
+      const headline = screen.getByTestId("review-headline").textContent ?? "";
+      const headlineCount = Number(headline.match(/\d+/)?.[0] ?? NaN);
+      const cards = screen.getAllByRole("button", { name: "Carry forward" });
 
-    expect(cards).toHaveLength(3);
-    expect(headlineCount).toBe(cards.length);
-  });
+      expect(cards).toHaveLength(expected);
+      expect(headlineCount).toBe(cards.length);
+    },
+  );
 
   it("FINDING 5 — the headline names the list it heads, not all open work", () => {
     const state = inventorySeedState();

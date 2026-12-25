@@ -54,6 +54,7 @@ export type PlanRailAction =
   | { kind: "needsFirstMove"; taskId: string; taskTitle: string }
   /** Several things could go here, but none is chosen yet. */
   | { kind: "pickFirst" }
+  | { kind: "ended" }
   /** Nothing to place at all. */
   | { kind: "idle" };
 
@@ -68,6 +69,7 @@ export interface PlanRailRow {
 }
 
 export interface BuildPlanRailInput {
+  now?: Date;
   placements: PlanRailPlacement[];
   proposalHours: number[];
   /** The do-today task currently chosen for placement, if any. */
@@ -97,6 +99,8 @@ export function buildPlanRail(input: BuildPlanRailInput): PlanRailRow[] {
         blockId: placement.block.id,
         taskTitle: placement.task.title,
       };
+    } else if (input.now && hour < input.now.getHours()) {
+      action = { kind: "ended" };
     } else if (taskToPlace && hasFirstMove(taskToPlace)) {
       action = {
         kind: "place",
@@ -124,7 +128,11 @@ export function buildPlanRail(input: BuildPlanRailInput): PlanRailRow[] {
       // moment a task is ready to place, the open hours ARE the surface — a
       // phone that collapsed them left "Placing X. Pick an hour." sitting
       // directly above "Show 11 open hours", with no hour to pick.
-      collapsible: !placement && !hasProposal && action.kind !== "place",
+      collapsible:
+        !placement &&
+        !hasProposal &&
+        action.kind !== "place" &&
+        action.kind !== "ended",
     };
   });
 }
@@ -135,6 +143,8 @@ export function buildPlanRail(input: BuildPlanRailInput): PlanRailRow[] {
  */
 export function planRailLabel(action: PlanRailAction): string {
   switch (action.kind) {
+    case "ended":
+      return "Hour ended";
     case "unplan":
       return "Tap to take it off";
     case "place":
@@ -149,10 +159,20 @@ export function planRailLabel(action: PlanRailAction): string {
 }
 
 /** The first hour with nothing on it — where a drafted block starts. */
-export function firstOpenHour(placements: PlanRailPlacement[]): number {
+export function firstOpenHour(placements: PlanRailPlacement[]): number;
+export function firstOpenHour(
+  placements: PlanRailPlacement[],
+  now: Date,
+): number | null;
+export function firstOpenHour(
+  placements: PlanRailPlacement[],
+  now?: Date,
+): number | null {
   return (
     PLAN_RAIL_HOURS.find(
-      (hour) => !placements.some((item) => item.hour === hour),
-    ) ?? 9
+      (hour) =>
+        hour >= (now?.getHours() ?? 0) &&
+        !placements.some((item) => item.hour === hour),
+    ) ?? (now ? null : 9)
   );
 }

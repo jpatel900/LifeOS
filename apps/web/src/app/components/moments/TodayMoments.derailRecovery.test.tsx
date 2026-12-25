@@ -55,14 +55,8 @@ afterEach(() => {
  * buildFlowVM's driftReasons set trips for real, not a hand-built VM.
  */
 function DriftSeedBridge() {
-  const {
-    state,
-    submitCaptureText,
-    acceptTaskDraft,
-    planTaskAtHour,
-    startTaskSession,
-    markSession,
-  } = useWorkflow();
+  const { state, submitCaptureText, acceptTaskDraft, planTaskAtHour } =
+    useWorkflow();
   useAutoSortSeededCaptures();
   const draft = state.taskDrafts[0];
   const task = state.tasks[0];
@@ -96,21 +90,6 @@ function DriftSeedBridge() {
       >
         Seed plan
       </button>
-      <button
-        type="button"
-        data-testid="drift-seed-start-session"
-        disabled={!task}
-        onClick={() => task && startTaskSession(task.id)}
-      >
-        Seed start session
-      </button>
-      <button
-        type="button"
-        data-testid="drift-seed-mark-stuck"
-        onClick={() => markSession("stuck")}
-      >
-        Seed mark stuck
-      </button>
     </div>
   );
 }
@@ -119,6 +98,9 @@ describe("TodayMoments — P4 derail -> recovery journey", () => {
   let restoreFetch: (() => void) | null = null;
 
   beforeEach(async () => {
+    // Session creation and Flow must see the same local day. Leave async timers real.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(FIXED_NOW);
     restoreFetch = stubParseCaptureFetch();
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "");
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "");
@@ -145,6 +127,7 @@ describe("TodayMoments — P4 derail -> recovery journey", () => {
   afterEach(async () => {
     restoreFetch?.();
     restoreFetch = null;
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     window.localStorage.clear();
@@ -156,13 +139,14 @@ describe("TodayMoments — P4 derail -> recovery journey", () => {
   /**
    * Seeds one real running-then-stuck execution session through
    * WorkflowContext and renders TodayMoments on Flow at FIXED_NOW (today's
-   * real calendar date, matching planTaskAtHour's real-wall-clock start).
+   * calendar date for both the workflow and the view).
    */
   async function seedDriftedFlow() {
+    vi.spyOn(window.history, "back").mockImplementation(() => {});
     const utils = render(
       <WorkflowProvider>
         <DriftSeedBridge />
-        <TodayMoments now={FIXED_NOW} initialMoment="flow" />
+        <TodayMoments now={FIXED_NOW} initialMoment="start" />
       </WorkflowProvider>,
     );
 
@@ -187,8 +171,21 @@ describe("TodayMoments — P4 derail -> recovery journey", () => {
       );
     });
 
-    fireEvent.click(screen.getByTestId("drift-seed-start-session"));
-    fireEvent.click(screen.getByTestId("drift-seed-mark-stuck"));
+    // A provider row started alone is correctly retired as clockless.
+    // Start through the UI to create both, then save the actual Stuck choice.
+    fireEvent.click(await screen.findByTestId("first-move-start"));
+    fireEvent.click(await screen.findByTestId("current-block-hero-done"));
+    fireEvent.click(screen.getByTestId("end-session-outcome-stuck"));
+    fireEvent.change(screen.getByTestId("end-session-minutes"), {
+      target: { value: "3" },
+    });
+    fireEvent.click(screen.getByTestId("end-session-save"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("end-session-sheet")).not.toBeInTheDocument();
+      expect(screen.getByTestId("drift-seed-task-status")).toHaveTextContent(
+        "blocked",
+      );
+    });
 
     return utils;
   }

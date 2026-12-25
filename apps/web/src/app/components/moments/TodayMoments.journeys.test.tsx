@@ -1,6 +1,11 @@
 // #737-A slice 2: closing the day journals the review to IndexedDB before any
 // account write. jsdom has no IndexedDB, so without this polyfill the close-day
 // path would take the "the device refused to hold it" branch.
+import * as workflowContext from "@/lib/WorkflowContext";
+import {
+  RUNNING_SESSION_KEY,
+  writeRunningSession,
+} from "@/lib/execute/runningSession";
 import "fake-indexeddb/auto";
 
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
@@ -52,6 +57,52 @@ afterEach(() => {
  * cases), capture-during-flow, and the close-day journey.
  */
 describe("TodayMoments — moment-switching journeys", () => {
+  it("does not open Flow or write a clock for a refused fourth start", async () => {
+    const restoreFetch = stubParseCaptureFetch();
+    const original = workflowContext.useWorkflow;
+    const refused = vi.fn(() => false);
+    const spy = vi
+      .spyOn(workflowContext, "useWorkflow")
+      .mockImplementation(() => {
+        const value = original();
+        const task = value.state.tasks[0];
+        if (!task) return value;
+        return {
+          ...value,
+          startTaskSession: refused,
+          state: {
+            ...value.state,
+            tasks: [
+              ...[1, 2, 3].map((n) => ({
+                ...task,
+                id: "holder-" + n,
+                status: "active" as const,
+                area_id: "different-area",
+              })),
+              task,
+            ],
+          },
+        };
+      });
+    try {
+      renderToday({ initialMoment: "start" });
+      fireEvent.click(screen.getByTestId("seed-submit"));
+      await waitFor(() =>
+        expect(screen.getByTestId("seed-draft-count")).toHaveTextContent("1"),
+      );
+      fireEvent.click(screen.getByTestId("seed-accept"));
+      fireEvent.click(await screen.findByTestId("first-move-start"));
+      expect(refused).toHaveBeenCalled();
+      expect(window.localStorage.getItem(RUNNING_SESSION_KEY)).toBeNull();
+      expect(screen.queryByTestId("flow-moment")).not.toBeInTheDocument();
+      expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
+        "Today is full",
+      );
+    } finally {
+      spy.mockRestore();
+      restoreFetch();
+    }
+  });
   beforeEach(async () => {
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "");
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "");
@@ -110,6 +161,8 @@ describe("TodayMoments — moment-switching journeys", () => {
       expect(screen.getByTestId("first-move-card")).toBeInTheDocument();
     });
 
+    const startedAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(startedAt);
     fireEvent.click(screen.getByTestId("first-move-start"));
 
     expect(screen.getByTestId("flow-moment")).toBeInTheDocument();
@@ -118,10 +171,99 @@ describe("TodayMoments — moment-switching journeys", () => {
       /\d+:\d{2}/,
     );
 
+    // A suspended tab can advance the clock without receiving interval ticks.
+    clock.mockReturnValue(startedAt + 26 * 60_000);
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(screen.getByTestId("current-block-hero-time")).toHaveTextContent(
+      /^34:00$/,
+    );
+    clock.mockReturnValue(startedAt + 61 * 60_000);
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(screen.getByTestId("current-block-hero-time")).toHaveTextContent(
+      /^0:00$/,
+    );
+
     restoreFetch();
   });
 
+  it.each(["absent", "offline", "signed out"])(
+    "checks a missing clock task only after readback (%s)",
+    async (mode) => {
+      const offline = mode === "offline";
+      const original = workflowContext.useWorkflow;
+      const status = vi
+        .spyOn(window.navigator, "onLine", "get")
+        .mockReturnValue(!offline);
+      const clock = crypto.randomUUID();
+      writeRunningSession({
+        sessionId: clock,
+        activeTaskId: "missing",
+        running: true,
+        total: 3600,
+        remaining: 3600,
+        startedAtMs: Date.now(),
+      });
+      const spy = vi
+        .spyOn(workflowContext, "useWorkflow")
+        .mockImplementation(() => {
+          const value = original();
+          return {
+            ...value,
+            syncStatus: {
+              ...value.syncStatus,
+              signedOut: mode === "signed out",
+            },
+            sessionReadComplete: mode !== "signed out",
+            resolveSessionTaskId: () => null,
+          };
+        });
+      try {
+        renderToday({ initialMoment: "flow" });
+        if (mode !== "absent") {
+          fireEvent.click(await screen.findByTestId("current-block-hero-done"));
+          fireEvent.click(await screen.findByTestId("end-session-save"));
+          await waitFor(() =>
+            expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
+              offline ? /offline/i : /sign in/i,
+            ),
+          );
+          expect(window.localStorage.getItem(RUNNING_SESSION_KEY)).toContain(
+            clock,
+          );
+        } else {
+          await waitFor(() =>
+            expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
+              /nothing was recorded/i,
+            ),
+          );
+          expect(window.localStorage.getItem(RUNNING_SESSION_KEY)).toBeNull();
+        }
+      } finally {
+        spy.mockRestore();
+        status.mockRestore();
+      }
+    },
+  );
+
+  function withWrittenFinishLine() {
+    const original = workflowContext.useWorkflow;
+    vi.spyOn(workflowContext, "useWorkflow").mockImplementation(() => {
+      const value = original();
+      return {
+        ...value,
+        state: {
+          ...value.state,
+          tasks: value.state.tasks.map((task) => ({
+            ...task,
+            definition_of_done: "Send the checked draft to the team.",
+          })),
+        },
+      };
+    });
+  }
+
   it("keeps the Moments end sheet draft open when the cap decision is cancelled", async () => {
+    withWrittenFinishLine();
     vi.useFakeTimers();
     const restoreFetch = stubParseCaptureFetch();
     const prompt = vi.spyOn(window, "prompt").mockReturnValue(null);
@@ -138,7 +280,7 @@ describe("TodayMoments — moment-switching journeys", () => {
     fireEvent.click(screen.getByTestId("first-move-start"));
 
     act(() => {
-      vi.advanceTimersByTime(25 * 60 * 1000 + 1000);
+      vi.advanceTimersByTime(60 * 60 * 1000 + 1000);
     });
     fireEvent.click(screen.getByTestId("current-block-hero-done"));
     fireEvent.change(screen.getByTestId("end-session-note"), {
@@ -156,6 +298,7 @@ describe("TodayMoments — moment-switching journeys", () => {
   });
 
   it("closes the Moments sheet with split truth when the session saves but deferral is unconfirmed", async () => {
+    withWrittenFinishLine();
     // Narrowed `toFake` since #737 C1 card 1: ending a session journals the
     // outcome to IndexedDB before anything else, and `fake-indexeddb` drives
     // its request callbacks with `setImmediate`. Faking that (vitest's
@@ -163,7 +306,13 @@ describe("TodayMoments — moment-switching journeys", () => {
     // forever. Same remedy #737-A slice 2 applied to the close-day toast:
     // fake only the timers this test's subject uses.
     vi.useFakeTimers({
-      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+      toFake: [
+        "Date",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+      ],
     });
     const restoreFetch = stubParseCaptureFetch();
     vi.spyOn(window, "prompt")
@@ -181,7 +330,7 @@ describe("TodayMoments — moment-switching journeys", () => {
     });
     fireEvent.click(screen.getByTestId("first-move-start"));
     act(() => {
-      vi.advanceTimersByTime(25 * 60 * 1000 + 1000);
+      vi.advanceTimersByTime(60 * 60 * 1000 + 1000);
     });
     fireEvent.click(screen.getByTestId("current-block-hero-done"));
     fireEvent.click(screen.getByTestId("end-session-save"));

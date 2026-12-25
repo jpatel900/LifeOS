@@ -94,8 +94,12 @@ export async function runEndSessionPolicy(
   input: EndSessionPolicyInput,
   dependencies: EndSessionPolicyDependencies,
 ): Promise<EndSessionResult> {
+  const definition = input.task?.definitionOfDone?.trim();
+  // Only a finish line the person supplied triggers the cap decision.
   const capGateApplies =
-    input.capReached && Boolean(input.task?.definitionOfDone?.trim());
+    input.capReached &&
+    Boolean(definition) &&
+    definition !== "Complete the first useful move and note the outcome.";
 
   if (capGateApplies && input.task) {
     const choice = normalized(

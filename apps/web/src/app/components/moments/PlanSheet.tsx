@@ -1,6 +1,9 @@
 "use client";
 
-import { GOOGLE_BACKED_BLOCK_CHANGE_REFUSED } from "@/lib/statusVocabulary";
+import {
+  FIRST_MOVE_IN_THIS_TAB,
+  GOOGLE_BACKED_BLOCK_CHANGE_REFUSED,
+} from "@/lib/statusVocabulary";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, Ref } from "react";
 import type { Task } from "@lifeos/schemas";
@@ -10,6 +13,7 @@ import { useWorkflow } from "@/lib/WorkflowContext";
 import { buildCockpitViewModel } from "@/lib/cockpit/viewModel";
 import { stableWorkflowKey } from "@/lib/workflowContext/reducerCore";
 import { selectTasksToPlace } from "@/lib/workflow/planStatus";
+import { proposalTimeHasPassed } from "@/lib/workflow/planning";
 // Issue #984: a direct submodule import, not an addition to the frozen
 // `workflow.ts` barrel `useWorkflow` itself imports from.
 import type { TaskEditFieldErrors } from "@/lib/workflow/taskEditing";
@@ -22,7 +26,8 @@ import { GoogleCalendarApprovalBridge } from "../GoogleCalendarApprovalBridge";
 // Reused, not re-derived: the same hour label, the same estimate fallback and
 // the same proposal-length maths the legacy Plan screen uses, so the ported
 // surface can never round or name a time differently from the one it replaces.
-import { estimate, formatHour, proposalMinutes } from "../cockpit/shared";
+import { formatHour, proposalMinutes } from "../cockpit/shared";
+import { deviceTaskMinutes } from "@/lib/planning/taskMinutes";
 import { formatClock } from "./formatTime";
 import { MomentSheet } from "./MomentSheet";
 import { ScheduleList } from "./ScheduleList";
@@ -321,6 +326,9 @@ function TaskEditForm({
   );
 }
 
+const PLACEMENT_REFUSED =
+  "Couldn’t place this task. Check Today and try again.";
+
 export function PlanSheet({
   open,
   onClose,
@@ -404,10 +412,25 @@ export function PlanSheet({
 
   // The shipped derivation, not a second one. `dark` only picks card colors
   // this surface does not read, so its value is irrelevant here.
-  const vm = useMemo(
-    () => buildCockpitViewModel(state, selectedAreaId, true, { now }),
-    [state, selectedAreaId, now],
+  const scopes = useMemo(
+    () =>
+      selectedAreaId === null ? state.areas.map((a) => a.id) : [selectedAreaId],
+    [state.areas, selectedAreaId],
   );
+  const vm = useMemo(() => {
+    const views = scopes.map((id) =>
+      buildCockpitViewModel(state, id, true, { now }),
+    );
+    return {
+      planned: views
+        .flatMap((view) => view.planned)
+        .sort((a, b) => a.hour - b.hour),
+      proposals: views
+        .flatMap((view) => view.proposals)
+        .sort((a, b) => a.hour - b.hour),
+      backlog: views.flatMap((view) => view.backlog),
+    };
+  }, [scopes, state, now]);
 
   // NOT `vm.today` (every active task): the same `selectTasksToPlace` rule the
   // Pipeline rail's Plan badge counts with. The rail is visible behind this
@@ -415,8 +438,8 @@ export function PlanSheet({
   // catches — and it was reachable (KNOWN_ISSUES row 11). Pinned by
   // `lib/workflow/planStatus.test.ts`.
   const toPlace = useMemo(
-    () => selectTasksToPlace(state, vm.activeArea.id, now),
-    [state, vm.activeArea.id, now],
+    () => scopes.flatMap((id) => selectTasksToPlace(state, id, now)),
+    [state, scopes, now],
   );
 
   const onlyReadyTaskId = toPlace.length === 1 ? toPlace[0].id : null;
@@ -424,15 +447,17 @@ export function PlanSheet({
   const taskToPlace = toPlace.find((task) => task.id === taskIdToPlace) ?? null;
 
   const placements: PlanRailPlacement[] = vm.planned;
+  const openHour = firstOpenHour(placements, now);
   const rail = useMemo(
     () =>
       buildPlanRail({
+        now,
         placements,
         proposalHours: vm.proposals.map((item) => item.hour),
         taskToPlace,
         candidateCount: toPlace.length,
       }),
-    [placements, vm.proposals, taskToPlace, toPlace.length],
+    [now, placements, vm.proposals, taskToPlace, toPlace.length],
   );
 
   const collapsedCount = rail.filter(
@@ -456,7 +481,7 @@ export function PlanSheet({
     if (!value) return;
     updateTaskFirstTinyStep(taskId, value);
     setFirstMoveDrafts((current) => ({ ...current, [key]: "" }));
-    onToast?.("First move saved");
+    onToast?.(FIRST_MOVE_IN_THIS_TAB);
   }
 
   // Issue #984 — accepted-backlog task editor. Same stable-key discipline as
@@ -619,19 +644,19 @@ export function PlanSheet({
   }
 
   function draftBlock(taskId: string) {
+    if (openHour === null) return;
     const task = state.tasks.find((item) => item.id === taskId);
-    const baseMinutes =
-      task?.estimated_minutes_high ?? task?.estimated_minutes_low ?? 45;
+    const baseMinutes = deviceTaskMinutes(task);
     const minutes =
       appliedDurationForArea(task?.area_id ?? null, baseMinutes) ?? baseMinutes;
     const start = new Date(now);
-    start.setHours(firstOpenHour(placements), 0, 0, 0);
+    if (openHour !== start.getHours()) start.setHours(openHour, 0, 0, 0);
     const end = new Date(start.getTime() + minutes * 60 * 1000);
     createLocalProposalForTask({
       taskId,
       proposedStart: start.toISOString(),
       proposedEnd: end.toISOString(),
-      rationale: `Drafted a block for ${formatHour(start.getHours())}.`,
+      rationale: `Drafted a block for ${formatClock(start.toISOString())}.`,
     });
     onToast?.("Block drafted");
   }
@@ -651,6 +676,188 @@ export function PlanSheet({
       rationale: `${proposal.rationale} Moved later.`,
     });
     onToast?.("Moved 30 minutes later");
+  }
+
+  const grouped = new Map<string, typeof vm.proposals>();
+  for (const item of vm.proposals) {
+    const group = grouped.get(item.task.id) ?? [];
+    group.push(item);
+    grouped.set(item.task.id, group);
+  }
+  const waiting = new Set(toPlace.map((task) => task.id));
+  const standalone = vm.proposals.filter((item) => !waiting.has(item.task.id));
+  function renderProposals(items: typeof vm.proposals, standalone = false) {
+    if (!items.length) return null;
+    return (
+      <ul className="grid gap-2">
+        {items.map(({ allDayContexts, proposal, task }) => {
+          const recal = recalibrationForProposal(
+            proposal.area_id,
+            deviceTaskMinutes(task),
+          );
+          return (
+            <li
+              // #844 — the RENDERED identity, stable across the
+              // device -> account id swap: a drafted card keeps the key
+              // it was born under when the sync swaps its row id, so the
+              // buttons inside are reconciled in place instead of being
+              // destroyed under the user's finger mid-tap. Test ids stay
+              // on the CURRENT row id on purpose — the truth spec names
+              // cards by the id the account gave them.
+              key={stableWorkflowKey(
+                state.accountIdByLocalId.proposals,
+                proposal.id,
+              )}
+              className="workflow-compact-item moments-row grid gap-2 p-3"
+              data-testid={`plan-sheet-proposal-${proposal.id}`}
+            >
+              {standalone ? (
+                <p className="text-sm font-semibold">{task.title}</p>
+              ) : null}
+              <p
+                className="text-xs text-muted-foreground"
+                data-testid={`plan-sheet-proposal-when-${proposal.id}`}
+              >
+                {/* The real clock time, not just the hour. The
+                              legacy card printed `formatHour(hour)`, so
+                              "Move later" — which shifts the draft by 30
+                              minutes — changed nothing a reader could see.
+                              `formatClock` is the same wall-clock formatter
+                              the schedule rows use. */}
+                {formatClock(proposal.proposed_start)} ·{" "}
+                {proposalMinutes(proposal)} minutes
+                {/* The legacy card printed the raw status word
+                          (`proposed` / `edited`). The fact it carried — that
+                          this draft has been moved from where it started — is
+                          kept; the internal word is not. `proposed` adds
+                          nothing a reader of a card headed "Drafted blocks"
+                          does not already know, so it says nothing. */}
+                {proposal.status === "edited" ? " · moved" : ""}
+              </p>
+              {allDayContexts.map((context) => (
+                <p
+                  key={`${proposal.id}:${context.id}`}
+                  className="text-xs text-muted-foreground"
+                >
+                  All day that day: {context.summary}
+                </p>
+              ))}
+              {task.first_tiny_step?.trim() ? (
+                <p className="text-xs text-muted-foreground">
+                  First move: {task.first_tiny_step}
+                </p>
+              ) : standalone ? (
+                <FirstMoveCard
+                  taskId={task.id}
+                  taskTitle={task.title}
+                  value={firstMoveDrafts[firstMoveDraftKey(task.id)] ?? ""}
+                  onChange={(value) =>
+                    setFirstMoveDrafts((current) => ({
+                      ...current,
+                      [firstMoveDraftKey(task.id)]: value,
+                    }))
+                  }
+                  onSave={() => saveFirstMove(task.id)}
+                />
+              ) : null}
+              {recal && !decidedRecalIds.has(proposal.id) ? (
+                <div
+                  className="rounded-[var(--surface-radius-sm)] border border-border p-2 text-xs"
+                  data-testid={`plan-sheet-recalibration-${proposal.id}`}
+                >
+                  <p className="font-semibold">{recal.label}</p>
+                  <p className="mt-1 text-muted-foreground">
+                    Based on {recal.recalibration.sampleCount} finished focus
+                    sessions in this area.
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {(
+                      [
+                        ["accepted", `Use ${recal.adjustedMinutes}m`],
+                        ["dismissed", `Keep ${recal.estimateMinutes}m`],
+                      ] as const
+                    ).map(([decision, label]) => (
+                      <Button
+                        key={decision}
+                        type="button"
+                        size="sm"
+                        variant={decision === "accepted" ? "default" : "ghost"}
+                        onClick={() => {
+                          decideDurationRecalibration(
+                            {
+                              proposalId: proposal.id,
+                              proposedStart: proposal.proposed_start,
+                              areaId: proposal.area_id,
+                              recalibration: recal,
+                            },
+                            decision,
+                          );
+                          setDecidedRecalIds((current) =>
+                            new Set(current).add(proposal.id),
+                          );
+                        }}
+                        className={cn(HIT_TARGET_MIN, "touch-manipulation")}
+                        data-testid={`plan-sheet-recalibration-${decision}-${proposal.id}`}
+                      >
+                        {label}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={!task.first_tiny_step?.trim()}
+                  onClick={() => {
+                    if (acceptLocalProposal(proposal.id)) {
+                      onToast?.("Put on the rail");
+                    } else {
+                      onToast?.(
+                        proposalTimeHasPassed(proposal, new Date())
+                          ? "That time has passed. Pick an open hour instead."
+                          : PLACEMENT_REFUSED,
+                      );
+                    }
+                  }}
+                  className={cn(HIT_TARGET_MIN, "touch-manipulation")}
+                  data-testid={`plan-sheet-proposal-accept-${proposal.id}`}
+                >
+                  Put it on the rail
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => moveProposalLater(proposal.id)}
+                  className={cn(HIT_TARGET_MIN, "touch-manipulation")}
+                  data-testid={`plan-sheet-proposal-later-${proposal.id}`}
+                >
+                  Move later
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    rejectLocalProposal(proposal.id);
+                    onToast?.("Draft dropped");
+                  }}
+                  className={cn(
+                    HIT_TARGET_MIN,
+                    "touch-manipulation text-muted-foreground",
+                  )}
+                  data-testid={`plan-sheet-proposal-reject-${proposal.id}`}
+                >
+                  Drop it
+                </Button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    );
   }
 
   return (
@@ -679,7 +886,11 @@ export function PlanSheet({
               two lines. The rows still carry the title in their aria-label, so
               a screen reader hears which task each hour would take without the
               eye having to read it over and over. */}
-          {taskToPlace && hasFirstMove(taskToPlace) ? (
+          {openHour === null ? (
+            <p className="text-sm text-muted-foreground">
+              No open hours left today.
+            </p>
+          ) : taskToPlace && hasFirstMove(taskToPlace) ? (
             <p
               className="text-sm text-muted-foreground"
               data-testid="plan-sheet-placing"
@@ -700,6 +911,7 @@ export function PlanSheet({
                   key={row.hour}
                   type="button"
                   data-testid={`plan-sheet-hour-${row.hour}`}
+                  disabled={row.action.kind === "ended"}
                   // The visible row is short; the accessible name still says
                   // which task this hour would take.
                   aria-label={
@@ -720,7 +932,10 @@ export function PlanSheet({
                         onToast?.("Taken off the rail");
                         return;
                       case "place":
-                        planTaskAtHour(row.action.taskId, row.hour);
+                        if (!planTaskAtHour(row.action.taskId, row.hour)) {
+                          onToast?.(PLACEMENT_REFUSED);
+                          return;
+                        }
                         setSelectedTaskId(null);
                         onToast?.("Put on the rail");
                         return;
@@ -734,7 +949,9 @@ export function PlanSheet({
                   className={cn(
                     HIT_TARGET_ROW,
                     "grid-cols-[52px_1fr] items-center gap-2 rounded-[var(--surface-radius-sm)] border p-3 text-left",
-                    collapsed ? "hidden lg:grid" : "grid",
+                    collapsed || row.action.kind === "ended"
+                      ? "hidden lg:grid"
+                      : "grid",
                     row.placement
                       ? "border-primary/60 bg-primary/10"
                       : row.action.kind === "place"
@@ -806,58 +1023,66 @@ export function PlanSheet({
               onSave={() => saveFirstMove(taskToPlace.id)}
             />
           ) : null}
-          {toPlace.length ? (
-            <ul className="grid gap-2" data-testid="plan-sheet-to-place">
-              {toPlace.map((task) => (
-                <li
-                  // #886 — same rendered-identity contract as the proposal
-                  // list below (#844): a task born on this device keeps its
-                  // local id as its react key across the device -> account
-                  // sync, so the row (and the button inside it) is
-                  // reconciled in place instead of destroyed mid-tap.
-                  key={stableWorkflowKey(
-                    state.accountIdByLocalId.tasks,
-                    task.id,
-                  )}
-                >
-                  <button
-                    type="button"
-                    aria-pressed={taskIdToPlace === task.id}
-                    onClick={() =>
-                      setSelectedTaskId(
-                        selectedTaskId === task.id ? null : task.id,
-                      )
-                    }
-                    className={cn(
-                      HIT_TARGET_ROW,
-                      "w-full rounded-[var(--surface-radius-sm)] border p-3 text-left",
-                      taskIdToPlace === task.id
-                        ? "border-primary/60 bg-primary/10"
-                        : "border-border bg-card",
+          <div
+            data-testid={
+              vm.proposals.length ? "plan-sheet-proposals" : undefined
+            }
+          >
+            {toPlace.length ? (
+              <ul className="grid gap-2" data-testid="plan-sheet-to-place">
+                {toPlace.map((task) => (
+                  <li
+                    // #886 — same rendered-identity contract as the proposal
+                    // list below (#844): a task born on this device keeps its
+                    // local id as its react key across the device -> account
+                    // sync, so the row (and the button inside it) is
+                    // reconciled in place instead of destroyed mid-tap.
+                    key={stableWorkflowKey(
+                      state.accountIdByLocalId.tasks,
+                      task.id,
                     )}
-                    data-testid={`plan-sheet-task-${task.id}`}
                   >
-                    <span className="block text-sm font-semibold">
-                      {task.title}
-                    </span>
-                    <span className="text-xs text-muted-foreground">
-                      about {estimate(task)} minutes
-                      {hasFirstMove(task)
-                        ? ""
-                        : " · needs a first move before it can go on the rail"}
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p
-              className="text-sm text-muted-foreground"
-              data-testid="plan-sheet-to-place-empty"
-            >
-              Nothing waiting to be placed.
-            </p>
-          )}
+                    <button
+                      type="button"
+                      aria-pressed={taskIdToPlace === task.id}
+                      onClick={() =>
+                        setSelectedTaskId(
+                          selectedTaskId === task.id ? null : task.id,
+                        )
+                      }
+                      className={cn(
+                        HIT_TARGET_ROW,
+                        "w-full rounded-[var(--surface-radius-sm)] border p-3 text-left",
+                        taskIdToPlace === task.id
+                          ? "border-primary/60 bg-primary/10"
+                          : "border-border bg-card",
+                      )}
+                      data-testid={`plan-sheet-task-${task.id}`}
+                    >
+                      <span className="block text-sm font-semibold">
+                        {task.title}
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        about {deviceTaskMinutes(task)} minutes
+                        {hasFirstMove(task)
+                          ? ""
+                          : " · needs a first move before it can go on the rail"}
+                      </span>
+                    </button>
+                    {renderProposals(grouped.get(task.id) ?? [])}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p
+                className="text-sm text-muted-foreground"
+                data-testid="plan-sheet-to-place-empty"
+              >
+                Nothing waiting to be placed.
+              </p>
+            )}
+            {renderProposals(standalone, true)}
+          </div>
         </section>
 
         <section className="order-3 grid gap-2 lg:col-start-2 lg:row-start-2">
@@ -867,7 +1092,9 @@ export function PlanSheet({
               type="button"
               size="sm"
               variant="outline"
-              disabled={!taskToPlace || !hasFirstMove(taskToPlace)}
+              disabled={
+                openHour === null || !taskToPlace || !hasFirstMove(taskToPlace)
+              }
               onClick={() =>
                 taskToPlace && hasFirstMove(taskToPlace)
                   ? draftBlock(taskToPlace.id)
@@ -879,174 +1106,7 @@ export function PlanSheet({
               Draft a block
             </Button>
           </div>
-          {vm.proposals.length ? (
-            <ul className="grid gap-2" data-testid="plan-sheet-proposals">
-              {vm.proposals.map(({ allDayContexts, proposal, task, hour }) => {
-                const recal = recalibrationForProposal(
-                  proposal.area_id,
-                  estimate(task),
-                );
-                return (
-                  <li
-                    // #844 — the RENDERED identity, stable across the
-                    // device -> account id swap: a drafted card keeps the key
-                    // it was born under when the sync swaps its row id, so the
-                    // buttons inside are reconciled in place instead of being
-                    // destroyed under the user's finger mid-tap. Test ids stay
-                    // on the CURRENT row id on purpose — the truth spec names
-                    // cards by the id the account gave them.
-                    key={stableWorkflowKey(
-                      state.accountIdByLocalId.proposals,
-                      proposal.id,
-                    )}
-                    className="workflow-compact-item moments-row grid gap-2 p-3"
-                    data-testid={`plan-sheet-proposal-${proposal.id}`}
-                  >
-                    <p className="text-sm font-semibold">{task.title}</p>
-                    <p
-                      className="text-xs text-muted-foreground"
-                      data-testid={`plan-sheet-proposal-when-${proposal.id}`}
-                    >
-                      {/* The real clock time, not just the hour. The
-                              legacy card printed `formatHour(hour)`, so
-                              "Move later" — which shifts the draft by 30
-                              minutes — changed nothing a reader could see.
-                              `formatClock` is the same wall-clock formatter
-                              the schedule rows use. */}
-                      {formatClock(proposal.proposed_start)} ·{" "}
-                      {proposalMinutes(proposal)} minutes
-                      {/* The legacy card printed the raw status word
-                          (`proposed` / `edited`). The fact it carried — that
-                          this draft has been moved from where it started — is
-                          kept; the internal word is not. `proposed` adds
-                          nothing a reader of a card headed "Drafted blocks"
-                          does not already know, so it says nothing. */}
-                      {proposal.status === "edited" ? " · moved" : ""}
-                    </p>
-                    {allDayContexts.map((context) => (
-                      <p
-                        key={`${proposal.id}:${context.id}`}
-                        className="text-xs text-muted-foreground"
-                      >
-                        All day that day: {context.summary}
-                      </p>
-                    ))}
-                    {task.first_tiny_step?.trim() ? (
-                      <p className="text-xs text-muted-foreground">
-                        First move: {task.first_tiny_step}
-                      </p>
-                    ) : (
-                      <FirstMoveCard
-                        taskId={task.id}
-                        taskTitle={task.title}
-                        value={
-                          firstMoveDrafts[firstMoveDraftKey(task.id)] ?? ""
-                        }
-                        onChange={(value) =>
-                          setFirstMoveDrafts((current) => ({
-                            ...current,
-                            [firstMoveDraftKey(task.id)]: value,
-                          }))
-                        }
-                        onSave={() => saveFirstMove(task.id)}
-                      />
-                    )}
-                    {recal && !decidedRecalIds.has(proposal.id) ? (
-                      <div
-                        className="rounded-[var(--surface-radius-sm)] border border-border p-2 text-xs"
-                        data-testid={`plan-sheet-recalibration-${proposal.id}`}
-                      >
-                        <p className="font-semibold">{recal.label}</p>
-                        <p className="mt-1 text-muted-foreground">
-                          Based on {recal.recalibration.sampleCount} finished
-                          focus sessions in this area.
-                        </p>
-                        <div className="mt-2 flex flex-wrap gap-2">
-                          {(
-                            [
-                              ["accepted", `Use ${recal.adjustedMinutes}m`],
-                              ["dismissed", `Keep ${recal.estimateMinutes}m`],
-                            ] as const
-                          ).map(([decision, label]) => (
-                            <Button
-                              key={decision}
-                              type="button"
-                              size="sm"
-                              variant={
-                                decision === "accepted" ? "default" : "ghost"
-                              }
-                              onClick={() => {
-                                decideDurationRecalibration(
-                                  {
-                                    proposalId: proposal.id,
-                                    proposedStart: proposal.proposed_start,
-                                    areaId: proposal.area_id,
-                                    recalibration: recal,
-                                  },
-                                  decision,
-                                );
-                                setDecidedRecalIds((current) =>
-                                  new Set(current).add(proposal.id),
-                                );
-                              }}
-                              className={cn(
-                                HIT_TARGET_MIN,
-                                "touch-manipulation",
-                              )}
-                              data-testid={`plan-sheet-recalibration-${decision}-${proposal.id}`}
-                            >
-                              {label}
-                            </Button>
-                          ))}
-                        </div>
-                      </div>
-                    ) : null}
-                    <div className="flex flex-wrap gap-2">
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={!task.first_tiny_step?.trim()}
-                        onClick={() => {
-                          acceptLocalProposal(proposal.id);
-                          onToast?.("Put on the rail");
-                        }}
-                        className={cn(HIT_TARGET_MIN, "touch-manipulation")}
-                        data-testid={`plan-sheet-proposal-accept-${proposal.id}`}
-                      >
-                        Put it on the rail
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => moveProposalLater(proposal.id)}
-                        className={cn(HIT_TARGET_MIN, "touch-manipulation")}
-                        data-testid={`plan-sheet-proposal-later-${proposal.id}`}
-                      >
-                        Move later
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => {
-                          rejectLocalProposal(proposal.id);
-                          onToast?.("Draft dropped");
-                        }}
-                        className={cn(
-                          HIT_TARGET_MIN,
-                          "touch-manipulation text-muted-foreground",
-                        )}
-                        data-testid={`plan-sheet-proposal-reject-${proposal.id}`}
-                      >
-                        Drop it
-                      </Button>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
+          {!vm.proposals.length ? (
             <p
               className="text-sm text-muted-foreground"
               data-testid="plan-sheet-proposals-empty"
@@ -1055,7 +1115,7 @@ export function PlanSheet({
                 ? "Pick something above, then draft a block for it."
                 : "Draft a block to try a time before you commit to it."}
             </p>
-          )}
+          ) : null}
         </section>
 
         <section className="order-4 grid gap-2 lg:col-start-2 lg:row-start-3">
@@ -1219,6 +1279,7 @@ export function PlanSheet({
             Calendar until you approve it here, one block at a time.
           </p>
           <GoogleCalendarApprovalBridge
+            cancelAreaId={selectedAreaId}
             proposals={vm.proposals}
             planned={vm.planned}
           />

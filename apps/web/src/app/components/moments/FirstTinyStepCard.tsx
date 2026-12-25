@@ -59,6 +59,9 @@ export function FirstTinyStepCard({ value, onSave }: FirstTinyStepCardProps) {
         >
           First move
         </label>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Keep this tab open to keep your edit.
+        </p>
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <input
             id={inputId}

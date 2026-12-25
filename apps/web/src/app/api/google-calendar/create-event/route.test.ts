@@ -150,6 +150,9 @@ function request(
 describe("google-calendar create-event route", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse("2026-05-09T12:00:00Z"));
     mocks.getGoogleCalendarConfig.mockReturnValue({
       clientId: "client-id",
       clientSecret: "client-secret",
@@ -195,6 +198,34 @@ describe("google-calendar create-event route", () => {
       block,
       task: { id: proposal.task_id, status: "scheduled" },
     });
+    return () => {
+      clock.mockRestore();
+    };
+  });
+
+  it("refuses a late first attempt but forwards recovery as read-only", async () => {
+    vi.mocked(Date.now).mockReturnValue(
+      Date.parse(proposal.proposed_start) + 60_000,
+    );
+    const body = {
+      proposal_id: proposal.id,
+      approved: true,
+      approved_start: proposal.proposed_start,
+      approved_end: proposal.proposed_end,
+    };
+    expect((await POST(request(body))).status).toBe(409);
+    expect(
+      mocks.claimGoogleCalendarApprovalForAccessToken,
+    ).not.toHaveBeenCalled();
+    const retry = request(body);
+    retry.headers.set("X-LifeOS-Recover-Only", "1");
+    expect((await POST(retry)).status).toBe(200);
+    expect(mocks.insertGoogleCalendarEventForConnection).toHaveBeenCalledWith(
+      expect.objectContaining({ recoverOnly: true }),
+    );
+    expect(
+      mocks.recordGoogleCalendarPlacementForAccessToken,
+    ).toHaveBeenCalledTimes(1);
   });
 
   it("requires explicit approval", async () => {

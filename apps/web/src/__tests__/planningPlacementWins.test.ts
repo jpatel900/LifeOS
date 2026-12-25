@@ -12,6 +12,9 @@ import {
   seedTaskWithTwoPendingProposals as seedTaskWithPendingProposals,
   supersededProposalsFor,
 } from "./helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 /**
  * #580 — one planning model, placement wins (FR-008 amendment, design note

@@ -1,5 +1,10 @@
 import type { WorkflowState } from "@/lib/workflow";
-import { buildTodayBlocks, findBlockByState, type NowOption } from "./shared";
+import {
+  buildTodayBlocks,
+  findBlockByState,
+  isSameCalendarDay,
+  type NowOption,
+} from "./shared";
 
 /**
  * Moments pass P1 — packet: Flow moment view model.
@@ -40,7 +45,9 @@ export function buildFlowVM(state: WorkflowState, options: NowOption): FlowVM {
   const latestSession = state.executionSessions[0];
   const driftReasons = new Set(["stuck", "missed", "distracted"]);
   const drift =
-    latestSession && driftReasons.has(latestSession.status)
+    latestSession?.created_at &&
+    isSameCalendarDay(latestSession.created_at, now) &&
+    driftReasons.has(latestSession.status)
       ? { minutes: 0, reason: latestSession.status }
       : null;
 

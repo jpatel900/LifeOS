@@ -1,3 +1,4 @@
+import { taskMinutes } from "@/lib/planning/taskMinutes";
 import type { WorkflowState } from "@/lib/workflow";
 import type {
   Phase2MockArea,
@@ -15,6 +16,9 @@ import {
   selectUnsortedCapturesInScope,
 } from "@/lib/workflow/captureStatus";
 import { selectBackTodayTasks } from "@/lib/workflow/backToday";
+import { canStartLate } from "@/lib/workflow/planStatus";
+import { resolveSelectedArea } from "@/lib/areaAccent";
+import { selectNeedsDecision } from "@/lib/workflow/reviewStatus";
 import { hasLaunchSequenceStep } from "@/lib/workflow/shared";
 import {
   MS_PER_DAY,
@@ -26,7 +30,6 @@ import {
   minutesBetween,
   oldestActiveTask,
   orderedActiveTasks,
-  taskTitle,
   type FirstMoveVM,
   type ScheduleBlockVM,
 } from "./shared";
@@ -111,13 +114,12 @@ export interface StaleProjectVM {
 
 /**
  * S6 (#258): a surfaced-not-applied nudge for a block missed on the prior
- * calendar day. Never mutates on its own — the forward action routes to the
- * existing Close-moment carry-forward surface (FR-012 mechanics), it does
- * not call `carryForwardTask` from here.
+ * calendar day. Review holds the linked task across calendar days.
  */
 export interface RecoveryNudgeVM {
   blockTitle: string;
   taskId: string;
+  reason: "missed" | "partial";
 }
 
 /**
@@ -213,6 +215,9 @@ export interface StartVM {
 
 interface StartVMOptions {
   now: Date;
+  sessionMinutes?: number;
+  /** Suggestions passed over during this visit. Never changes the schedule. */
+  skippedTaskIds?: ReadonlySet<string | null>;
   selectedAreaId?: string | null;
   /**
    * S5 (#257) degraded-path hook: set true when the free-hours signal is
@@ -238,13 +243,15 @@ interface StartVMOptions {
 
 /**
  * Deterministic pre-S5 firstMove precedence: now-block > upcoming-block >
- * oldest active task > null. Replace this derivation wholesale once S5
+ * unstarted earlier block > oldest active task > null. Replace this derivation wholesale once S5
  * scheduling intelligence exists — the precedence order is a placeholder,
  * not a product commitment.
  */
 function deriveFirstMove(
   state: WorkflowState,
   blocks: ScheduleBlockVM[],
+  now: Date,
+  sessionMinutes?: number,
   selectedAreaId?: string | null,
 ): FirstMoveVM | null {
   const nowBlock = findBlockByState(blocks, "now");
@@ -254,7 +261,9 @@ function deriveFirstMove(
       title: nowBlock.title,
       why: "Scheduled now",
       areaLabel: nowBlock.meta,
-      estMinutes: raw ? minutesBetween(raw.start_at, raw.end_at) : 25,
+      estMinutes: raw
+        ? minutesBetween(raw.start_at, raw.end_at)
+        : taskMinutes(undefined, sessionMinutes),
       taskId: raw?.task_id ?? null,
     };
   }
@@ -266,18 +275,35 @@ function deriveFirstMove(
       title: upcomingBlock.title,
       why: "Next on your schedule",
       areaLabel: upcomingBlock.meta,
-      estMinutes: raw ? minutesBetween(raw.start_at, raw.end_at) : 25,
+      estMinutes: raw
+        ? minutesBetween(raw.start_at, raw.end_at)
+        : taskMinutes(undefined, sessionMinutes),
       taskId: raw?.task_id ?? null,
     };
   }
 
-  const oldest = oldestActiveTask(state, selectedAreaId);
+  for (const block of blocks) {
+    if (block.state !== "past") continue;
+    const raw = findRawBlock(state, block.id);
+    if (raw?.status !== "scheduled") continue;
+    const task = state.tasks.find((item) => item.id === raw.task_id);
+    if (!task || !canStartLate(state, task, now)) continue;
+    return {
+      title: block.title,
+      why: "Scheduled earlier today",
+      areaLabel: block.meta,
+      estMinutes: minutesBetween(raw.start_at, raw.end_at),
+      taskId: task.id,
+    };
+  }
+
+  const oldest = oldestActiveTask(state, now, selectedAreaId);
   if (oldest) {
     return {
       title: oldest.title,
       why: "Oldest active commitment",
       areaLabel: areaName(state.areas, oldest.area_id),
-      estMinutes: 25,
+      estMinutes: taskMinutes(oldest, sessionMinutes),
       taskId: oldest.id,
     };
   }
@@ -288,12 +314,13 @@ function deriveFirstMove(
 function activeTaskToFocusItem(
   task: Phase2MockTask,
   areas: Phase2MockArea[],
+  sessionMinutes?: number,
 ): FocusItemVM {
   return {
     title: task.title,
     why: "Oldest active commitment",
     areaLabel: areaName(areas, task.area_id),
-    estMinutes: 25,
+    estMinutes: taskMinutes(task, sessionMinutes),
     taskId: task.id,
   };
 }
@@ -313,13 +340,15 @@ function activeTaskToFocusItem(
 function buildFocusItems(
   state: WorkflowState,
   firstMove: FirstMoveVM | null,
+  now: Date,
+  sessionMinutes?: number,
   selectedAreaId?: string | null,
 ): FocusItemVM[] {
-  const remainingTasks = orderedActiveTasks(state, selectedAreaId).filter(
+  const remainingTasks = orderedActiveTasks(state, now, selectedAreaId).filter(
     (task) => task.id !== firstMove?.taskId,
   );
   const remainingItems = remainingTasks.map((task) =>
-    activeTaskToFocusItem(task, state.areas),
+    activeTaskToFocusItem(task, state.areas, sessionMinutes),
   );
 
   return firstMove ? [firstMove, ...remainingItems] : remainingItems;
@@ -495,24 +524,40 @@ function deriveStaleProject(
 }
 
 /**
- * S6 (#258) FR-012-grounded recovery nudge: surfaces (never applies) a
- * missed block from the prior calendar day. Mirrors `buildCloseVM`'s
- * carry-forward filter — a missed block with no linked `task_id` is skipped,
- * same as there. Deterministic pick: earliest `start_at` among yesterday's
- * qualifying missed blocks. Returns null when yesterday had no missed block
- * with a task, which includes the common case of no prior-day data at all.
+ * Point to yesterday's earliest unfinished block with a task in the active
+ * Review area. A partial session can leave an ordinary block missed or a
+ * Google-backed block scheduled.
  */
 function deriveRecoveryNudge(
   state: WorkflowState,
   now: Date,
+  selectedAreaId: string | null,
 ): RecoveryNudgeVM | null {
-  const yesterday = new Date(now.getTime() - MS_PER_DAY);
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const area = resolveSelectedArea(state.areas, selectedAreaId);
+  if (!area) return null;
+  const decisions = new Map(
+    selectNeedsDecision(state, area.id, now).map((item) => [
+      item.task.id,
+      item,
+    ]),
+  );
+  const isPartial = (block: WorkflowState["calendarBlocks"][number]) =>
+    !!block.task_id &&
+    decisions.get(block.task_id)?.reason === "partial" &&
+    decisions.get(block.task_id)?.session?.calendar_block_id === block.id;
 
   const missedYesterday = state.calendarBlocks
     .filter(
       (block) =>
-        block.status === "missed" &&
+        block.area_id === area.id &&
+        ((block.status === "missed" &&
+          !!block.task_id &&
+          decisions.get(block.task_id)?.block?.id === block.id) ||
+          (block.status === "scheduled" && isPartial(block))) &&
         block.task_id !== null &&
+        state.tasks.some((task) => task.id === block.task_id) &&
         isSameCalendarDay(block.start_at, yesterday),
     )
     .sort(
@@ -520,11 +565,13 @@ function deriveRecoveryNudge(
     );
 
   const first = missedYesterday[0];
-  if (!first || !first.task_id) return null;
+  const task = state.tasks.find((item) => item.id === first?.task_id);
+  if (!first || !task) return null;
 
   return {
-    blockTitle: taskTitle(state, first.task_id),
-    taskId: first.task_id,
+    blockTitle: task.title,
+    taskId: task.id,
+    reason: isPartial(first) ? "partial" : "missed",
   };
 }
 
@@ -728,7 +775,63 @@ export function buildStartVM(
   const blocks = buildTodayBlocks(state, now);
   const waitingOn = buildWaitingOn(state, now);
   const areas = buildAreaHealth(state, now, waitingOn);
-  const firstMove = deriveFirstMove(state, blocks, selectedAreaId);
+  const skipped = options.skippedTaskIds;
+  // The verdict distinguishes Skip from Partial even for an open Google block.
+  const skippedBlocks = new Set(
+    blocks
+      .filter(
+        (block) =>
+          state.executionSessions.find(
+            (row) => row.calendar_block_id === block.id,
+          )?.outcome === "skipped",
+      )
+      .map((block) => block.id),
+  );
+  const skippedBlockTasks = new Set<string>();
+  for (const id of skippedBlocks) {
+    const skippedBlock = findRawBlock(state, id);
+    if (!skippedBlock?.task_id) continue;
+    const replaced = blocks.some((block) => {
+      const raw = findRawBlock(state, block.id);
+      return (
+        raw &&
+        raw.task_id === skippedBlock.task_id &&
+        !skippedBlocks.has(raw.id) &&
+        ["scheduled", "running"].includes(raw.status) &&
+        Date.parse(raw.start_at) > Date.parse(skippedBlock.start_at)
+      );
+    });
+    if (!replaced) skippedBlockTasks.add(skippedBlock.task_id);
+  }
+  const suggestions =
+    skipped?.size || skippedBlockTasks.size
+      ? {
+          ...state,
+          tasks: state.tasks.filter(
+            (task) => !skipped?.has(task.id) && !skippedBlockTasks.has(task.id),
+          ),
+        }
+      : state;
+  const candidateBlocks =
+    skipped?.size || skippedBlocks.size
+      ? blocks.filter(
+          (block) =>
+            !skippedBlocks.has(block.id) &&
+            !skipped?.has(findRawBlock(state, block.id)?.task_id ?? null),
+        )
+      : blocks;
+  const firstMove = deriveFirstMove(
+    suggestions,
+    candidateBlocks,
+    now,
+    options.sessionMinutes,
+    selectedAreaId,
+  );
+  // "Not this" rotates suggestions. It must never empty a nonempty list
+  // when the last alternative is finished or removed.
+  if (!firstMove && skipped?.size) {
+    return buildStartVM(state, { ...options, skippedTaskIds: undefined });
+  }
 
   // #1026: scoped like the triage sheet this count opens, so "N thoughts
   // waiting" and the rows behind "Decide now" can never disagree.
@@ -746,7 +849,13 @@ export function buildStartVM(
     : deriveFreeHoursFromBlocks(state.calendarBlocks, now);
   const focusBudget = computeDailyFocusBudget({ freeHours });
   const focusDegraded = freeHours === null;
-  const allFocusItems = buildFocusItems(state, firstMove, selectedAreaId);
+  const allFocusItems = buildFocusItems(
+    suggestions,
+    firstMove,
+    now,
+    options.sessionMinutes,
+    selectedAreaId,
+  );
   const { focus: focusItems, deferred: deferredItems } = splitByFocusBudget(
     allFocusItems,
     focusBudget,
@@ -755,7 +864,7 @@ export function buildStartVM(
   // S6 (#258): daily-brief synthesis over data earlier slices already built —
   // no new fetch, no new write.
   const staleProject = deriveStaleProject(state, now);
-  const recoveryNudge = deriveRecoveryNudge(state, now);
+  const recoveryNudge = deriveRecoveryNudge(state, now, selectedAreaId);
 
   // D-8 (#483): only meaningful when there is no firstMove — computed
   // unconditionally anyway since it's a cheap pure derivation and callers

@@ -252,7 +252,7 @@ export interface WorkflowContextValue {
   rejectPersonLink: (draftId: string, mentionIndex: number) => void;
   splitTaskDraft: (draftId: string, titles: [string, string]) => void;
   mergeTaskDrafts: (primaryDraftId: string, secondaryDraftId: string) => void;
-  acceptLocalProposal: (proposalId: string) => void;
+  acceptLocalProposal: (proposalId: string) => boolean;
   rejectLocalProposal: (proposalId: string) => void;
   editLocalProposal: (
     proposalId: string,
@@ -267,10 +267,16 @@ export interface WorkflowContextValue {
     proposedEnd: string;
     rationale: string;
   }) => void;
-  planTaskAtHour: (taskId: string, hour: number) => void;
+  planTaskAtHour: (taskId: string, hour: number) => boolean;
   updateTaskFirstTinyStep: (taskId: string, firstTinyStep: string) => void;
   unplanTask: (blockId: string) => void;
-  startTaskSession: (taskId: string) => void;
+  startTaskSession: (
+    taskId: string,
+    identity?: { sessionId: string; startedAtMs: number },
+  ) => boolean;
+  releaseOrphanedSession: (expectedId: string) => boolean;
+  sessionReadComplete: boolean;
+  resolveSessionTaskId: (taskId: string) => string | null;
   /**
    * #572 (state truth, execute/review contract): resolves only once the
    * outcome is persisted (or truthfully falls back to local-only). Local
@@ -483,6 +489,8 @@ export interface GoogleCalendarBridgeResult {
 }
 
 export interface GoogleCalendarWriteRoutePayload {
+  google_event_created?: boolean;
+  google_event_gone?: boolean;
   ok?: boolean;
   error?: string;
   first_write_warning_required?: boolean;

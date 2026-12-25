@@ -41,9 +41,9 @@ import { pinMomentPreference } from "./helpers/momentPreference";
  *
  * ## Clock pinning
  *
- * Blocks are seeded relative to `Date.now()` at seed time so the "now block"
- * classification (`momentsViewModel/shared.ts`: `startMs <= nowMs < endMs`)
- * holds regardless of when the suite runs. No wall-clock literals appear.
+ * Scheduled cases use browser-local noon. Subtracting five minutes from
+ * midnight would put the current block on yesterday's rail. Blockless
+ * cases keep their own clocks, including the expired-peer scenario.
  *
  * That covers WHICH BLOCK is current. It did not cover WHICH MOMENT the home
  * opens on — `heuristicMoment` reads the browser's local hour, so `/` renders
@@ -79,14 +79,17 @@ test.beforeAll(async ({ browser }) => {
 });
 
 interface SeedOptions {
+  ready?: boolean;
   /** Include a scheduled task with a block that is running right now. */
   scheduled: boolean;
   /** Include an unscheduled `active` task (the blockless P0#2 case). */
   blockless: boolean;
 }
 
-function buildSeedState({ scheduled, blockless }: SeedOptions) {
-  const nowMs = Date.now();
+function buildSeedState(
+  { scheduled, blockless, ready }: SeedOptions,
+  nowMs: number,
+) {
   const nowIso = new Date(nowMs).toISOString();
   const daysBefore = (days: number) =>
     new Date(nowMs - days * MS_PER_DAY).toISOString();
@@ -114,7 +117,7 @@ function buildSeedState({ scheduled, blockless }: SeedOptions) {
       estimated_minutes_high: 60,
       due_at: null,
       definition_of_done: null,
-      first_tiny_step: null,
+      first_tiny_step: ready ? "Open the synthetic draft" : null,
       created_at: daysBefore(createdDays),
       updated_at: nowIso,
     };
@@ -227,8 +230,11 @@ async function sessionWrites(page: Page) {
 }
 
 async function openHome(page: Page, options: SeedOptions) {
-  // The blocks above are seeded relative to `Date.now()`, so WHICH block is
-  // "now" is already clock-safe. WHICH MOMENT the home opens on was not:
+  const nowMs = options.scheduled
+    ? await page.evaluate(() => new Date(2026, 11, 24, 12).getTime())
+    : Date.now();
+  if (options.scheduled) await page.clock.install({ time: nowMs });
+  // Pin the home moment independently of the block:
   // `TodayMoments`' `heuristicMoment` reads the browser's local hour, and
   // every spec below starts from `first-move-start`, a Start-moment card.
   // On a UTC CI runner that card is absent from 11:00Z onward (>= 17:00Z ->
@@ -241,7 +247,7 @@ async function openHome(page: Page, options: SeedOptions) {
     ({ key, value }) => {
       window.sessionStorage.setItem(key, JSON.stringify(value));
     },
-    { key: STORAGE_KEY, value: buildSeedState(options) },
+    { key: STORAGE_KEY, value: buildSeedState(options, nowMs) },
   );
   await page.goto("/");
   await expect(page.getByTestId("today-moments")).toBeVisible();
@@ -264,7 +270,175 @@ async function endSessionAs(
   await page.getByTestId("end-session-save").click();
 }
 
+async function showRestoredFlow(page: Page) {
+  const id =
+    (page.viewportSize()?.width ?? 1440) < 640
+      ? "moment-switcher-bottom-nav-flow"
+      : "moment-switcher-flow";
+  await page.getByTestId(id).click();
+  await expect(page.getByTestId("current-block-hero-done")).toBeVisible();
+  await test.info().attach("restored-clock", {
+    body: await page.screenshot(),
+    contentType: "image/png",
+  });
+}
+
 test.describe("#737 C1 card 1 — session truth", () => {
+  test("a late peer ignores an expired clock and leaves its owner able to save", async ({
+    page,
+    context,
+  }) => {
+    const options = { scheduled: false, blockless: true, ready: true };
+    await openHome(page, options);
+    await page.getByTestId("first-move-start").click();
+    await expect(page.getByTestId("current-block-hero-done")).toBeVisible();
+    const clock = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key)!),
+      RUNNING_SESSION_KEY,
+    );
+    expect(clock.session_id).toBeTruthy();
+    const peer = await context.newPage();
+    try {
+      await peer.clock.setFixedTime(
+        new Date(clock.started_at_ms + 13 * 3600000),
+      );
+      await openHome(peer, options);
+      await peer.getByTestId("moment-switcher-flow").click();
+      await expect(peer.getByTestId("flow-moment-empty")).toBeVisible();
+      expect(
+        await peer.evaluate(
+          (key) => JSON.parse(localStorage.getItem(key) ?? "null")?.session_id,
+          RUNNING_SESSION_KEY,
+        ),
+      ).toBe(clock.session_id);
+      expect(await sessionWrites(peer)).toHaveLength(0);
+      await endSessionAs(page, "partial", 9, "Original tab only");
+      await expect(page.getByTestId("end-session-sheet")).toHaveCount(0);
+      await expect.poll(async () => (await sessionWrites(peer)).length).toBe(1);
+      expect((await sessionWrites(peer))[0]).toMatchObject({
+        client_write_id: clock.session_id,
+        payload: { outcome: "partial", actual_minutes: 9 },
+      });
+    } finally {
+      await peer.close();
+    }
+  });
+
+  test("an open tab can save its own clock after twelve hours", async ({
+    page,
+  }) => {
+    await openHome(page, { scheduled: false, blockless: true, ready: true });
+    await page.getByTestId("first-move-start").click();
+    await expect(page.getByTestId("current-block-hero")).toBeVisible();
+    const id = await page.evaluate((key) => {
+      const record = JSON.parse(localStorage.getItem(key)!);
+      record.started_at_ms = Date.now() - 13 * 3600000;
+      localStorage.setItem(key, JSON.stringify(record));
+      return record.session_id;
+    }, RUNNING_SESSION_KEY);
+    await endSessionAs(page, "partial", 9, "Still open");
+    await expect.poll(async () => (await sessionWrites(page)).length).toBe(1);
+    expect((await sessionWrites(page))[0]).toMatchObject({
+      client_write_id: id,
+      payload: { outcome: "partial", actual_minutes: 9 },
+    });
+  });
+
+  test("closing the running tab then choosing Done and Save writes one outcome", async ({
+    page,
+    context,
+  }) => {
+    const options = { scheduled: false, blockless: true, ready: true };
+    await openHome(page, options);
+    await page.getByTestId("first-move-start").click();
+    await expect(page.getByTestId("current-block-hero")).toBeVisible();
+    const identity = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key)!),
+      RUNNING_SESSION_KEY,
+    );
+    await page.close();
+
+    const reopened = await context.newPage();
+    // Restore only the test task; the fresh tab has no optimistic session row.
+    await openHome(reopened, options);
+    await showRestoredFlow(reopened);
+    await endSessionAs(reopened, "completed", 11, "Kept my work");
+    await test.info().attach("after-save", {
+      body: await reopened.screenshot(),
+      contentType: "image/png",
+    });
+    await expect
+      .poll(async () => (await sessionWrites(reopened)).length)
+      .toBe(1);
+    expect((await sessionWrites(reopened))[0]).toMatchObject({
+      client_write_id: identity.session_id,
+      payload: {
+        workflow_task_id: BLOCKLESS_TASK_ID,
+        outcome: "completed",
+        actual_minutes: 11,
+      },
+    });
+    await reopened.close();
+  });
+
+  test("a second tab cannot record another outcome after its peer saves", async ({
+    page,
+    context,
+  }) => {
+    const options = { scheduled: false, blockless: true, ready: true };
+    await openHome(page, options);
+    await page.getByTestId("first-move-start").click();
+    const peer = await context.newPage();
+    await openHome(peer, options);
+    await showRestoredFlow(peer);
+    await peer.getByTestId("current-block-hero-done").click();
+    await expect(peer.getByTestId("end-session-sheet")).toBeVisible();
+    await endSessionAs(page, "partial", 7, "First tab verdict");
+    await expect(peer.getByTestId("end-session-sheet")).toHaveCount(0);
+    await expect.poll(async () => (await sessionWrites(peer)).length).toBe(1);
+    expect((await sessionWrites(peer))[0]!.payload.outcome).toBe("partial");
+    expect(
+      await peer.evaluate(
+        (key) => localStorage.getItem(key),
+        RUNNING_SESSION_KEY,
+      ),
+    ).toBeNull();
+    await peer.close();
+  });
+
+  test("two open end sheets saving together produce one chosen outcome", async ({
+    page,
+    context,
+  }) => {
+    const options = { scheduled: false, blockless: true, ready: true };
+    await openHome(page, options);
+    await page.getByTestId("first-move-start").click();
+    const peer = await context.newPage();
+    await openHome(peer, options);
+    await showRestoredFlow(peer);
+    const saveButtons = await Promise.all(
+      [page, peer].map(async (tab, index) => {
+        await tab.getByTestId("current-block-hero-done").click();
+        await tab
+          .getByTestId(`end-session-outcome-${index ? "skipped" : "partial"}`)
+          .click();
+        await tab.getByTestId("end-session-minutes").fill("7");
+        return tab.getByTestId("end-session-save").elementHandle();
+      }),
+    );
+    await Promise.all(
+      saveButtons.map((button) =>
+        button!.evaluate((el) => (el as HTMLButtonElement).click()),
+      ),
+    );
+    await expect(page.getByTestId("end-session-sheet")).toHaveCount(0);
+    await expect(peer.getByTestId("end-session-sheet")).toHaveCount(0);
+    const writes = await sessionWrites(page);
+    expect(writes).toHaveLength(1);
+    expect(["skipped", "partial"]).toContain(writes[0]!.payload.outcome);
+    await peer.close();
+  });
+
   test("switching moments leaves the session running, and writes no outcome", async ({
     page,
   }) => {

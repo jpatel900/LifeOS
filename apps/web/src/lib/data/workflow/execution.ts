@@ -451,7 +451,7 @@ export interface SyncJournaledExecutionSessionInput {
 export async function syncJournaledExecutionSession(
   client: MinimalSupabaseClient | null,
   input: SyncJournaledExecutionSessionInput,
-): Promise<{ provider: "mock" | "supabase" }> {
+): Promise<{ provider: "mock" | "supabase"; sessionId?: string }> {
   const clientWriteId = input.client_write_id?.trim();
   if (!clientWriteId) {
     throw new Error("A journalled session needs a client write id.");
@@ -465,13 +465,16 @@ export async function syncJournaledExecutionSession(
 
   if (!client) return { provider: "mock" };
 
-  await requireSupabaseUser(client, "Sign in before saving session results.");
+  const user = await requireSupabaseUser(
+    client,
+    "Sign in before saving session results.",
+  );
 
   if (!client.rpc) {
     throw new Error("Supabase RPC support is unavailable.");
   }
 
-  const { error } = await client.rpc("record_execution_session", {
+  const { data, error } = await client.rpc("record_execution_session", {
     p_task_id: input.task_id,
     p_calendar_block_id: input.calendar_block_id,
     p_outcome: input.outcome,
@@ -488,6 +491,20 @@ export async function syncJournaledExecutionSession(
     throw toPersistenceWriteError(error);
   }
 
+  // The existing RPC returns the committed session on insert and replay.
+  // A task/block resemblance is not evidence for this clock.
+  const row = (data as { session?: Record<string, unknown> } | null)?.session;
+  if (
+    row &&
+    typeof row.id === "string" &&
+    row.user_id === user.id &&
+    row.client_write_id === clientWriteId &&
+    row.task_id === input.task_id &&
+    row.calendar_block_id === input.calendar_block_id &&
+    row.outcome === input.outcome &&
+    row.actual_minutes === input.actual_minutes
+  )
+    return { provider: "supabase", sessionId: row.id };
   return { provider: "supabase" };
 }
 

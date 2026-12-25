@@ -60,6 +60,53 @@ afterEach(() => {
 });
 
 describe("PlanSheet — a Google-backed rail block (calendar hunt #2)", () => {
+  it("still offers Cancel for yesterday's open event without placing it on today's rail", () => {
+    const state = seed();
+    const block = state.calendarBlocks.find(
+      (item) => item.status === "scheduled",
+    )!;
+    const task = state.tasks.find((item) => item.id === block.task_id)!;
+    window.sessionStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        ...state,
+        calendarBlocks: state.calendarBlocks.map((item) =>
+          item.id === block.id
+            ? {
+                ...item,
+                google_event_id: "lifeos0123456789abcdef0123456789abcdef",
+              }
+            : item,
+        ),
+      }),
+    );
+    render(
+      <WorkflowProvider>
+        <PlanSheet
+          open
+          onClose={vi.fn()}
+          selectedAreaId={GOLDEN_AREA_ID}
+          blocks={[]}
+          timeDisplay="clock"
+          now={new Date("2026-08-04T09:30:00")}
+        />
+      </WorkflowProvider>,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: `Cancel Google event for ${task.title}`,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("plan-sheet-hour-9")).not.toHaveTextContent(
+      task.title,
+    );
+    expect(
+      screen.queryByRole("button", {
+        name: `Approve Google event for ${task.title}`,
+      }),
+    ).toBeNull();
+  });
+
   it("points to 'Cancel Google event' instead of taking it off the rail", () => {
     window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(seed()));
     const onToast = vi.fn();

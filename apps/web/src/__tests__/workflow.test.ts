@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { MOCK_USER_ID } from "@/lib/mockData";
+import { pinPlanningDay } from "./helpers/pinPlanningDay";
 import {
   acceptProjectDraft,
   acceptDraft,
@@ -29,6 +30,8 @@ import {
 } from "@/lib/workflow";
 
 describe("local mock workflow", () => {
+  pinPlanningDay();
+
   it("parses messy capture text into a schema-validated draft bundle", () => {
     const parsed = mockParseCapture({
       rawText: "Need to follow up with Alex about volunteer event sponsorship.",
@@ -499,7 +502,13 @@ describe("local mock workflow", () => {
     expect(state.taskDrafts[1].status).toBe("rejected");
   });
 
-  it("creates, edits, accepts, and rejects local proposals without external writes", () => {
+  it("creates, edits, accepts, and rejects local proposals without external writes", ({
+    onTestFinished,
+  }) => {
+    vi.setSystemTime(new Date("2026-06-30T13:00:00.000Z"));
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     let state = createInitialWorkflowState();
 
     state = submitCapture(state, {

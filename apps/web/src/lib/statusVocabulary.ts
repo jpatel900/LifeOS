@@ -1,5 +1,8 @@
 import type { DataProvider } from "./data/workflow";
 
+export const FIRST_MOVE_IN_THIS_TAB =
+  "First move set for this tab. Closing the tab can discard your edit.";
+
 export type AiSortingAvailability = "ai_configured" | "ai_unavailable" | "mock";
 
 export type CalendarConnectionState =

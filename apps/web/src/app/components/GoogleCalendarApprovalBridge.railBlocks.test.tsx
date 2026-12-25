@@ -27,6 +27,7 @@ const { approveProposalGoogleWrite, cancelGoogleCalendarBlock } = vi.hoisted(
 
 vi.mock("@/lib/WorkflowContext", () => ({
   useWorkflow: () => ({
+    state: { calendarBlocks: [], tasks: [] },
     approveProposalGoogleWrite,
     cancelGoogleCalendarBlock,
   }),
@@ -78,6 +79,7 @@ describe("GoogleCalendarApprovalBridge — rail blocks (calendar hunt #8)", () =
 
     render(
       <GoogleCalendarApprovalBridge
+        cancelAreaId={null}
         proposals={[]}
         planned={[{ block, task }]}
       />,

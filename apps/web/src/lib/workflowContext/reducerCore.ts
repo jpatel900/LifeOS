@@ -6,6 +6,7 @@
 // pure reducer, persisted/local row merge helpers, and the policy-decision
 // key helpers. None of this closes over WorkflowProvider's hooks/refs, so it
 // is safe to import from anywhere.
+import { executionSessionStatuses } from "../types";
 import {
   Phase2AmbiguityAssessmentResponseSchema,
   Phase2CaptureItemSchema,
@@ -599,14 +600,22 @@ export function mergePersistedSessions(
     return echo !== undefined;
   };
 
+  // Starts are device-only. Even an identical task/block pair can be a
+  // previous attempt. Never alias a live clock to a finished account row.
+  const liveIds = new Set(
+    localRows
+      .filter((row) => row.outcome === "in_progress")
+      .map((row) => row.id),
+  );
   return [
-    ...persistedRows,
+    ...persistedRows.filter((row) => !liveIds.has(row.id)),
     ...localRows.filter(
       (row) =>
-        !persistedIds.has(row.id) &&
-        !isUuid(row.id) &&
-        !twinArrived(row.id) &&
-        !isEchoOfPersisted(row),
+        row.outcome === "in_progress" ||
+        (!persistedIds.has(row.id) &&
+          !isUuid(row.id) &&
+          !twinArrived(row.id) &&
+          !isEchoOfPersisted(row)),
     ),
   ];
 }
@@ -691,15 +700,7 @@ const CALENDAR_BLOCK_STATUSES = new Set([
   "missed",
   "cancelled",
 ]);
-const EXECUTION_SESSION_STATUSES = new Set([
-  "running",
-  "paused",
-  "completed",
-  "missed",
-  "distracted",
-  "stuck",
-  "stopped",
-]);
+const EXECUTION_SESSION_STATUSES = new Set<string>(executionSessionStatuses);
 const EXECUTION_OUTCOMES = new Set([
   // #737 C1 card 1: device-only "no verdict yet" (see Phase2MockExecutionSession).
   "in_progress",
@@ -950,6 +951,20 @@ function normalizeStoredAccountIdAliases(value: unknown): AccountIdAliases {
   return empty;
 }
 
+// The previous reader accepts both outcomes but rejects their new statuses.
+// Only the wire copy uses "stopped". The actual verdict remains in outcome.
+export function serializeTabSnapshot(state: WorkflowState): string {
+  return JSON.stringify({
+    ...state,
+    executionSessions: state.executionSessions.map((row) =>
+      (row.status === "partial" || row.status === "skipped") &&
+      row.outcome === row.status
+        ? { ...row, status: "stopped", trialStatus: row.status }
+        : row,
+    ),
+  });
+}
+
 function normalizeStoredWorkflowState(value: unknown): unknown {
   if (!isRecord(value)) {
     return value;
@@ -957,6 +972,19 @@ function normalizeStoredWorkflowState(value: unknown): unknown {
 
   return {
     ...value,
+    executionSessions: Array.isArray(value.executionSessions)
+      ? value.executionSessions.map((row) => {
+          if (
+            !isRecord(row) ||
+            row.status !== "stopped" ||
+            row.trialStatus !== row.outcome ||
+            (row.outcome !== "partial" && row.outcome !== "skipped")
+          )
+            return row;
+          const { trialStatus, ...rest } = row;
+          return { ...rest, status: trialStatus };
+        })
+      : value.executionSessions,
     projectDrafts: value.projectDrafts ?? [],
     projects: value.projects ?? [],
     wipRefusal: value.wipRefusal ?? null,

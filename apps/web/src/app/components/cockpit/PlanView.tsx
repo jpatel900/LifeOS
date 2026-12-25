@@ -575,6 +575,7 @@ export function PlanView({
             </p>
           </details>
           <GoogleCalendarApprovalBridge
+            cancelAreaId={vm.activeArea.id}
             proposals={vm.proposals}
             planned={vm.planned}
           />

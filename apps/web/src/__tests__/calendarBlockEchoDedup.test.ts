@@ -7,6 +7,9 @@ import {
   proposeLatestActiveTask,
   workflowSeed,
 } from "./helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 /**
  * Issue #324: a locally-created (optimistic) calendar block and its freshly

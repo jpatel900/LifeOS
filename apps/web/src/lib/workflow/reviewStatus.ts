@@ -4,6 +4,7 @@ import type {
   Phase2MockTask,
 } from "@/lib/types";
 import type { WorkflowState } from "./shared";
+import { canStartLate, needsPlacement } from "./planStatus";
 
 /**
  * Final UX Loop C2-S3 — one definition of "this still needs a decision".
@@ -35,7 +36,7 @@ import type { WorkflowState } from "./shared";
  *   `stopped`, `distracted`, `partial`, `skipped`), or
  * - a calendar block the day went past (`missed`), or
  * - a task the user marked `blocked`, or
- * - a `active` (do-today) task, or
+ * - an active task or a scheduled task that needs placing again, or
  * - a `backlog` task.
  *
  * Deduped by task id, first reason wins — so one task that both missed a block
@@ -43,7 +44,7 @@ import type { WorkflowState } from "./shared";
  *
  * ## What it deliberately does NOT cover, and why the label matters
  *
- * A `scheduled` task is open work and is **not** here: it has an hour, so
+ * A scheduled task with a current or future placement already has an hour, so
  * there is nothing to decide about it on a review surface. That is correct,
  * and it is why no surface may head this list with words claiming to cover
  * everything still open (the "carry over" half of FINDING 5). A count that
@@ -76,6 +77,17 @@ const FAILED_SESSION_STATUSES = [
   "skipped",
 ];
 
+// A restored partial verdict can have status "paused". Old abandoned starts
+// have the same outcome with null minutes and are not finished sessions.
+export function isFinishedPartial(
+  session: Phase2MockExecutionSession,
+): boolean {
+  return (
+    session.status === "partial" ||
+    (session.outcome === "partial" && session.actual_minutes != null)
+  );
+}
+
 function dedupeByTask(items: ReviewQueueItem[]): ReviewQueueItem[] {
   const seen = new Set<string>();
   return items.filter((item) => {
@@ -92,18 +104,50 @@ function dedupeByTask(items: ReviewQueueItem[]): ReviewQueueItem[] {
 export function selectNeedsDecision(
   state: WorkflowState,
   areaId: string | null,
+  now = new Date(),
 ): ReviewQueueItem[] {
   if (!areaId) return [];
 
-  const fromSessions = state.executionSessions
+  // Account and device rows can arrive in either order. A live attempt
+  // takes priority, then the most recent timestamp. Keep input order on ties.
+  const latest = new Map<string, Phase2MockExecutionSession>();
+  const when = (row: Phase2MockExecutionSession) =>
+    row.outcome === "in_progress"
+      ? Infinity
+      : Date.parse(row.created_at ?? "") || 0;
+  for (const row of state.executionSessions) {
+    if (!row.task_id) continue;
+    const prior = latest.get(row.task_id);
+    if (!prior || when(row) > when(prior)) latest.set(row.task_id, row);
+  }
+  const midnight = new Date(now);
+  midnight.setHours(0, 0, 0, 0);
+  const placed = new Set(
+    state.calendarBlocks
+      .filter(
+        (block) =>
+          ["scheduled", "running"].includes(block.status) &&
+          Date.parse(block.start_at) >= midnight.getTime(),
+      )
+      .map((block) => block.task_id),
+  );
+  const open = (task: Phase2MockTask) =>
+    task.area_id === areaId &&
+    latest.get(task.id)?.outcome !== "in_progress" &&
+    (task.status === "blocked" ||
+      (task.status === "backlog"
+        ? !placed.has(task.id)
+        : needsPlacement(state, task, now) || canStartLate(state, task, now)));
+  const fromSessions = Array.from(latest.values())
     .filter(
       (session) =>
         session.area_id === areaId &&
-        FAILED_SESSION_STATUSES.includes(session.status),
+        (FAILED_SESSION_STATUSES.includes(session.status) ||
+          isFinishedPartial(session)),
     )
     .map((session) => {
       const task = state.tasks.find((item) => item.id === session.task_id);
-      if (!task) return null;
+      if (!task || !open(task)) return null;
       return {
         task,
         block:
@@ -114,7 +158,7 @@ export function selectNeedsDecision(
         reason:
           session.status === "missed" || session.status === "skipped"
             ? ("missed" as const)
-            : session.status === "partial"
+            : isFinishedPartial(session)
               ? ("partial" as const)
               : ("stuck" as const),
       };
@@ -125,7 +169,14 @@ export function selectNeedsDecision(
     .filter((block) => block.area_id === areaId && block.status === "missed")
     .map((block) => {
       const task = state.tasks.find((item) => item.id === block.task_id);
-      if (!task) return null;
+      if (!task || !open(task)) return null;
+      const newest = latest.get(task.id);
+      if (
+        newest &&
+        newest.calendar_block_id !== block.id &&
+        when(newest) >= Date.parse(block.end_at)
+      )
+        return null;
       return {
         task,
         block,
@@ -139,7 +190,7 @@ export function selectNeedsDecision(
     .filter((item): item is NonNullable<typeof item> => Boolean(item));
 
   const fromBlockedTasks = state.tasks
-    .filter((task) => task.area_id === areaId && task.status === "blocked")
+    .filter((task) => task.status === "blocked" && open(task))
     .map((task) => ({
       task,
       block:
@@ -152,7 +203,10 @@ export function selectNeedsDecision(
     }));
 
   const fromDoToday = state.tasks
-    .filter((task) => task.area_id === areaId && task.status === "active")
+    .filter(
+      (task) =>
+        (task.status === "active" || task.status === "scheduled") && open(task),
+    )
     .map((task) => ({
       task,
       block: null,
@@ -161,7 +215,7 @@ export function selectNeedsDecision(
     }));
 
   const fromBacklog = state.tasks
-    .filter((task) => task.area_id === areaId && task.status === "backlog")
+    .filter((task) => task.status === "backlog" && open(task))
     .map((task) => ({
       task,
       block: null,
@@ -274,7 +328,7 @@ export function hasPlanToCompare(session: Phase2MockExecutionSession): boolean {
  * The headline that heads that list, in words the list can back.
  *
  * Never "carry over": see the module note above — that phrasing claims every
- * still-open item, and a `scheduled` task is still open and not in this list.
+ * still-open item, including tasks that already have an hour today or later.
  *
  * It names its SET, not just its size, and that is load-bearing. The moments
  * Pipeline rail's **Review** node counts a different thing on purpose —

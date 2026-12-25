@@ -22,6 +22,9 @@ import {
   unplanLatestScheduledBlock,
   workflowSeed,
 } from "./helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 const JOURNEY_UNREACHED_STATUSES = {
   captureItems: [

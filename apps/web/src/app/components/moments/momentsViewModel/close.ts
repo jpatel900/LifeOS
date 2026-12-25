@@ -305,7 +305,7 @@ export function buildCloseVM(
   }
 
   const tomorrowFirstMove = (() => {
-    const oldest = oldestActiveTask(state, null);
+    const oldest = oldestActiveTask(state, now, null);
     if (!oldest) return null;
     return {
       title: oldest.title,

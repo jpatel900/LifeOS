@@ -109,6 +109,7 @@ function StatusDot({ state }: { state: ScheduleBlockVM["state"] }) {
 
 const STATE_SR_PREFIX: Partial<Record<ScheduleBlockVM["state"], string>> = {
   done: "Completed: ",
+  past: "Past: ",
   now: "Now: ",
 };
 

@@ -198,6 +198,112 @@ describe("Google Calendar approval bridge", () => {
     expect(screen.getByText(GOOGLE_CALENDAR_UNAVAILABLE_HERE)).toBeDefined();
   });
 
+  it("remembers only an exact Google receipt after reopening the page", async () => {
+    const state = stateWithSyncedProposal();
+    const proposal = state.timeBlockProposals[0]!;
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse(proposal.proposed_start) - 60000);
+    const headers: (string | null)[] = [];
+    stubFetch({
+      "/api/google-calendar/connection": connectedResponse,
+      "/api/google-calendar/create-event": () => {
+        const init = vi.mocked(fetch).mock.calls.at(-1)?.[1];
+        headers.push(new Headers(init?.headers).get("X-LifeOS-Recover-Only"));
+        return jsonResponse(502, {
+          ok: false,
+          google_event_created: true,
+          error: "Synthetic receipt",
+        });
+      },
+    });
+    try {
+      for (const n of [1, 2]) {
+        const mounted = await renderPlanStage(state);
+        const button = await screen.findByRole("button", {
+          name: "Approve Google event for " + TASK_TITLE,
+        });
+        await waitFor(() => expect(button).toBeEnabled());
+        fireEvent.click(button);
+        await screen.findByText("Synthetic receipt");
+        expect(headers).toHaveLength(n);
+        mounted.unmount();
+        clock.mockReturnValue(Date.parse(proposal.proposed_start) + 60000);
+      }
+      expect(headers).toEqual([null, "1"]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each([true, false])(
+    "only releases a confirmed gone receipt before the start (future=%s)",
+    async (future) => {
+      const state = stateWithSyncedProposal();
+      const start = Date.parse(state.timeBlockProposals[0]!.proposed_start);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(start - 60000);
+      const headers: (string | null)[] = [];
+      stubFetch({
+        "/api/google-calendar/connection": connectedResponse,
+        "/api/google-calendar/create-event": () => {
+          const init = vi.mocked(fetch).mock.calls.at(-1)?.[1];
+          headers.push(new Headers(init?.headers).get("X-LifeOS-Recover-Only"));
+          return headers.length === 1
+            ? jsonResponse(502, {
+                ok: false,
+                google_event_created: true,
+                error: "Receipt 1",
+              })
+            : jsonResponse(409, {
+                ok: false,
+                google_event_gone: true,
+                error: "Receipt " + headers.length,
+              });
+        },
+      });
+      try {
+        for (const n of [1, 2, 3]) {
+          if (n === 2 && !future) clock.mockReturnValue(start + 60000);
+          const mounted = await renderPlanStage(state);
+          const approve = await screen.findByRole("button", {
+            name: "Approve Google event for " + TASK_TITLE,
+          });
+          await waitFor(() => expect(approve).toBeEnabled());
+          fireEvent.click(approve);
+          await screen.findByText("Receipt " + n);
+          expect(headers).toHaveLength(n);
+          mounted.unmount();
+        }
+        expect(headers).toEqual([null, "1", future ? null : "1"]);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it("refuses an expired draft without sending a Google event request", async () => {
+    const calls = stubFetch({
+      "/api/google-calendar/connection": connectedResponse,
+    });
+    const state = stateWithSyncedProposal();
+    state.timeBlockProposals[0]!.proposed_start = new Date(
+      Date.now() - 7200000,
+    ).toISOString();
+    state.timeBlockProposals[0]!.proposed_end = new Date(
+      Date.now() - 3600000,
+    ).toISOString();
+    await renderPlanStage(state);
+    const approve = await screen.findByRole("button", {
+      name: `Approve Google event for ${TASK_TITLE}`,
+    });
+    await waitFor(() => expect(approve).toBeEnabled());
+    fireEvent.click(approve);
+    expect(await screen.findByText(/Choose a future time/)).toBeDefined();
+    expect(calls.some((call) => call.url.includes("/create-event"))).toBe(
+      false,
+    );
+  });
+
   it("creates the Google event from an explicit approval and surfaces the cancel control", async () => {
     const calls = stubFetch({
       "/api/google-calendar/connection": connectedResponse,
@@ -362,9 +468,7 @@ describe("Google Calendar approval bridge", () => {
     fireEvent.click(cancelButton);
 
     expect(
-      await screen.findByText(
-        "Google Calendar event cancelled. The task is back in the plannable pool.",
-      ),
+      await screen.findByText("Google Calendar event cancelled."),
     ).toBeDefined();
     expect(
       screen.queryByRole("button", {

@@ -190,8 +190,9 @@ describe("buildStartVM — schedule block mapping", () => {
         makeBlock({
           id: "b-running",
           status: "running",
-          start_at: atTodayHour(20),
-          end_at: atTodayHour(21),
+          // 20:00 UTC is tomorrow in India. Pin the local day on this surface.
+          start_at: new Date(new Date(NOW).setHours(20, 0, 0, 0)).toISOString(),
+          end_at: new Date(new Date(NOW).setHours(21, 0, 0, 0)).toISOString(),
         }),
       ],
     });
@@ -279,14 +280,14 @@ describe("blockTimelineState — D-5 (#483)", () => {
     expect(blockTimelineState(block, NOW)).toBe("now");
   });
 
-  it("treats the end instant as 'upcoming', not 'now' (exclusive upper bound)", () => {
+  it("treats the end instant as past (exclusive upper bound)", () => {
     const block = {
       status: "scheduled" as const,
       start_at: atTodayHour(11),
       end_at: atTodayHour(12),
     };
 
-    expect(blockTimelineState(block, NOW)).toBe("upcoming");
+    expect(blockTimelineState(block, NOW)).toBe("past");
   });
 
   it("returns 'upcoming' before the window starts", () => {
@@ -412,7 +413,7 @@ describe("buildStartVM — firstMove precedence", () => {
       title: "Oldest",
       why: "Oldest active commitment",
       taskId: "t-oldest",
-      estMinutes: 25,
+      estMinutes: 45,
     });
   });
 
@@ -701,11 +702,26 @@ describe("buildFlowVM", () => {
 
   it("surfaces drift with 0 minutes when the latest session is stuck/missed/distracted", () => {
     const state = stateWith({
-      executionSessions: [makeSession({ id: "s1", status: "stuck" })],
+      executionSessions: [
+        makeSession({
+          id: "s1",
+          status: "stuck",
+          created_at: NOW.toISOString(),
+        }),
+      ],
     });
 
     const vm = buildFlowVM(state, { now: NOW });
     expect(vm.drift).toEqual({ minutes: 0, reason: "stuck" });
+  });
+
+  it("drops a stale drift warning at the next local day", () => {
+    const state = stateWith({
+      executionSessions: [
+        makeSession({ id: "s1", status: "stuck", created_at: daysBefore(1) }),
+      ],
+    });
+    expect(buildFlowVM(state, { now: NOW }).drift).toBeNull();
   });
 
   it("has no drift when the latest session is healthy", () => {
@@ -1928,6 +1944,7 @@ describe("buildStartVM — S6 recovery nudge (#258)", () => {
     expect(vm.recoveryNudge).toEqual({
       blockTitle: "Draft the proposal",
       taskId: "t1",
+      reason: "missed",
     });
     // Surfaced only — the task/block status in state is untouched.
     expect(
@@ -1966,6 +1983,37 @@ describe("buildStartVM — S6 recovery nudge (#258)", () => {
     const vm = buildStartVM(state, { now: NOW });
     expect(vm.recoveryNudge?.taskId).toBe("t-earlier");
   });
+
+  it.each(["partial", "paused"] as const)(
+    "reads a partial session after local save or account restore (%s)",
+    (status) => {
+      const state = stateWith({
+        tasks: [makeTask({ id: "t", title: "Proposal" })],
+        calendarBlocks: [
+          makeBlock({
+            id: "b",
+            status: "missed",
+            start_at: daysBefore(1),
+            task_id: "t",
+          }),
+        ],
+        executionSessions: [
+          makeSession({
+            id: "s",
+            calendar_block_id: "b",
+            task_id: "t",
+            status,
+            outcome: "partial",
+            actual_minutes: 5,
+          }),
+        ],
+      });
+      expect(buildStartVM(state, { now: NOW }).recoveryNudge).toMatchObject({
+        taskId: "t",
+        reason: "partial",
+      });
+    },
+  );
 });
 
 // D-2 (design alignment, #483) — start-moment hero: deterministic greeting

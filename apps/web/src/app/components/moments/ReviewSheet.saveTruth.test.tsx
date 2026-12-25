@@ -537,9 +537,7 @@ describe("ReviewSheet account save truth", () => {
         screen.getByTestId(`review-sheet-cancel-google-${TASK_ID}`),
       );
       await waitFor(() =>
-        expect(toast).toHaveBeenCalledWith(
-          "Google Calendar event cancelled. You can put this task off or carry it forward now.",
-        ),
+        expect(toast).toHaveBeenCalledWith("Google Calendar event cancelled."),
       );
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const [, init] = fetchMock.mock.calls[0] as unknown as [
@@ -723,7 +721,7 @@ describe("ReviewSheet account save truth", () => {
     },
   );
 
-  function afterEarlierTriageRefusal(state = workflowSeed()) {
+  function afterEarlierTriageRefusal(state = workflowSeed(), freePlace = true) {
     for (let index = 0; index < 3; index += 1) {
       state = acceptLatestDraft(
         captureWorkflow(state, "Synthetic active task " + index),
@@ -734,8 +732,40 @@ describe("ReviewSheet account save truth", () => {
     );
     expect(state.wipRefusal?.activation_path).toBe("triage_accept_to_today");
     expect(state.wipRefusal?.slot_holders).toHaveLength(3);
+    // Make the refusal stale while retaining the original three-holder receipt.
+    if (freePlace) {
+      const finished = state.wipRefusal!.slot_holders[0]!.task_id;
+      state = {
+        ...state,
+        tasks: state.tasks.map((t) =>
+          t.id === finished ? { ...t, status: "done" as const } : t,
+        ),
+      };
+    }
     return state;
   }
+
+  it("refuses a fourth carry-forward without sending a status transition", async () => {
+    storedTask = accountTask("backlog");
+    const state = afterEarlierTriageRefusal(workflowSeed(), false);
+    window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    mountReview();
+    await waitFor(() =>
+      expect(screen.getByTestId("account-read-settled")).toHaveTextContent(
+        "true",
+      ),
+    );
+    fireEvent.click(
+      screen.getByTestId("review-sheet-carry-forward-" + TASK_ID),
+    );
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        expect.stringContaining("Today is full"),
+      ),
+    );
+    expect(screen.getByTestId("task-status")).toHaveTextContent("backlog");
+    expect(rpc).not.toHaveBeenCalled();
+  });
 
   it("a stale triage refusal does not block a confirmed carry-forward account write", async () => {
     storedTask = accountTask("backlog");

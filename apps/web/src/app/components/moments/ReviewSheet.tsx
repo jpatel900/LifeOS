@@ -100,7 +100,7 @@ const REASON_LABEL: Record<string, string> = {
   backlog: "put off for later",
   stuck: "got stuck",
   missed: "the day went past it",
-  partial: "only partly done",
+  partial: "not finished",
 };
 
 /**
@@ -122,7 +122,7 @@ function reviewSaveMessage(
     case "local-only":
       return `${success} — ${SAVED_ON_THIS_DEVICE_SHORT}`;
     case "refused":
-      return "Your choice was not saved. Check the open-work limit notice.";
+      return "Today is full. Finish or put off one task first.";
     case "unchanged":
       return "Nothing changed. Refresh to check this task.";
     case "refused-google-event":
@@ -135,9 +135,6 @@ function reviewSaveMessage(
       return "Could not save your choice to your account. Try again.";
   }
 }
-
-const GOOGLE_EVENT_CANCELLED_FROM_REVIEW =
-  "Google Calendar event cancelled. You can put this task off or carry it forward now.";
 
 /**
  * The open, LifeOS-created Google Calendar block that makes the account refuse
@@ -329,11 +326,7 @@ export function ReviewSheet({
                               const result = await cancelGoogleCalendarBlock(
                                 googleBlock.id,
                               );
-                              onToast?.(
-                                result.outcome === "cancelled"
-                                  ? GOOGLE_EVENT_CANCELLED_FROM_REVIEW
-                                  : result.message,
-                              );
+                              onToast?.(result.message);
                             } finally {
                               setCancellingBlockId(null);
                             }

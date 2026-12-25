@@ -239,6 +239,9 @@ describe("create-event retry after a partial success (W3-16 #2)", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse(T1_START) - 60_000);
     google = fakeGoogleCalendar();
     vi.stubGlobal("fetch", google.fetchImpl);
     mocks.getGoogleCalendarConfig.mockReturnValue({
@@ -272,7 +275,30 @@ describe("create-event retry after a partial success (W3-16 #2)", () => {
     mocks.recordGoogleCalendarPlacementForAccessToken.mockResolvedValue(
       placementAt(T1_START, T1_END),
     );
+    return () => {
+      clock.mockRestore();
+    };
   });
+
+  it.each(["cancelled", "moved"])(
+    "reports only a confirmed cancellation on recovery (%s)",
+    async (change) => {
+      await firstApprovalWithAccountSaveFailure();
+      if (change === "cancelled") google.cancel();
+      else google.moveTo(T2_START, T2_END);
+      const request = approveRequest();
+      request.headers.set("X-LifeOS-Recover-Only", "1");
+      const response = await POST(request);
+      expect(response.status).toBe(409);
+      expect((await response.json()).google_event_gone === true).toBe(
+        change === "cancelled",
+      );
+      expect(google.requests.map(({ method }) => method)).toEqual([
+        "POST",
+        "GET",
+      ]);
+    },
+  );
 
   it("control: retrying an unchanged event finishes the save with one Google event", async () => {
     await firstApprovalWithAccountSaveFailure();

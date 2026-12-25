@@ -13,6 +13,9 @@ import {
   startLatestScheduledTask,
   workflowSeed,
 } from "./helpers/workflowReachability";
+import { pinPlanningDay } from "@/__tests__/helpers/pinPlanningDay";
+
+pinPlanningDay();
 
 describe("buildTodayCockpitModel", () => {
   it("recommends Capture for an empty workflow seed", () => {

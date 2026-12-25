@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkflowProvider, useWorkflow } from "@/lib/WorkflowContext";
+import { WIP_ENFORCEMENT_LIMIT } from "@/lib/workflow";
 import { STORAGE_KEY } from "@/lib/workflowContext/reducerCore";
 import { buildPipelineCounts } from "./pipelineCounts";
 import {
@@ -12,6 +13,7 @@ import {
   workflowSeed,
 } from "@/__tests__/helpers/workflowReachability";
 import { PlanSheet } from "./PlanSheet";
+import { formatClock } from "./formatTime";
 
 // Account-mode seams for the #984 editor feedback tests only. With no
 // override set, both pass straight through to the real modules, and the
@@ -76,6 +78,7 @@ vi.mock("@/lib/workflowContext/persistenceSync", async (importOriginal) => {
  */
 
 const AREA = GOLDEN_AREA_ID;
+const PLAN_MORNING = new Date("2026-08-03T09:30:00");
 
 /**
  * One do-today task with NO first move (the FINDING 1 state) and one task put
@@ -133,8 +136,9 @@ function StateProbe() {
 function renderSheet(
   open = true,
   options: { onToast?: (message: string) => void } = {},
+  seed = SEED,
 ) {
-  window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(SEED));
+  window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
   return render(
     <WorkflowProvider>
       <StateProbe />
@@ -144,7 +148,7 @@ function renderSheet(
         selectedAreaId={AREA}
         blocks={[]}
         timeDisplay="clock"
-        now={new Date("2026-08-03T09:30:00")}
+        now={PLAN_MORNING}
         onToast={options.onToast}
       />
     </WorkflowProvider>,
@@ -168,12 +172,14 @@ function saveFirstMove() {
 
 describe("PlanSheet — the ported Plan surface", () => {
   beforeEach(() => {
+    vi.setSystemTime(PLAN_MORNING);
     window.sessionStorage.clear();
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "");
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "");
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     window.sessionStorage.clear();
@@ -249,6 +255,35 @@ describe("PlanSheet — the ported Plan surface", () => {
   });
 
   describe("place -> visible on the rail -> take off -> gone", () => {
+    it("explains a refused rail tap without claiming a placement", async () => {
+      // Another area's tasks occupy every slot after an account refresh.
+      const full = Array.from(
+        { length: WIP_ENFORCEMENT_LIMIT },
+        (_, index) => ({
+          ...TODAY_TASK,
+          id: `task-${900 + index}`,
+          area_id: "area-volunteer",
+          title: `Volunteer shift ${index + 1}`,
+        }),
+      );
+      const onToast = vi.fn();
+      renderSheet(
+        true,
+        { onToast },
+        { ...SEED, tasks: [...full, ...SEED.tasks] },
+      );
+      saveFirstMove();
+      const hour = screen.getByTestId("plan-sheet-hour-10");
+      await waitFor(() => expect(hour).toHaveTextContent("Tap to put"));
+      fireEvent.click(hour);
+      expect(onToast).toHaveBeenLastCalledWith(
+        "Couldn’t place this task. Check Today and try again.",
+      );
+      expect(onToast).not.toHaveBeenCalledWith("Put on the rail");
+      expect(probe("probe-open-blocks")).toBe(0);
+      expect(hour).toHaveTextContent("Tap to put");
+    });
+
     it("places the task on the tapped hour", async () => {
       renderSheet();
       saveFirstMove();
@@ -304,17 +339,48 @@ describe("PlanSheet — the ported Plan surface", () => {
       fireEvent.click(screen.getByTestId("plan-sheet-draft-block"));
       await waitFor(() => expect(probe("probe-proposals")).toBe(1));
 
-      const accept = screen
-        .getByTestId("plan-sheet-proposals")
-        .querySelector<HTMLButtonElement>(
-          '[data-testid^="plan-sheet-proposal-accept-"]',
-        );
-      expect(accept).not.toBeNull();
-      fireEvent.click(accept!);
+      // One task row owns the draft actions. The rail's separate instruction
+      // may name the task, but there must not be a second list row for it.
+      const list = screen.getByTestId("plan-sheet-to-place");
+      const task = screen.getByTestId(`plan-sheet-task-${TODAY_TASK.id}`);
+      const accept = screen.getByTestId(/^plan-sheet-proposal-accept-/);
+      expect(
+        screen.getByTestId(/^plan-sheet-proposal-when-/),
+      ).toHaveTextContent(formatClock(PLAN_MORNING.toISOString()));
+      // A task contains its own nested list of proposal actions.
+      expect(Array.from(list.children)).toEqual([task.closest("li")]);
+      expect(
+        list.querySelectorAll('[data-testid^="plan-sheet-proposal-accept-"]'),
+      ).toHaveLength(1);
+      expect(task.closest("li")).toContainElement(accept);
+      expect(
+        screen
+          .getAllByText(TODAY_TASK.title)
+          .filter((title) => title.closest("li")),
+      ).toHaveLength(1);
+      fireEvent.click(accept);
 
       await waitFor(() => expect(probe("probe-open-blocks")).toBe(1));
       expect(probe("probe-scheduled-tasks")).toBe(1);
       expect(probe("probe-proposals")).toBe(0);
+    });
+
+    it("explains an expired draft even when the sheet was left open", async () => {
+      const onToast = vi.fn();
+      renderSheet(true, { onToast });
+      saveFirstMove();
+      await waitFor(() =>
+        expect(screen.getByTestId("plan-sheet-draft-block")).toBeEnabled(),
+      );
+      fireEvent.click(screen.getByTestId("plan-sheet-draft-block"));
+      vi.setSystemTime(new Date("2026-08-04T08:00:00"));
+      fireEvent.click(screen.getByTestId(/^plan-sheet-proposal-accept-/));
+      expect(onToast).toHaveBeenLastCalledWith(
+        "That time has passed. Pick an open hour instead.",
+      );
+      expect(onToast).not.toHaveBeenCalledWith("Put on the rail");
+      expect(probe("probe-open-blocks")).toBe(0);
+      expect(probe("probe-proposals")).toBe(1);
     });
 
     it("moves a draft 30 minutes later", async () => {
@@ -601,7 +667,7 @@ describe("PlanSheet — the ported Plan surface", () => {
             selectedAreaId={AREA}
             blocks={[]}
             timeDisplay="clock"
-            now={new Date("2026-08-03T09:30:00")}
+            now={PLAN_MORNING}
             onToast={onToast}
           />
         </WorkflowProvider>,
@@ -649,7 +715,7 @@ describe("PlanSheet — the ported Plan surface", () => {
             selectedAreaId={AREA}
             blocks={[]}
             timeDisplay="clock"
-            now={new Date("2026-08-03T09:30:00")}
+            now={PLAN_MORNING}
             onToast={onToast}
           />
         </WorkflowProvider>,
@@ -779,10 +845,7 @@ describe("PlanSheet — the ported Plan surface", () => {
   // `lib/workflow/planStatus.test.ts`'s fixture, so both guards describe one
   // state rather than two lookalikes.
   it("never lists a task the Plan badge has already stopped counting", async () => {
-    // `planLatestActiveTask` stamps the block from the real clock, so "today"
-    // has to be the real today or the same-calendar-day test would compare a
-    // block on one date against a `now` on another.
-    const today = new Date();
+    const today = PLAN_MORNING;
     let state = workflowSeed();
     state = captureWorkflow(state, "One thing, counted once.");
     state = acceptLatestDraft(state);

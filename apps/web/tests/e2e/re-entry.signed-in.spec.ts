@@ -297,7 +297,7 @@ test(`${SIGNED_IN_TAG} resume a device return, refuse at capacity, then retry su
     "Today is full",
   );
   await expect(page.getByTestId("today-moments-toast")).not.toContainText(
-    "first move queued",
+    "First move set for this tab",
   );
   expect(
     (await records(account, instanceId)).filter(

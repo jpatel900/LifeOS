@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { morningTimeZone } from "./helpers/planClock";
 import { stubParseCaptureRoute } from "./helpers/mockParseCapture";
 import { pinMomentPreference } from "./helpers/momentPreference";
 import {
@@ -418,126 +419,137 @@ test.describe("C2-S3 — the ported Review surface, signed in", () => {
     );
   });
 
-  test(`${SIGNED_IN_TAG} policy proposals: earned by three rejections, decided on the review surface`, async ({
-    page,
-  }) => {
-    test.setTimeout(240_000);
-    const account = await openSignedInToday(page, SEEDED_USERS.a);
-    await seedDoTodayTask(page, "Ported review: the policy pattern");
-
-    // `scanOverridePatterns` proposes when 3 of the last 5 decisions on one
-    // (policy, area) were overrides. Rejecting a proposal writes
-    // `override_type: "rejected"` on `planning.default_time_block` — the app's
-    // own path, so nothing here is hand-written.
-    //
-    // Two semantics govern the loop below, and the first cut of this spec
-    // respected neither:
-    //
-    //  1. Sorting a capture to "Do today" ALREADY mints a pending proposal
-    //     (triage draft-accept). So the plan surface opens with one proposal
-    //     on it, and a bare `toHaveCount(1)` after a draft tap is asserting an
-    //     environment, not a claim — the trap `plan-port-truth.spec.ts` on
-    //     main documents at length.
-    //  2. `rejectTimeBlockProposal` UPDATEs `time_block_proposals` BY ID and
-    //     only records the override once that update succeeds
-    //     (`lib/data/workflow/calendar.ts`). Rejecting a card that is still
-    //     carrying an optimistic client id updates zero rows and records
-    //     nothing, while the card still leaves the screen. Measured on this
-    //     branch: three reject taps, three proposals in Postgres, two of them
-    //     still `proposed`, and exactly ONE override_records row.
-    //
-    // So each pass rejects a proposal THE ACCOUNT HOLDS, addressed by its own
-    // id, and does not move on until that rejection is in the account.
-    const rejectedOverrides = async (): Promise<number> =>
-      (
-        await account.rows<{ override_type: string }>(
-          "override_records?select=override_type&policy_identifier=eq.planning.default_time_block",
-        )
-      ).filter((row) => row.override_type === "rejected").length;
-
-    const pendingProposalIds = async (): Promise<string[]> =>
-      (
-        await account.rows<{ id: string; status: string }>(
-          "time_block_proposals?select=id,status",
-        )
-      )
-        .filter((row) => row.status === "proposed")
-        .map((row) => row.id);
-
-    await page.getByTestId("pipeline-overview-stage-plan").click();
-    await expect(page.getByTestId("plan-sheet")).toBeVisible({
-      timeout: 20_000,
+  // This journey drafts blocks, and Plan offers no hour that has ended.
+  // Keep real token time and move only the local clock to the morning.
+  test.describe("with open hours left today", () => {
+    test.use({
+      timezoneId: async ({}, use) => {
+        await use(morningTimeZone(new Date()));
+      },
     });
 
-    for (let pass = 1; pass <= 3; pass += 1) {
-      if ((await pendingProposalIds()).length === 0) {
-        await expect(page.getByTestId("plan-sheet-draft-block")).toBeEnabled({
-          timeout: 20_000,
-        });
-        await page.getByTestId("plan-sheet-draft-block").click();
+    test(`${SIGNED_IN_TAG} policy proposals: earned by three rejections, decided on the review surface`, async ({
+      page,
+    }) => {
+      test.setTimeout(240_000);
+      const account = await openSignedInToday(page, SEEDED_USERS.a);
+      await seedDoTodayTask(page, "Ported review: the policy pattern");
+
+      // `scanOverridePatterns` proposes when 3 of the last 5 decisions on one
+      // (policy, area) were overrides. Rejecting a proposal writes
+      // `override_type: "rejected"` on `planning.default_time_block` — the app's
+      // own path, so nothing here is hand-written.
+      //
+      // Two semantics govern the loop below, and the first cut of this spec
+      // respected neither:
+      //
+      //  1. Sorting a capture to "Do today" ALREADY mints a pending proposal
+      //     (triage draft-accept). So the plan surface opens with one proposal
+      //     on it, and a bare `toHaveCount(1)` after a draft tap is asserting an
+      //     environment, not a claim — the trap `plan-port-truth.spec.ts` on
+      //     main documents at length.
+      //  2. `rejectTimeBlockProposal` UPDATEs `time_block_proposals` BY ID and
+      //     only records the override once that update succeeds
+      //     (`lib/data/workflow/calendar.ts`). Rejecting a card that is still
+      //     carrying an optimistic client id updates zero rows and records
+      //     nothing, while the card still leaves the screen. Measured on this
+      //     branch: three reject taps, three proposals in Postgres, two of them
+      //     still `proposed`, and exactly ONE override_records row.
+      //
+      // So each pass rejects a proposal THE ACCOUNT HOLDS, addressed by its own
+      // id, and does not move on until that rejection is in the account.
+      const rejectedOverrides = async (): Promise<number> =>
+        (
+          await account.rows<{ override_type: string }>(
+            "override_records?select=override_type&policy_identifier=eq.planning.default_time_block",
+          )
+        ).filter((row) => row.override_type === "rejected").length;
+
+      const pendingProposalIds = async (): Promise<string[]> =>
+        (
+          await account.rows<{ id: string; status: string }>(
+            "time_block_proposals?select=id,status",
+          )
+        )
+          .filter((row) => row.status === "proposed")
+          .map((row) => row.id);
+
+      await page.getByTestId("pipeline-overview-stage-plan").click();
+      await expect(page.getByTestId("plan-sheet")).toBeVisible({
+        timeout: 20_000,
+      });
+
+      for (let pass = 1; pass <= 3; pass += 1) {
+        if ((await pendingProposalIds()).length === 0) {
+          await expect(page.getByTestId("plan-sheet-draft-block")).toBeEnabled({
+            timeout: 20_000,
+          });
+          await page.getByTestId("plan-sheet-draft-block").click();
+          await expect
+            .poll(async () => (await pendingProposalIds()).length, {
+              timeout: 30_000,
+            })
+            .toBeGreaterThan(0);
+        }
+
+        const [target] = await pendingProposalIds();
+        const reject = page.getByTestId(`plan-sheet-proposal-reject-${target}`);
+        await expect(reject).toBeVisible({ timeout: 30_000 });
+        await reject.click();
+
+        // The account, not the screen, decides that this pass happened.
         await expect
-          .poll(async () => (await pendingProposalIds()).length, {
-            timeout: 30_000,
-          })
-          .toBeGreaterThan(0);
+          .poll(rejectedOverrides, { timeout: 30_000 })
+          .toBeGreaterThanOrEqual(pass);
       }
 
-      const [target] = await pendingProposalIds();
-      const reject = page.getByTestId(`plan-sheet-proposal-reject-${target}`);
-      await expect(reject).toBeVisible({ timeout: 30_000 });
-      await reject.click();
-
-      // The account, not the screen, decides that this pass happened.
       await expect
         .poll(rejectedOverrides, { timeout: 30_000 })
-        .toBeGreaterThanOrEqual(pass);
-    }
+        .toBeGreaterThanOrEqual(3);
 
-    await expect
-      .poll(rejectedOverrides, { timeout: 30_000 })
-      .toBeGreaterThanOrEqual(3);
+      // `override_records` load once at mount, so the proposal appears after a
+      // fresh document load — the same way the legacy screen surfaced it.
+      //
+      // The Plan sheet is closed FIRST, and the reload is a fresh `/`. Target
+      // Card 2 is working here: the sheet is in the URL, so reloading the
+      // current URL brings the Plan sheet straight back up, and its dialog then
+      // sits over the pipeline strip and swallows the tap on Review.
+      await page.getByTestId("moment-sheet-close").click();
+      await expect(page.getByTestId("moment-sheet")).toHaveCount(0, {
+        timeout: 20_000,
+      });
+      await gotoWithAccountSync(page, "/");
+      await expect(page.getByTestId("today-moments")).toBeVisible({
+        timeout: 30_000,
+      });
+      await openReviewSheet(page);
 
-    // `override_records` load once at mount, so the proposal appears after a
-    // fresh document load — the same way the legacy screen surfaced it.
-    //
-    // The Plan sheet is closed FIRST, and the reload is a fresh `/`. Target
-    // Card 2 is working here: the sheet is in the URL, so reloading the
-    // current URL brings the Plan sheet straight back up, and its dialog then
-    // sits over the pipeline strip and swallows the tap on Review.
-    await page.getByTestId("moment-sheet-close").click();
-    await expect(page.getByTestId("moment-sheet")).toHaveCount(0, {
-      timeout: 20_000,
+      const proposal = page.getByTestId(
+        "review-sheet-policy-planning.default_time_block",
+      );
+      await expect(proposal).toBeVisible({ timeout: 30_000 });
+
+      await page
+        .getByTestId("review-sheet-policy-approve-planning.default_time_block")
+        .click();
+
+      // Approving RECORDS the decision. Nothing changes automatically, and the
+      // proposal leaves the surface.
+      await expect(proposal).toHaveCount(0, { timeout: 20_000 });
+      await expect
+        .poll(
+          async () =>
+            (
+              await account.rows(
+                "suggestion_records?select=id&policy_identifier=eq.planning.default_time_block",
+              )
+            ).length,
+          { timeout: 30_000 },
+        )
+        .toBeGreaterThan(0);
     });
-    await gotoWithAccountSync(page, "/");
-    await expect(page.getByTestId("today-moments")).toBeVisible({
-      timeout: 30_000,
-    });
-    await openReviewSheet(page);
-
-    const proposal = page.getByTestId(
-      "review-sheet-policy-planning.default_time_block",
-    );
-    await expect(proposal).toBeVisible({ timeout: 30_000 });
-
-    await page
-      .getByTestId("review-sheet-policy-approve-planning.default_time_block")
-      .click();
-
-    // Approving RECORDS the decision. Nothing changes automatically, and the
-    // proposal leaves the surface.
-    await expect(proposal).toHaveCount(0, { timeout: 20_000 });
-    await expect
-      .poll(
-        async () =>
-          (
-            await account.rows(
-              "suggestion_records?select=id&policy_identifier=eq.planning.default_time_block",
-            )
-          ).length,
-        { timeout: 30_000 },
-      )
-      .toBeGreaterThan(0);
   });
+
   for (const choice of [
     {
       action: "defer",

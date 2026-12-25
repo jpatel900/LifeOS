@@ -335,6 +335,19 @@ export async function enqueuePendingWrite<
       throw new PendingWriteOwnershipError();
     }
 
+    // Two tabs may finish the same restored clock. Never replace the
+    // verdict already being delivered. The read and decision share a
+    // readwrite transaction, including when both tabs save at once.
+    if (existing && input.entity === "execution_session") {
+      await transactionDone(transaction);
+      if (
+        existing.entity !== input.entity ||
+        existing.owner_user_id !== ownerStamp
+      )
+        throw new PendingWriteOwnershipError();
+      return existing;
+    }
+
     // Same-owner retries retain ownership. Unowned entries keep their
     // existing signed-out handoff policy.
     const owner = existing ? existing.owner_user_id : ownerStamp;
