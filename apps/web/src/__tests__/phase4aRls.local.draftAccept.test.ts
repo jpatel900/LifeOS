@@ -91,6 +91,102 @@ async function capture(client: SupabaseClient, status = "parsed") {
 }
 
 local("atomic draft acceptance — real local PostgreSQL", () => {
+  it.each(["atomic", "repaired", "direct"])(
+    "S2: a replay after real placement never creates a second proposal (%s)",
+    async (path) => {
+      const client = await signIn("a");
+      const key = randomUUID();
+      const input = args(key);
+      const first = await client.rpc("accept_task_draft", {
+        ...input,
+        p_proposal: path === "atomic" ? input.p_proposal : null,
+      });
+      expect(first.error).toBeNull();
+      const taskId = first.data.task.id;
+      try {
+        let proposalId: string | null = null;
+        if (path === "atomic") {
+          expect(first.data.task.created_at).toBeTruthy();
+          expect(first.data.proposal.created_at).toBe(
+            first.data.task.created_at,
+          );
+          proposalId = first.data.proposal.id;
+        } else {
+          expect(first.data.proposal).toBeNull();
+          if (path === "repaired") {
+            // The older client saved only the task. Its missing proposal
+            // arrives in a different transaction via acceptance replay.
+            const repair = await client.rpc("accept_task_draft", input);
+            expect(repair.error).toBeNull();
+            expect(repair.data.deduplicated).toBe(true);
+            expect(repair.data.proposal.status).toBe("proposed");
+            proposalId = repair.data.proposal.id;
+          }
+        }
+
+        const placementKey = randomUUID();
+        const placed = await client.rpc("place_time_block", {
+          p_task_id: taskId,
+          p_proposal_id: proposalId,
+          p_proposed_start: input.p_proposal.proposed_start,
+          p_proposed_end: input.p_proposal.proposed_end,
+          p_rationale: input.p_proposal.rationale,
+          p_client_write_id: placementKey,
+        });
+        expect(placed.error).toBeNull();
+        expect(placed.data.proposal).toMatchObject({
+          status: "accepted",
+          client_write_id: placementKey,
+        });
+        if (proposalId) expect(placed.data.proposal.id).toBe(proposalId);
+        expect(placed.data.block.proposal_id).toBe(placed.data.proposal.id);
+        if (path === "atomic") {
+          expect(placed.data.proposal.created_at).toBe(
+            first.data.task.created_at,
+          );
+        } else {
+          expect(placed.data.proposal.created_at).not.toBe(
+            first.data.task.created_at,
+          );
+        }
+
+        const replay = await client.rpc("accept_task_draft", input);
+        expect(replay.error).toBeNull();
+        expect(replay.data).toMatchObject({
+          deduplicated: true,
+          task: { id: taskId, status: "scheduled" },
+        });
+        const rows = await client
+          .from("time_block_proposals")
+          .select("id,status")
+          .eq("task_id", taskId);
+        expect(rows.error).toBeNull();
+        expect
+          .soft(rows.data)
+          .toEqual([{ id: placed.data.proposal.id, status: "accepted" }]);
+        if (path === "atomic") {
+          expect(replay.data.proposal).toMatchObject({
+            id: proposalId,
+            status: "accepted",
+          });
+        } else {
+          // A later proposal is not proof of the original draft's identity.
+          expect(replay.data.proposal).toBeNull();
+        }
+      } finally {
+        // Placement replaces the proposal key. Delete only the fixture's children.
+        for (const table of ["calendar_blocks", "time_block_proposals"]) {
+          const { error } = await client
+            .from(table)
+            .delete()
+            .eq("task_id", taskId);
+          if (error) throw error;
+        }
+        await clean(client, key);
+      }
+    },
+  );
+
   it("rolls back people and task when a later proposal insert fails", async () => {
     const client = await signIn("a");
     const key = randomUUID();
