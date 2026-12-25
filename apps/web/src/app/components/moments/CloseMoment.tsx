@@ -376,7 +376,7 @@ export function CloseMoment({
                 className="grid gap-2 rounded-md border border-border/50 p-3"
                 data-testid={`close-moment-rollup-${draft.areaId}`}
               >
-                <div className="flex items-baseline justify-between gap-2">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
                   <span className="flex min-w-0 flex-wrap items-center gap-2">
                     <span className="text-sm font-medium">
                       {draft.areaLabel}
@@ -492,7 +492,7 @@ export function CloseMoment({
                   className="grid gap-2 rounded-md border border-border/50 p-3"
                   data-testid={`close-moment-monthly-rollup-${draft.areaId}`}
                 >
-                  <div className="flex items-baseline justify-between gap-2">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <span className="flex min-w-0 flex-wrap items-center gap-2">
                       <span className="text-sm font-medium">
                         {draft.areaLabel}

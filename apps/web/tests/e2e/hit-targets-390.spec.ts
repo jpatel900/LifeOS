@@ -482,6 +482,9 @@ test.describe("long unbroken text on a phone", () => {
       expect(pill.width).toBeGreaterThan(width / 2);
       expect(pill.x).toBeGreaterThanOrEqual(0);
       expect(pill.x + pill.width).toBeLessThanOrEqual(width);
+      // The pill takes taps, so it must not lie over the bottom tabs.
+      const tabs = (await page.getByTestId("bottom-navigator").boundingBox())!;
+      expect(pill.y + pill.height).toBeLessThanOrEqual(tabs.y);
     });
   }
 });
