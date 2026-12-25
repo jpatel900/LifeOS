@@ -200,7 +200,7 @@ describe("Google Calendar settings panel", () => {
   // #743: the owner used to see only "connecting failed safely" with no way
   // to tell WHY. These assert the glance line reads the real reason and the
   // details disclosure carries the sanitized code/description underneath.
-  it("allows clearing a legacy error row and retrying without claiming a connection", async () => {
+  it("keeps Disconnect available on a legacy error row after failed Connect and failed Disconnect", async () => {
     mocks.getSession.mockResolvedValue({
       data: { session: { access_token: "token" } },
       error: null,
@@ -227,6 +227,12 @@ describe("Google Calendar settings panel", () => {
       )
       .mockResolvedValueOnce(
         Response.json(
+          { ok: false, error: "Google Calendar connection could not start." },
+          { status: 500 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
           { ok: false, error: "Google Calendar could not be disconnected." },
           { status: 500 },
         ),
@@ -238,6 +244,11 @@ describe("Google Calendar settings panel", () => {
     const button = await screen.findByRole("button", {
       name: "Disconnect Google Calendar",
     });
+    expect(button.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Connect Google Calendar" }),
+    );
+    await screen.findByText(/LifeOS couldn't start connecting Google Calendar/);
     expect(button.hasAttribute("disabled")).toBe(false);
     fireEvent.click(button);
     await screen.findByText(/Google Calendar disconnect failed/);
