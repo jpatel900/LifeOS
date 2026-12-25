@@ -497,6 +497,8 @@ export interface GoogleCalendarWriteRoutePayload {
   google_event_id?: string;
   block?: { id?: string };
   event_already_gone?: boolean;
+  event_not_found?: boolean;
+  message?: string;
 }
 
 export interface WorkflowSyncStatus {

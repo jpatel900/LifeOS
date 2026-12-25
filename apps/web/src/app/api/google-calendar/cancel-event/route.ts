@@ -98,14 +98,23 @@ function mapCancelEventFailure(error: unknown) {
   };
 }
 
-function cancellationFollowUpFailure(eventAlreadyGone: boolean) {
+const eventNotFoundMessage =
+  "LifeOS couldn't find this event on the connected calendar. If you made it with another Google account, delete it there.";
+
+function cancellationFollowUpFailure(
+  eventAlreadyGone: boolean,
+  eventNotFound: boolean,
+) {
   return NextResponse.json(
     {
       ok: false,
-      event_deleted: true,
+      event_deleted: !eventNotFound,
       event_already_gone: eventAlreadyGone,
-      error:
-        "The event is gone from Google Calendar, but LifeOS could not confirm saving the cancellation here. Retry to finish.",
+      event_not_found: eventNotFound,
+      error: eventNotFound
+        ? eventNotFoundMessage +
+          " LifeOS could not confirm saving the cancellation here. Retry to finish."
+        : "The event is gone from Google Calendar, but LifeOS could not confirm saving the cancellation here. Retry to finish.",
     },
     { status: 502 },
   );
@@ -136,8 +145,9 @@ export async function POST(request: Request) {
   }
 
   let auditEventId: string | null = null;
-  let confirmedAbsent = false;
+  let remoteResultKnown = false;
   let eventAlreadyGone = false;
+  let eventNotFound = false;
 
   try {
     const { user } = await requireSupabaseServerUser(accessToken);
@@ -210,8 +220,10 @@ export async function POST(request: Request) {
       supabaseAccessToken: accessToken,
     });
 
-    eventAlreadyGone = !eventRead.exists || eventRead.status === "cancelled";
-    confirmedAbsent = eventAlreadyGone;
+    eventNotFound = eventRead.notFound === true;
+    eventAlreadyGone =
+      !eventNotFound && (!eventRead.exists || eventRead.status === "cancelled");
+    remoteResultKnown = eventAlreadyGone || eventNotFound;
 
     const auditEvent = await createPendingExternalWriteEventForAccessToken(
       accessToken,
@@ -274,18 +286,23 @@ export async function POST(request: Request) {
           supabaseAccessToken: accessToken,
         });
         eventAlreadyGone = deleteResult.status === "already_gone";
-        confirmedAbsent = true;
+        eventNotFound = deleteResult.status === "not_found";
+        remoteResultKnown = true;
       }
     }
 
-    // From here the event is confirmed absent. Local or audit follow-up cannot
-    // turn that observed remote outcome into a failed-delete report.
+    // Release the block even on 404. The original Google account might still
+    // have the event, so keep that uncertainty through local and audit failures.
+    const outcome = {
+      event_deleted: !eventNotFound,
+      event_already_gone: eventAlreadyGone,
+      event_not_found: eventNotFound,
+    };
     const remoteResult = {
       calendar_block_id: block.id,
-      event_deleted: true,
-      event_already_gone: eventAlreadyGone,
+      ...outcome,
       google_event_etag: eventRead.googleEventEtag,
-      google_event_status: eventRead.status,
+      google_event_status: eventNotFound ? "not_found" : eventRead.status,
       provenance_marker_matched: eventRead.exists ? true : null,
     };
     let cancelledBlock;
@@ -307,7 +324,7 @@ export async function POST(request: Request) {
           },
         },
       ).catch(() => null);
-      return cancellationFollowUpFailure(eventAlreadyGone);
+      return cancellationFollowUpFailure(eventAlreadyGone, eventNotFound);
     }
     const audit = await updateExternalWriteEventResultForAccessToken(
       accessToken,
@@ -323,13 +340,13 @@ export async function POST(request: Request) {
       ok: true,
       audit,
       block: cancelledBlock,
-      event_deleted: true,
-      event_already_gone: eventAlreadyGone,
+      ...outcome,
+      ...(eventNotFound ? { message: eventNotFoundMessage } : {}),
     });
   } catch (error) {
-    if (confirmedAbsent) {
+    if (remoteResultKnown) {
       logGoogleCalendarRouteFailure("google-calendar/cancel-event", error);
-      return cancellationFollowUpFailure(eventAlreadyGone);
+      return cancellationFollowUpFailure(eventAlreadyGone, eventNotFound);
     }
     const failure = mapCancelEventFailure(error);
 

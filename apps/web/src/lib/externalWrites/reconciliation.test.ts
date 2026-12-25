@@ -57,6 +57,12 @@ const proposal = {
   status: "accepted",
   created_at: "2026-05-10T15:00:00.000Z",
 };
+const connection = {
+  id: "550e8400-e29b-41d4-a716-446655440801",
+  calendar_id: "primary",
+  connected_at: "2026-05-09T00:00:00.000Z",
+  status: "connected",
+};
 const auditRow = {
   id: "550e8400-e29b-41d4-a716-446655440701",
   user_id: user.id,
@@ -65,7 +71,12 @@ const auditRow = {
   operation: "calendar.events.insert",
   target_type: "time_block_proposal",
   target_id: proposal.id,
-  request_summary_json: { proposal_id: proposal.id },
+  request_summary_json: {
+    proposal_id: proposal.id,
+    claim_connection_id: connection.id,
+    claim_connected_at: "2026-05-09T00:00:00+00:00",
+    calendar_id: connection.calendar_id,
+  },
   result_summary_json: {},
   result_status: "pending",
   error_message: null,
@@ -89,7 +100,7 @@ describe("external write reconciliation", () => {
     vi.clearAllMocks();
     mocks.requireSupabaseServerUser.mockResolvedValue({ user });
     mocks.getGoogleCalendarStoredConnectionForAccessToken.mockResolvedValue({
-      connection: { calendar_id: "primary", status: "connected" },
+      connection,
     });
     mocks.getTimeBlockProposalForAccessToken.mockResolvedValue(proposal);
     mocks.getCalendarBlockForProposalForAccessToken.mockResolvedValue(null);
@@ -102,6 +113,48 @@ describe("external write reconciliation", () => {
       task: null,
     });
   });
+
+  it.each([
+    { claim_connection_id: "another-connection" },
+    { claim_connected_at: "2026-05-08T00:00:00Z" },
+    { calendar_id: "another-calendar" },
+    { claim_connection_id: null, claim_connected_at: null },
+  ])(
+    "leaves the insert pending if the original calendar cannot be verified (%o)",
+    async (overrides) => {
+      mockPendingRows([
+        {
+          ...auditRow,
+          request_summary_json: {
+            ...auditRow.request_summary_json,
+            ...overrides,
+          },
+        },
+      ]);
+      mocks.getGoogleCalendarEventForConnection.mockResolvedValue({
+        exists: false,
+        notFound: true,
+      });
+      const result =
+        await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+          "supabase-access-token",
+          { now: () => new Date("2026-05-10T16:00:00.000Z") },
+        );
+      expect(result).toEqual({
+        checked: 1,
+        failed: 0,
+        leftPending: 1,
+        succeeded: 0,
+      });
+      expect(mocks.getGoogleCalendarEventForConnection).not.toHaveBeenCalled();
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).not.toHaveBeenCalled();
+    },
+  );
 
   it("resolves a crash-window pending insert as succeeded when the deterministic remote event exists", async () => {
     const { lte } = mockPendingRows([auditRow]);

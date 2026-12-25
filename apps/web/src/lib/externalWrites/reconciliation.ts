@@ -115,7 +115,25 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
         getTimeBlockProposalForAccessToken(accessToken, proposalId),
       ]);
 
-      if (!connection || connection.status !== "connected") {
+      // "primary" can refer to a different Google account after reconnect.
+      // Neither a hit nor a miss there can settle the original insert.
+      const claim = audit.request_summary_json;
+      if (
+        !connection ||
+        connection.status !== "connected" ||
+        !connection.connected_at ||
+        !claim ||
+        typeof claim !== "object" ||
+        Array.isArray(claim) ||
+        !("calendar_id" in claim) ||
+        !("claim_connection_id" in claim) ||
+        !("claim_connected_at" in claim) ||
+        claim.calendar_id !== connection.calendar_id ||
+        claim.claim_connection_id !== connection.id ||
+        typeof claim.claim_connected_at !== "string" ||
+        Date.parse(claim.claim_connected_at) !==
+          Date.parse(connection.connected_at)
+      ) {
         result.leftPending += 1;
         continue;
       }

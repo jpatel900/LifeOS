@@ -455,8 +455,11 @@ describe("Google Calendar event delete helper", () => {
     ).rejects.toThrow(GoogleCalendarEventDriftError);
   });
 
-  it("treats an already-deleted event as already gone", async () => {
-    vi.mocked(fetch).mockResolvedValue(new Response(null, { status: 404 }));
+  it.each([
+    [404, "not_found"],
+    [410, "already_gone"],
+  ] as const)("distinguishes DELETE %i as %s", async (code, expected) => {
+    vi.mocked(fetch).mockResolvedValue(new Response(null, { status: code }));
 
     const result = await deleteGoogleCalendarEventForConnection({
       connection,
@@ -465,7 +468,7 @@ describe("Google Calendar event delete helper", () => {
       supabaseAccessToken: "supabase-access-token",
     });
 
-    expect(result.status).toBe("already_gone");
+    expect(result.status).toBe(expected);
   });
 
   it("refuses to send a delete without an If-Match etag", async () => {

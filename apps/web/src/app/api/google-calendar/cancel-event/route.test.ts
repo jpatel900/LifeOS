@@ -306,15 +306,95 @@ describe("google-calendar cancel-event route", () => {
     );
   });
 
-  it("treats an already-deleted event as a safe local cancel", async () => {
-    mocks.getGoogleCalendarEventForConnection.mockResolvedValue({
-      exists: false,
-      googleEventId: ownedGoogleEventId,
-      googleEventEtag: null,
-      lifeosProposalId: null,
-      eventSnapshot: null,
-      status: null,
-    });
+  it.each(["GET", "DELETE"])(
+    "closes only the local block when %s returns 404",
+    async (method) => {
+      const events = await vi.importActual<
+        typeof import("@/lib/googleCalendar/events")
+      >("@/lib/googleCalendar/events");
+      const fetch = vi.fn(async () => new Response(null, { status: 404 }));
+      vi.stubGlobal("fetch", fetch);
+      if (method === "GET") {
+        // Only account A has the event. The current connection is B.
+        mocks.getGoogleCalendarEventForConnection.mockImplementationOnce(
+          (params) =>
+            events.getGoogleCalendarEventForConnection({
+              ...params,
+              providerAccessToken: "google-B",
+            }),
+        );
+      } else {
+        mocks.deleteGoogleCalendarEventForConnection.mockResolvedValueOnce({
+          status: "not_found",
+        });
+      }
+      try {
+        const response = await POST(
+          request({ calendar_block_id: block.id, approved: true }),
+        );
+        if (method === "GET") {
+          expect(fetch).toHaveBeenCalledWith(
+            expect.stringContaining("/primary/events/" + ownedGoogleEventId),
+            expect.objectContaining({
+              method: "GET",
+              headers: { Authorization: "Bearer google-B" },
+            }),
+          );
+          expect(
+            mocks.deleteGoogleCalendarEventForConnection,
+          ).not.toHaveBeenCalled();
+        } else {
+          expect(
+            mocks.deleteGoogleCalendarEventForConnection,
+          ).toHaveBeenCalledTimes(1);
+        }
+        expect(response.status).toBe(200);
+        expect(
+          mocks.markCalendarBlockCancelledForAccessToken,
+        ).toHaveBeenCalledWith("supabase-access-token", block.id);
+        const outcome = {
+          event_deleted: false,
+          event_already_gone: false,
+          event_not_found: true,
+        };
+        expect.soft(await response.json()).toMatchObject({
+          ok: true,
+          ...outcome,
+          message:
+            "LifeOS couldn't find this event on the connected calendar. If you made it with another Google account, delete it there.",
+        });
+        expect(
+          mocks.updateExternalWriteEventResultForAccessToken.mock.calls[0][2]
+            .resultSummary,
+        ).toMatchObject({
+          ...outcome,
+          google_event_status: "not_found",
+        });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("treats GET 410 as a confirmed removal", async () => {
+    const events = await vi.importActual<
+      typeof import("@/lib/googleCalendar/events")
+    >("@/lib/googleCalendar/events");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(null, { status: 410 })),
+    );
+    try {
+      const gone = await events.getGoogleCalendarEventForConnection({
+        connection,
+        eventId: ownedGoogleEventId,
+        supabaseAccessToken: "supabase-access-token",
+        providerAccessToken: "google-A",
+      });
+      mocks.getGoogleCalendarEventForConnection.mockResolvedValueOnce(gone);
+    } finally {
+      vi.unstubAllGlobals();
+    }
 
     const response = await POST(
       request({
@@ -327,6 +407,7 @@ describe("google-calendar cancel-event route", () => {
     expect(response.status).toBe(200);
     expect(body.ok).toBe(true);
     expect(body.event_already_gone).toBe(true);
+    expect(body.event_deleted).toBe(true);
     expect(mocks.deleteGoogleCalendarEventForConnection).not.toHaveBeenCalled();
     expect(mocks.markCalendarBlockCancelledForAccessToken).toHaveBeenCalledWith(
       "supabase-access-token",
@@ -351,6 +432,7 @@ describe("google-calendar cancel-event route", () => {
 
     expect(response.status).toBe(200);
     expect(body.ok).toBe(true);
+    expect(body.event_already_gone).toBe(true);
     expect(mocks.deleteGoogleCalendarEventForConnection).not.toHaveBeenCalled();
     expect(mocks.markCalendarBlockCancelledForAccessToken).toHaveBeenCalledWith(
       "supabase-access-token",
@@ -457,12 +539,13 @@ describe("google-calendar cancel-event route", () => {
     ).toBe(true);
   });
 
-  it.each(["missing", "cancelled"])(
+  it.each(["not_found", "gone", "cancelled"])(
     "preserves observed %s absence when local saving fails",
     async (status) => {
       mocks.getGoogleCalendarEventForConnection.mockResolvedValueOnce({
         ...eventRead,
-        exists: status !== "missing",
+        exists: status === "cancelled",
+        notFound: status === "not_found",
         status,
       });
       mocks.markCalendarBlockCancelledForAccessToken.mockRejectedValueOnce(
@@ -474,8 +557,9 @@ describe("google-calendar cancel-event route", () => {
       expect(response.status).toBe(502);
       expect(await response.json()).toMatchObject({
         ok: false,
-        event_deleted: true,
-        event_already_gone: true,
+        event_deleted: status !== "not_found",
+        event_already_gone: status !== "not_found",
+        event_not_found: status === "not_found",
       });
       expect(
         mocks.deleteGoogleCalendarEventForConnection,
@@ -487,12 +571,13 @@ describe("google-calendar cancel-event route", () => {
     },
   );
 
-  it.each(["missing", "cancelled"])(
+  it.each(["not_found", "gone", "cancelled"])(
     "preserves observed %s absence when pending audit creation fails",
     async (status) => {
       mocks.getGoogleCalendarEventForConnection.mockResolvedValueOnce({
         ...eventRead,
-        exists: status !== "missing",
+        exists: status === "cancelled",
+        notFound: status === "not_found",
         status,
       });
       mocks.createPendingExternalWriteEventForAccessToken.mockRejectedValueOnce(
@@ -505,8 +590,9 @@ describe("google-calendar cancel-event route", () => {
       expect(response.status).toBe(502);
       expect(body).toMatchObject({
         ok: false,
-        event_deleted: true,
-        event_already_gone: true,
+        event_deleted: status !== "not_found",
+        event_already_gone: status !== "not_found",
+        event_not_found: status === "not_found",
       });
       expect(body.error).not.toMatch(/unchanged|private audit failure/);
       expect(

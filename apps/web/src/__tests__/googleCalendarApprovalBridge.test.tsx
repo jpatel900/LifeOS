@@ -446,36 +446,46 @@ describe("Google Calendar approval bridge", () => {
     ).toBeDefined();
   });
 
-  it("cancels a LifeOS-owned block and releases the task locally", async () => {
-    stubFetch({
-      "/api/google-calendar/connection": connectedResponse,
-      "/api/google-calendar/cancel-event": () =>
-        jsonResponse(200, {
-          ok: true,
-          block: { id: BLOCK_UUID },
-          event_already_gone: false,
-        }),
-    });
+  it.each([
+    { notFound: false, expected: "Google Calendar event cancelled." },
+    {
+      notFound: true,
+      expected:
+        "LifeOS couldn't find this event on the connected calendar. If you made it with another Google account, delete it there.",
+    },
+  ])(
+    "releases the local task and reports the Google result (not found: $notFound)",
+    async ({ notFound, expected }) => {
+      stubFetch({
+        "/api/google-calendar/connection": connectedResponse,
+        "/api/google-calendar/cancel-event": () =>
+          jsonResponse(200, {
+            ok: true,
+            block: { id: BLOCK_UUID },
+            event_already_gone: false,
+            event_not_found: notFound,
+            ...(notFound ? { message: expected } : {}),
+          }),
+      });
 
-    await renderPlanStage(stateWithGoogleScheduledBlock());
+      await renderPlanStage(stateWithGoogleScheduledBlock());
 
-    const cancelButton = await screen.findByRole("button", {
-      name: `Cancel Google event for ${TASK_TITLE}`,
-    });
-    await waitFor(() => {
-      expect(cancelButton).toBeEnabled();
-    });
-    fireEvent.click(cancelButton);
-
-    expect(
-      await screen.findByText("Google Calendar event cancelled."),
-    ).toBeDefined();
-    expect(
-      screen.queryByRole("button", {
+      const cancelButton = await screen.findByRole("button", {
         name: `Cancel Google event for ${TASK_TITLE}`,
-      }),
-    ).toBeNull();
-  });
+      });
+      await waitFor(() => {
+        expect(cancelButton).toBeEnabled();
+      });
+      fireEvent.click(cancelButton);
+
+      expect(await screen.findByText(expected)).toBeDefined();
+      expect(
+        screen.queryByRole("button", {
+          name: `Cancel Google event for ${TASK_TITLE}`,
+        }),
+      ).toBeNull();
+    },
+  );
 
   it("offers no cancel control for events LifeOS does not own", async () => {
     stubFetch({
