@@ -314,6 +314,41 @@ describe("google-calendar callback route", () => {
       consoleErrorSpy.mockRestore();
     });
 
+    it.each([
+      ["&error=access_denied&error_description=private", "access_denied"],
+      ["&error=private&error_description=private", "provider_error"],
+      ["", "missing_code"],
+      ["&code=private", "refresh_token_missing"],
+    ])(
+      "logs only a safe reason on early callback failure (%s)",
+      async (query, reason) => {
+        mocks.getGoogleCalendarStoredConnectionForAccessToken.mockResolvedValue(
+          { connection: null },
+        );
+        mocks.exchangeGoogleCalendarCode.mockResolvedValue({
+          accessToken: "private",
+          refreshToken: null,
+          scope: [],
+        });
+        const response = await GET(
+          new Request(
+            "http://localhost/api/google-calendar/callback?state=expected-state" +
+              query,
+            {
+              headers: { Cookie: "lifeos_google_calendar_oauth=sealed-cookie" },
+            },
+          ),
+        );
+        expect(response.status).toBe(307);
+        expect(consoleErrorSpy.mock.calls).toEqual([
+          [
+            "[google-calendar/callback] connection attempt failed",
+            { code: reason },
+          ],
+        ]);
+      },
+    );
+
     it("persists Google's redirect error and description when the user's consent screen fails", async () => {
       const response = await GET(
         new Request(

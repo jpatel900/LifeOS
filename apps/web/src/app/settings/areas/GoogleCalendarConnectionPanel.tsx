@@ -451,15 +451,15 @@ export function GoogleCalendarConnectionPanel() {
           ? error.message
           : "Google Calendar could not be disconnected.",
       );
-      setPanelState({
-        status: "ready",
-        configured: true,
-        connected: true,
-        connection: null,
-        message: normalized.message,
-        reason: null,
-        severity: normalized.severity,
-      });
+      setPanelState((current) =>
+        current.status === "ready"
+          ? {
+              ...current,
+              message: normalized.message,
+              severity: normalized.severity,
+            }
+          : current,
+      );
       setActionState({ status: "idle" });
     }
   }
@@ -546,7 +546,10 @@ export function GoogleCalendarConnectionPanel() {
                 variant="secondary"
                 onClick={handleDisconnect}
                 disabled={
-                  actionState.status === "submitting" || !panelState.connected
+                  actionState.status === "submitting" ||
+                  // Earlier callback failures could leave credentials on an error row.
+                  (!panelState.connected &&
+                    panelState.connection?.status !== "error")
                 }
               >
                 {actionState.status === "submitting" &&

@@ -61,6 +61,20 @@ function clearOAuthCookie(response: NextResponse) {
   });
 }
 
+// The callback query is untrusted. Keep raw codes, descriptions and tokens
+// out of the log, even when an existing connection suppresses the error row.
+function logEarlyFailure(
+  code:
+    | "access_denied"
+    | "provider_error"
+    | "missing_code"
+    | "refresh_token_missing",
+) {
+  console.error("[google-calendar/callback] connection attempt failed", {
+    code,
+  });
+}
+
 async function markConnectionError(
   accessToken: string,
   userId: string,
@@ -121,6 +135,9 @@ export async function GET(request: Request) {
     }
 
     if (providerError) {
+      logEarlyFailure(
+        providerError === "access_denied" ? "access_denied" : "provider_error",
+      );
       const providerErrorDescription =
         url.searchParams.get("error_description");
       await markConnectionError(statePayload.accessToken, user.id, [], {
@@ -144,6 +161,7 @@ export async function GET(request: Request) {
     }
 
     if (!code) {
+      logEarlyFailure("missing_code");
       await markConnectionError(statePayload.accessToken, user.id, [], {
         code: "missing_code",
         description: null,
@@ -171,6 +189,7 @@ export async function GET(request: Request) {
       : null;
 
     if (!encryptedRefreshToken) {
+      logEarlyFailure("refresh_token_missing");
       await markConnectionError(
         statePayload.accessToken,
         user.id,
