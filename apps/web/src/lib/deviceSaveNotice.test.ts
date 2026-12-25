@@ -25,6 +25,17 @@ function status(
 }
 
 describe("resolveDeviceSaveNotice (#734)", () => {
+  it("explains a refused placement after the account read without claiming unsent work", () => {
+    expect(resolveDeviceSaveNotice(status({ placementRefused: true }))).toEqual(
+      {
+        tone: "calm",
+        signedOut: false,
+        message:
+          "A task was already closed in your account, so its new time was not added.",
+      },
+    );
+  });
+
   it("says nothing once everything has reached the account", () => {
     expect(resolveDeviceSaveNotice(status())).toBeNull();
   });

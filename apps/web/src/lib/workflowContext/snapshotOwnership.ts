@@ -271,6 +271,72 @@ function accountId(
     id
   );
 }
+/** Undo only the optimistic rows and status debt for a refused placement.
+ * The authoritative state (done, dropped or archived) comes from readback. */
+export function releaseRefusedPlacement(
+  state: WorkflowState,
+  refusal: {
+    taskId: string;
+    blockId: string | null;
+    proposalId: string | null;
+  },
+): WorkflowState {
+  const metadata = copy(state);
+  const target = accountId(state, "tasks", refusal.taskId);
+  const ownsTask = (id: string | null) =>
+    !!id && accountId(state, "tasks", id) === target;
+  const block = state.calendarBlocks.find(
+    (item) =>
+      item.id === refusal.blockId &&
+      ownsTask(item.task_id) &&
+      !item.google_event_id,
+  );
+  const proposal = state.timeBlockProposals.find(
+    (item) => item.id === refusal.proposalId && ownsTask(item.task_id),
+  );
+  if (!block && !proposal) return state;
+  if (block)
+    delete metadata.rows.calendarBlocks?.[
+      ownerId(state, "calendarBlocks", block.id)
+    ];
+  if (proposal)
+    delete metadata.rows.timeBlockProposals?.[
+      ownerId(state, "timeBlockProposals", proposal.id)
+    ];
+  const task = metadata.rows.tasks?.[ownerId(state, "tasks", target)];
+  const placementRevision = task?.fields.status?.revision;
+  delete task?.fields.status;
+  // Placement also superseded other open suggestions. Only release marks
+  // written together with this status change. Keep later edits intact.
+  for (const row of state.timeBlockProposals) {
+    if (
+      !placementRevision ||
+      row.status !== "superseded" ||
+      !ownsTask(row.task_id)
+    )
+      continue;
+    const owner =
+      metadata.rows.timeBlockProposals?.[
+        ownerId(state, "timeBlockProposals", row.id)
+      ];
+    if (owner?.fields.status?.revision === placementRevision)
+      delete owner.fields.status;
+  }
+  return {
+    ...state,
+    snapshotOwnership: metadata,
+    calendarBlocks: state.calendarBlocks.filter((row) => row !== block),
+    timeBlockProposals: state.timeBlockProposals.filter(
+      (row) => row !== proposal,
+    ),
+    executionSessions: state.executionSessions.map((row) =>
+      block && row.calendar_block_id === block.id && ownsTask(row.task_id)
+        ? { ...row, calendar_block_id: null }
+        : row,
+    ),
+  };
+}
+
 export function snapshotAreaId(state: WorkflowState, id: string): string;
 export function snapshotAreaId(
   state: WorkflowState,

@@ -502,6 +502,7 @@ export interface GoogleCalendarWriteRoutePayload {
 }
 
 export interface WorkflowSyncStatus {
+  placementRefused?: boolean;
   storage: "available" | "blocked";
   account: "checking" | "synced" | "local-only" | "sync-error";
   message: string | null;

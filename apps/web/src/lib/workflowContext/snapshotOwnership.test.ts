@@ -7,7 +7,7 @@ import {
   reloadWorkflowState,
   workflowSeed,
 } from "@/__tests__/helpers/workflowReachability";
-import { startExecutionSession, swapWipSlot } from "../workflow";
+import { startExecutionSession, swapWipSlot, unplanTask } from "../workflow";
 import { workflowReducer, type PersistedWorkflowPayload } from "./reducerCore";
 import {
   acknowledgeSnapshot,
@@ -501,6 +501,44 @@ describe("snapshot state ownership (#967)", () => {
       acknowledgeSnapshot(saved, snapshotReceipt(edited, "tasks", TASK_ID)),
     ).toBe(saved);
   });
+
+  it.each([false, true])(
+    "shows the account's finished task after a placement refusal, one refresh and a reload (already undone: %s)",
+    (undone) => {
+      const initial = accountTask();
+      const planned = trackSnapshotChanges(
+        initial,
+        planLatestActiveTask(initial),
+      );
+      const block = planned.calendarBlocks[0];
+      const proposal = planned.timeBlockProposals.find(
+        (item) => item.task_id === TASK_ID,
+      )!;
+      expect(hasSnapshotWork(planned)).toBe(true);
+      const before = undone
+        ? trackSnapshotChanges(planned, unplanTask(planned, block.id))
+        : planned;
+      const refused = workflowReducer(before, {
+        type: "refusePlacement",
+        taskId: TASK_ID,
+        blockId: block.id,
+        proposalId: proposal.id,
+      });
+      const refreshed = readTasks(refused, [
+        { ...initial.tasks[0], status: "done" },
+      ]);
+      for (const state of [refreshed, reloadWorkflowState(refreshed)]) {
+        expect(state.tasks.find((task) => task.id === TASK_ID)?.status).toBe(
+          "done",
+        );
+        expect(state.calendarBlocks).toHaveLength(0);
+        expect(
+          state.timeBlockProposals.some((row) => row.id === proposal.id),
+        ).toBe(false);
+        expect(hasSnapshotWork(state)).toBe(false);
+      }
+    },
+  );
 
   it("keeps established echo deduplication when another tab delivered the local block", () => {
     const initial = accountTask();

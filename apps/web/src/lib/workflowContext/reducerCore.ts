@@ -86,6 +86,7 @@ import {
   bindSnapshotAccount,
   acknowledgeSnapshotCreation,
   reconcileSnapshotRead,
+  releaseRefusedPlacement,
   registerDraftTransfer,
   resetSnapshotOwnership,
   restoreSnapshotOwnership,
@@ -101,6 +102,12 @@ import {
 export { STORAGE_KEY };
 
 export type WorkflowAction =
+  | {
+      type: "refusePlacement";
+      taskId: string;
+      blockId: string | null;
+      proposalId: string | null;
+    }
   | { type: "bindSnapshotAccount"; userId: string }
   | {
       type: "acknowledgeSnapshot";
@@ -1007,6 +1014,7 @@ export function workflowReducer(
   const next = reduceWorkflowState(state, action);
   switch (action.type) {
     case "hydrate":
+    case "refusePlacement":
     case "bindSnapshotAccount":
     case "syncAreas":
     case "syncPersistedWorkflow":
@@ -1030,6 +1038,8 @@ function reduceWorkflowState(
   action: WorkflowAction,
 ): WorkflowState {
   switch (action.type) {
+    case "refusePlacement":
+      return releaseRefusedPlacement(state, action);
     case "bindSnapshotAccount":
       return bindSnapshotAccount(state, action.userId);
     case "acknowledgeSnapshot":

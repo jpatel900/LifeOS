@@ -229,6 +229,19 @@ export function resolveDeviceSaveNotice(
     };
   }
 
+  if (
+    status.account === "synced" &&
+    !status.pendingLocalChanges &&
+    status.placementRefused
+  ) {
+    return {
+      tone: "calm",
+      signedOut: false,
+      message:
+        "A task was already closed in your account, so its new time was not added.",
+    };
+  }
+
   if (status.account === "synced" && status.pendingLocalChanges) {
     if (status.pendingSaveFailed && !hasSpecificActionableMessage) {
       // #967 typed failure category: same known-only exception as the

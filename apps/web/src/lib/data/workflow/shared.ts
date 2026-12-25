@@ -118,6 +118,7 @@ export interface TimeBlockProposalAcceptResult {
  * entry either way, because both mean the account has the placement.
  */
 export interface TimeBlockPlacementResult {
+  refused?: "task_finished";
   provider: DataProvider;
   proposal: TimeBlockProposal | null;
   block: CalendarBlock | null;

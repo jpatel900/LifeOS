@@ -535,6 +535,7 @@ export async function placeTimeBlock(
     provider: "supabase",
     proposal,
     block,
+    ...(result.refused === "task_finished" ? { refused: result.refused } : {}),
     deduplicated: result.deduplicated === true,
   };
 }

@@ -218,6 +218,7 @@ import {
 } from "./durability/pendingWriteJournal";
 import {
   getDeviceAccount,
+  guardDeviceAccount,
   maySendAs,
   setDeviceAccount,
   visibleToAccount,
@@ -294,6 +295,26 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   const [hasRestoredDeviceDrafts, setHasRestoredDeviceDrafts] = useState(false);
   const [syncStatus, setSyncStatus] =
     useState<WorkflowSyncStatus>(initialSyncStatus);
+  useEffect(() => {
+    if (
+      !syncStatus.placementRefused ||
+      syncStatus.account !== "synced" ||
+      syncStatus.pendingLocalChanges ||
+      syncStatus.storage === "blocked"
+    )
+      return;
+    const timer = setTimeout(
+      () =>
+        setSyncStatus((current) => ({ ...current, placementRefused: false })),
+      15000,
+    );
+    return () => clearTimeout(timer);
+  }, [
+    syncStatus.placementRefused,
+    syncStatus.account,
+    syncStatus.pendingLocalChanges,
+    syncStatus.storage,
+  ]);
   const [captureParse, setCaptureParse] = useState<CaptureParseState>({
     phase: "idle",
   });
@@ -1127,7 +1148,9 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           recordAccountAlias(...args);
       };
 
-      return replayDurableWrites({
+      let refused = false;
+      const session = guardDeviceAccount();
+      const result = await replayDurableWrites({
         syncWin: (args) => syncJournaledWin(client, args),
         syncReview: async (args) => {
           const receipt = await syncJournaledReviewEntry(client, args);
@@ -1219,9 +1242,28 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           const result = await placeTimeBlock(client, args);
           return {
             provider: result.provider,
+            refused: result.refused,
             persistedProposalId: result.proposal?.id ?? null,
             persistedBlockId: result.block?.id ?? null,
           };
+        },
+        onPlanPlacementRefused: (payload, taskId) => {
+          session.assertCurrent();
+          if (
+            !mountedRef.current ||
+            snapshotCursor(stateRef.current).epoch !== replayEpoch
+          )
+            throw new Error(
+              "Placement response no longer belongs to this view.",
+            );
+          dispatch({
+            type: "refusePlacement",
+            taskId,
+            blockId: payload.workflow_block_id,
+            proposalId: payload.workflow_proposal_id,
+          });
+          setSyncStatus((current) => ({ ...current, placementRefused: true }));
+          refused = true;
         },
         resolvePlanPlacementIds: (payload) => ({
           persistedTaskId: persistedIdForLocalId(
@@ -1404,7 +1446,23 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           }
         },
       });
-    }, [recordAccountAlias, persistedAreaIdForWorkflowId]);
+      // Reconnect and mount replay can run without a placement caller.
+      // Their journal readback only loads daily evidence, not task status.
+      if (
+        refused &&
+        mountedRef.current &&
+        snapshotCursor(stateRef.current).epoch === replayEpoch
+      ) {
+        session.assertCurrent();
+        await syncPersistedWorkflowRows(client);
+      }
+      return result;
+    }, [
+      recordAccountAlias,
+      persistedAreaIdForWorkflowId,
+      dispatch,
+      syncPersistedWorkflowRows,
+    ]);
 
   const applyWorkflowState = createApplyWorkflowState(stateRef, dispatch);
 
@@ -2385,6 +2443,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     (account: DeviceAccount) => {
       if (getDeviceAccount() === account) return;
       setDeviceAccount(account);
+      setSyncStatus((current) =>
+        current.placementRefused
+          ? { ...current, placementRefused: false }
+          : current,
+      );
       deviceVisibilityRefreshRef.current = Promise.all([
         refreshUnsyncedCount(),
         refreshJournalledDurableState(),

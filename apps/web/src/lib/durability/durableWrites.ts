@@ -949,6 +949,7 @@ export interface SyncPlanPlacementArgs {
 
 /** What the account gave back for a placement, so ids can be mapped locally. */
 export interface SyncPlanPlacementResult {
+  refused?: "task_finished";
   provider: "mock" | "supabase";
   persistedProposalId: string | null;
   persistedBlockId: string | null;
@@ -1033,6 +1034,10 @@ export interface DurableWriteServerOps {
     persistedTaskId: string | null;
     persistedProposalId: string | null;
   };
+  onPlanPlacementRefused?(
+    payload: PlanPlacementWritePayload,
+    taskId: string,
+  ): void;
   /**
    * Record what the account gave back, so later edits and sessions on this
    * block are not treated as unsynced. Called only on a real account write.
@@ -1334,8 +1339,9 @@ function executionSessionHandler(ops: DurableWriteServerOps) {
 }
 
 function planPlacementHandler(ops: DurableWriteServerOps) {
-  return async (write: PendingWrite): Promise<void> => {
+  return async (write: PendingWrite) => {
     const payload = write.payload as PlanPlacementWritePayload;
+    const session = guardDeviceAccount();
     const sync = ops.syncPlanPlacement;
     if (!sync) {
       throw new Error(
@@ -1374,6 +1380,15 @@ function planPlacementHandler(ops: DurableWriteServerOps) {
       rationale_note: payload.rationale,
     });
     requireAccountWrite(result);
+    if (result.refused === "task_finished") {
+      session.assertCurrent();
+      ops.onPlanPlacementRefused?.(payload, taskId);
+      return {
+        refused: "task_finished" as const,
+        taskId,
+        assertCurrent: session.assertCurrent,
+      };
+    }
     ops.recordPlanPlacementIds?.(payload, result);
   };
 }
