@@ -115,6 +115,51 @@ describe("Google Calendar server persistence helpers", () => {
     },
   );
 
+  it.each([
+    ["23505", "23505"],
+    ["PGRST116", "PGRST116"],
+    ["23505\nprivate", "unknown"],
+    ["secret", "unknown"],
+    [null, "unknown"],
+  ])(
+    "logs only a validated refresh storage error code (%s)",
+    async (code, expected) => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const query = {
+          eq: vi.fn().mockReturnThis(),
+          select: vi.fn().mockReturnThis(),
+          maybeSingle: vi
+            .fn()
+            .mockResolvedValue({
+              data: null,
+              error: { code, message: "private detail", hint: "private hint" },
+            }),
+        };
+        mocks.requireSupabaseServiceRoleClient.mockReturnValue({
+          from: () => ({ update: () => query }),
+        });
+        await expect(
+          updateGoogleCalendarRefreshForAccessToken(
+            "token",
+            {
+              ...storedConnection,
+              status: "connected",
+              provider: "google_calendar",
+              token_type: "Bearer",
+            },
+            { last_error_json: null },
+          ),
+        ).rejects.toThrow("could not save refreshed access");
+        expect(log.mock.calls).toEqual([
+          ["[google-calendar] refresh storage failed", { code: expected }],
+        ]);
+      } finally {
+        log.mockRestore();
+      }
+    },
+  );
+
   it("persists and reads verification only through the service client", async () => {
     const verifiedAt = "2026-10-25T12:00:00.000Z";
     const row = {

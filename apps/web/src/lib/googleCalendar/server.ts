@@ -351,10 +351,19 @@ export async function updateGoogleCalendarRefreshForAccessToken(
     .eq("calendar_id", connection.calendar_id)
     .select("id")
     .maybeSingle();
-  if (error)
+  if (error) {
+    // Allow only SQLSTATE and PostgREST identifiers. Messages and hints may
+    // include credential values from the rejected update.
+    const code =
+      typeof error.code === "string" &&
+      /^(?:[A-Z0-9]{5}|PGRST[0-9]{3})$/.test(error.code)
+        ? error.code
+        : "unknown";
+    console.error("[google-calendar] refresh storage failed", { code });
     throw new Error(
       "LifeOS could not save refreshed access to Google Calendar.",
     );
+  }
   if (!data)
     throw new Error("Google Calendar connection changed during refresh.");
 }
