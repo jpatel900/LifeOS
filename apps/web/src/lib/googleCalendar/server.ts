@@ -351,7 +351,11 @@ export async function updateGoogleCalendarRefreshForAccessToken(
     .eq("calendar_id", connection.calendar_id)
     .select("id")
     .maybeSingle();
-  if (error || !data)
+  if (error)
+    throw new Error(
+      "LifeOS could not save refreshed access to Google Calendar.",
+    );
+  if (!data)
     throw new Error("Google Calendar connection changed during refresh.");
 }
 

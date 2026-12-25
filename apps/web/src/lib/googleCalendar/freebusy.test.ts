@@ -223,10 +223,36 @@ describe("Google Calendar free/busy helper", () => {
       connection,
       expect.objectContaining({
         encrypted_access_token: "encrypted-refreshed-access",
-        encrypted_refresh_token: "encrypted-google-refresh-token",
         token_expires_at: "2026-05-09T02:00:00.000Z",
       }),
     );
+    expect(
+      mocks.updateGoogleCalendarRefreshForAccessToken.mock.calls[0][2],
+    ).not.toHaveProperty("encrypted_refresh_token");
+  });
+
+  it("stores a replacement refresh token only when Google rotates it", async () => {
+    mocks.decryptGoogleCalendarToken.mockReturnValue("old");
+    mocks.refreshGoogleCalendarAccessToken.mockResolvedValue({
+      accessToken: "new-access",
+      refreshToken: "new-refresh",
+      expiresIn: 3600,
+      tokenType: "Bearer",
+      scope: null,
+    });
+    mocks.encryptGoogleCalendarToken.mockImplementation(
+      (token: string) => "sealed-" + token,
+    );
+    await resolveGoogleCalendarAccessToken({
+      connection,
+      supabaseAccessToken: "synthetic",
+    });
+    expect(
+      mocks.updateGoogleCalendarRefreshForAccessToken.mock.calls[0][2],
+    ).toMatchObject({
+      encrypted_refresh_token: "sealed-new-refresh",
+      encrypted_access_token: "sealed-new-access",
+    });
   });
 
   it("rejects the refreshed token when the original connection is gone", async () => {

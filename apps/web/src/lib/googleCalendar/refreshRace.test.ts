@@ -52,7 +52,7 @@ const connection = {
   updated_at: "2026-05-09T00:00:00.000Z",
 };
 describe("refresh races at the database boundary", () => {
-  it.each(["disconnect", "replace", "ordinary"] as const)(
+  it.each(["disconnect", "replace", "rotation", "ordinary"] as const)(
     "%s during refresh",
     async (action) => {
       await runRace(action, false);
@@ -135,6 +135,9 @@ async function runRace(action: string, fail: boolean) {
       encrypted_refresh_token: null,
       encrypted_access_token: null,
     });
+  } else if (action === "rotation") {
+    // Another request received a replacement token for the same connection.
+    row.encrypted_refresh_token = "sealed-newer-refresh";
   } else if (action === "replace") {
     row = {
       ...row,
@@ -146,9 +149,10 @@ async function runRace(action: string, fail: boolean) {
   const before = { ...row };
   release();
   const result = await pending.catch((e: unknown) => e);
-  if (action === "ordinary") {
+  if (action === "ordinary" || action === "rotation") {
     expect(result).toBe("fresh");
     expect(row.encrypted_access_token).toBe("sealed");
+    expect(row.encrypted_refresh_token).toBe(before.encrypted_refresh_token);
   } else {
     expect.soft(row).toEqual(before);
     if (fail) expect(result).toBe(failure);

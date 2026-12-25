@@ -145,16 +145,19 @@ export async function resolveGoogleCalendarAccessToken(params: {
   const encryptedAccessToken = encryptGoogleCalendarToken(
     refreshed.accessToken,
   );
-  const encryptedRefreshToken = refreshed.refreshToken
-    ? encryptGoogleCalendarToken(refreshed.refreshToken)
-    : connection.encrypted_refresh_token;
-
   await updateGoogleCalendarRefreshForAccessToken(
     supabaseAccessToken,
     connection,
     {
       encrypted_access_token: encryptedAccessToken,
-      encrypted_refresh_token: encryptedRefreshToken,
+      // A concurrent refresh may have rotated the stored token since our read.
+      ...(refreshed.refreshToken
+        ? {
+            encrypted_refresh_token: encryptGoogleCalendarToken(
+              refreshed.refreshToken,
+            ),
+          }
+        : {}),
       ...(refreshed.scope ? { granted_scopes_json: refreshed.scope } : {}),
       last_error_json: null,
       token_expires_at: buildGoogleAccessTokenExpiresAt(refreshed.expiresIn),

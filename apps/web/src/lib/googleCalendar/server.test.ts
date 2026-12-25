@@ -77,37 +77,43 @@ describe("Google Calendar server persistence helpers", () => {
     );
   });
 
-  it("refuses a refresh after the original connected row disappears", async () => {
-    const maybeSingle = vi.fn().mockResolvedValue({ data: null, error: null });
-    const query = {
-      eq: vi.fn().mockReturnThis(),
-      select: vi.fn().mockReturnValue({ maybeSingle }),
-    };
-    const update = vi.fn().mockReturnValue(query);
-    mocks.requireSupabaseServiceRoleClient.mockReturnValue({
-      from: () => ({ update }),
-    });
-    await expect(
-      updateGoogleCalendarRefreshForAccessToken(
-        "token",
-        {
-          ...storedConnection,
-          status: "connected",
-          provider: "google_calendar",
-          token_type: "Bearer",
-        },
-        { last_error_json: null },
-      ),
-    ).rejects.toThrow("connection changed");
-    expect(query.eq.mock.calls).toEqual([
-      ["user_id", user.id],
-      ["id", storedConnection.id],
-      ["status", "connected"],
-      ["connected_at", storedConnection.connected_at],
-      ["calendar_id", "primary"],
-    ]);
-    expect(update).toHaveBeenCalledWith({ last_error_json: null });
-  });
+  it.each([
+    [null, "connection changed"],
+    [{ message: "private database error" }, "could not save refreshed access"],
+  ] as const)(
+    "distinguishes a missing refresh target from a storage failure (%s)",
+    async (error, message) => {
+      const maybeSingle = vi.fn().mockResolvedValue({ data: null, error });
+      const query = {
+        eq: vi.fn().mockReturnThis(),
+        select: vi.fn().mockReturnValue({ maybeSingle }),
+      };
+      const update = vi.fn().mockReturnValue(query);
+      mocks.requireSupabaseServiceRoleClient.mockReturnValue({
+        from: () => ({ update }),
+      });
+      await expect(
+        updateGoogleCalendarRefreshForAccessToken(
+          "token",
+          {
+            ...storedConnection,
+            status: "connected",
+            provider: "google_calendar",
+            token_type: "Bearer",
+          },
+          { last_error_json: null },
+        ),
+      ).rejects.toThrow(message);
+      expect(query.eq.mock.calls).toEqual([
+        ["user_id", user.id],
+        ["id", storedConnection.id],
+        ["status", "connected"],
+        ["connected_at", storedConnection.connected_at],
+        ["calendar_id", "primary"],
+      ]);
+      expect(update).toHaveBeenCalledWith({ last_error_json: null });
+    },
+  );
 
   it("persists and reads verification only through the service client", async () => {
     const verifiedAt = "2026-10-25T12:00:00.000Z";
