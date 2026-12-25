@@ -353,67 +353,79 @@ test.describe("long unbroken text on a phone", () => {
     expect(result.sheetOverflow, `${label}: sheet overflow`).toBe(0);
   }
 
-  test("a pasted link wraps on every main screen at 320 and 390px", async ({
+  /** Fills the tab's saved state before every load, at a fixed noon. */
+  async function seedState(
+    page: import("@playwright/test").Page,
+    state: object,
+  ) {
+    await page.clock.install({ time: NOON });
+    await page.addInitScript(
+      ([key, value]) => window.sessionStorage.setItem(key, value),
+      [WORKFLOW_STORAGE_KEY, JSON.stringify(state)] as const,
+    );
+  }
+
+  async function assertScreenHolds(
+    page: import("@playwright/test").Page,
+    screen: string,
+    testId: string,
+  ) {
+    // The screen is painted before the saved state arrives: wait for the link.
+    await expect(
+      page
+        .getByTestId(testId)
+        .getByText(LINK)
+        .filter({ visible: true })
+        .first(),
+    ).toBeVisible();
+    for (const width of [320, 390]) {
+      await assertLinkFits(page, width, screen);
+    }
+  }
+
+  test.beforeEach(async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+  });
+
+  test("a saved link wraps in the Start card that asks for a decision", async ({
+    page,
+  }) => {
+    await seedState(page, {
+      ...buildLongTitleState(),
+      tasks: [],
+      calendarBlocks: [],
+    });
+    await page.goto("/?moment=start");
+    await assertScreenHolds(page, "start", "start-pending-triage-card");
+  });
+
+  test("a link as a task title wraps on every main screen", async ({
     page,
   }) => {
     test.setTimeout(120_000);
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.clock.install({ time: NOON });
-    const full = buildLongTitleState();
-    const thoughtOnly = { ...full, tasks: [], calendarBlocks: [] };
-
-    const screens = [
-      ["/?moment=start", "start-pending-triage-card", thoughtOnly],
-      ["/?moment=start", "first-move-card", full],
-      ["/?moment=start&sheet=triage", "triage-sheet-captures", full],
-      ["/?moment=start&sheet=plan", "plan-sheet", full],
-      ["/?moment=start&sheet=review", "review-sheet", full],
-      ["/?moment=start&sheet=everything", "everything-groups", full],
-      ["/?moment=close", "close-moment-carry-forward-list", full],
-    ] as const;
-    // Any page of the app's own origin works for filling its storage.
-    await page.goto("/");
-    await expect(page.getByTestId("today-moments")).toBeVisible();
-    for (const [url, testId, state] of screens) {
-      await page.evaluate(
-        ([key, value]) => window.sessionStorage.setItem(key, value),
-        [WORKFLOW_STORAGE_KEY, JSON.stringify(state)] as const,
-      );
+    await seedState(page, buildLongTitleState());
+    for (const [url, testId] of [
+      ["/?moment=start&sheet=triage", "triage-sheet-captures"],
+      ["/?moment=start&sheet=plan", "plan-sheet"],
+      ["/?moment=start&sheet=review", "review-sheet"],
+      ["/?moment=start&sheet=everything", "everything-groups"],
+      ["/?moment=close", "close-moment-carry-forward-list"],
+      ["/?moment=start", "first-move-card"],
+    ] as const) {
       await page.goto(url);
-      await expect(page.getByTestId(testId)).toBeVisible();
-      for (const width of [320, 390]) {
-        await assertLinkFits(page, width, url);
-      }
+      await assertScreenHolds(page, url, testId);
     }
 
-    // Flow: start the running block's task from Start.
-    await page.goto("/?moment=start");
     await page.getByTestId("first-move-start").click();
-    await expect(page.getByTestId("current-block-hero")).toBeVisible();
-    for (const width of [320, 390]) {
-      await assertLinkFits(page, width, "flow");
-    }
+    await assertScreenHolds(page, "flow", "current-block-hero");
   });
 
   test("a logged win keeps its title readable beside a long area name at 320px", async ({
     page,
   }) => {
-    await page.setViewportSize({ width: 320, height: 844 });
-    await page.clock.install({ time: NOON });
-    await page.addInitScript(
-      ([key, value]) => {
-        if (!window.sessionStorage.getItem(key)) {
-          window.sessionStorage.setItem(key, value);
-        }
-      },
-      [
-        WORKFLOW_STORAGE_KEY,
-        JSON.stringify(
-          buildLongTitleState(
-            "Extraordinarilylongunbrokenareanamewithnospaces",
-          ),
-        ),
-      ] as const,
+    await seedState(
+      page,
+      buildLongTitleState("Extraordinarilylongunbrokenareanamewithnospaces"),
     );
     await page.goto("/?moment=close");
     await page.getByTestId("close-moment-win-confirm-finished").click();
