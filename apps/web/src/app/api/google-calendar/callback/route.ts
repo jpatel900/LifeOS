@@ -12,6 +12,7 @@ import {
   truncateGoogleOAuthErrorText,
 } from "@/lib/googleCalendar/oauth";
 import {
+  recordGoogleCalendarCallbackErrorForAccessToken,
   getGoogleCalendarStoredConnectionForAccessToken,
   upsertGoogleCalendarConnectionForAccessToken,
 } from "@/lib/googleCalendar/server";
@@ -67,7 +68,7 @@ async function markConnectionError(
   lastError: StoredOAuthErrorDetails | null = null,
 ) {
   try {
-    await upsertGoogleCalendarConnectionForAccessToken(accessToken, {
+    await recordGoogleCalendarCallbackErrorForAccessToken(accessToken, {
       calendar_id: "primary",
       connected_at: null,
       disconnected_at: new Date().toISOString(),

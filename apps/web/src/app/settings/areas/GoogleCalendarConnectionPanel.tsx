@@ -1,5 +1,6 @@
 "use client";
 
+import { CANCELLED_CALENDAR_CONSENT } from "@/lib/googleCalendar/connectionErrorCopy";
 import { useEffect, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -110,8 +111,7 @@ function getFlashMessage() {
   if (errorCode === "access_denied") {
     return {
       severity: "warning" as const,
-      message:
-        "You didn't grant Google Calendar access, so nothing was connected.",
+      message: CANCELLED_CALENDAR_CONSENT,
     };
   }
 

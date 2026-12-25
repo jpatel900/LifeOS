@@ -210,6 +210,43 @@ export async function getGoogleCalendarStoredConnectionForAccessToken(
   };
 }
 
+// A callback failure can race another tab completing consent. Never replace
+// a connected row, including one inserted between these two statements.
+export async function recordGoogleCalendarCallbackErrorForAccessToken(
+  accessToken: string,
+  row: Pick<
+    GoogleCalendarConnectionRow,
+    | "user_id"
+    | "calendar_id"
+    | "connected_at"
+    | "disconnected_at"
+    | "granted_scopes_json"
+    | "last_error_json"
+  > & { status: "error" },
+) {
+  assertServerRuntime();
+  const { user } = await requireSupabaseServerUser(accessToken);
+  if (user.id !== row.user_id)
+    throw new Error("Google Calendar connection user mismatch.");
+  const table = requireSupabaseServiceRoleClient().from(
+    "google_calendar_connections",
+  );
+  const { user_id, ...diagnostic } = row;
+  const { data, error } = await table
+    .update(diagnostic)
+    .eq("user_id", user_id)
+    .neq("status", "connected")
+    .select("id")
+    .maybeSingle();
+  if (error) throw new Error(getSupabaseMessage(error));
+  if (data) return;
+  const inserted = await table.upsert(
+    { ...row, provider: "google_calendar" },
+    { onConflict: "user_id", ignoreDuplicates: true },
+  );
+  if (inserted.error) throw new Error(getSupabaseMessage(inserted.error));
+}
+
 export async function upsertGoogleCalendarConnectionForAccessToken(
   accessToken: string,
   row: GoogleCalendarConnectionRow,

@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   isGoogleCalendarOAuthStateValid: vi.fn(),
   readGoogleCalendarOAuthStateCookie: vi.fn(),
   requireSupabaseServerUser: vi.fn(),
+  recordGoogleCalendarCallbackErrorForAccessToken: vi.fn(),
   upsertGoogleCalendarConnectionForAccessToken: vi.fn(),
 }));
 
@@ -48,6 +49,8 @@ vi.mock("@/lib/supabase/server", () => ({
 vi.mock("@/lib/googleCalendar/server", () => ({
   getGoogleCalendarStoredConnectionForAccessToken:
     mocks.getGoogleCalendarStoredConnectionForAccessToken,
+  recordGoogleCalendarCallbackErrorForAccessToken:
+    mocks.recordGoogleCalendarCallbackErrorForAccessToken,
   upsertGoogleCalendarConnectionForAccessToken:
     mocks.upsertGoogleCalendarConnectionForAccessToken,
 }));
@@ -321,7 +324,7 @@ describe("google-calendar callback route", () => {
 
       expect(response.status).toBe(307);
       expect(
-        mocks.upsertGoogleCalendarConnectionForAccessToken,
+        mocks.recordGoogleCalendarCallbackErrorForAccessToken,
       ).toHaveBeenCalledWith(
         "supabase-access-token",
         expect.objectContaining({
@@ -356,7 +359,7 @@ describe("google-calendar callback route", () => {
         "googleCalendarError=callback_failed",
       );
       expect(
-        mocks.upsertGoogleCalendarConnectionForAccessToken,
+        mocks.recordGoogleCalendarCallbackErrorForAccessToken,
       ).toHaveBeenCalledWith(
         "supabase-access-token",
         expect.objectContaining({
@@ -401,7 +404,7 @@ describe("google-calendar callback route", () => {
         "googleCalendarError=callback_failed",
       );
       expect(
-        mocks.upsertGoogleCalendarConnectionForAccessToken,
+        mocks.recordGoogleCalendarCallbackErrorForAccessToken,
       ).toHaveBeenCalledWith(
         "supabase-access-token",
         expect.objectContaining({
