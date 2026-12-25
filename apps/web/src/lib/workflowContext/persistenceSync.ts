@@ -77,6 +77,7 @@ export type TaskReviewPersistenceResult =
 
 export interface PersistenceSyncDeps {
   resolvePlacementKey?(blockId: string): string | undefined;
+  resolvePlacementProposal?(blockId: string): string | null;
   persistedAreasRef: MutableRefObject<Area[]>;
   persistedCaptureIdByLocalIdRef: MutableRefObject<Map<string, string>>;
   persistedTaskIdByLocalIdRef: MutableRefObject<Map<string, string>>;
@@ -700,6 +701,12 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     try {
       journalled = await journalPlanUnplacementWrite({
         workflowBlockId: localBlockId,
+        persistedProposalId: localBlock?.proposal_id
+          ? persistedIdForLocalId(
+              localBlock.proposal_id,
+              persistedProposalIdByLocalIdRef.current,
+            )
+          : deps.resolvePlacementProposal?.(localBlockId),
         persistedTaskId: localBlock?.task_id
           ? persistedIdForLocalId(
               localBlock.task_id,
@@ -1177,6 +1184,9 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
         workflowTaskId: localSession.task_id,
         persistedTaskId,
         workflowBlockId: localSession.calendar_block_id,
+        persistedProposalId: localSession?.calendar_block_id
+          ? deps.resolvePlacementProposal?.(localSession.calendar_block_id)
+          : null,
         placementWriteId: localSession?.calendar_block_id
           ? deps.resolvePlacementKey?.(localSession.calendar_block_id)
           : undefined,
@@ -1250,6 +1260,9 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
         workflowTaskId: localTaskId,
         persistedTaskId,
         workflowBlockId: localSession?.calendar_block_id ?? null,
+        persistedProposalId: localSession?.calendar_block_id
+          ? deps.resolvePlacementProposal?.(localSession.calendar_block_id)
+          : null,
         placementWriteId: localSession?.calendar_block_id
           ? deps.resolvePlacementKey?.(localSession.calendar_block_id)
           : undefined,

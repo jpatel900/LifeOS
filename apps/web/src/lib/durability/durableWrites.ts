@@ -278,6 +278,7 @@ export interface ReviewWritePayload {
  * exactly that.
  */
 export interface ExecutionSessionWritePayload {
+  persisted_proposal_id?: string | null;
   placement_write_id?: string;
   /** Workflow-local task id, so replay can re-resolve if needed. */
   workflow_task_id: string;
@@ -393,6 +394,7 @@ export interface JournalWinInput {
 }
 
 export interface JournalExecutionSessionInput {
+  persistedProposalId?: string | null;
   placementWriteId?: string;
   /** Shared by all tabs restoring the same running clock. */
   clientWriteId?: string;
@@ -509,6 +511,9 @@ export function journalExecutionSessionWrite(
     entity: "execution_session",
     clientWriteId: input.clientWriteId,
     payload: {
+      ...(input.persistedProposalId
+        ? { persisted_proposal_id: input.persistedProposalId }
+        : {}),
       ...(input.placementWriteId
         ? { placement_write_id: input.placementWriteId }
         : {}),
@@ -684,6 +689,7 @@ export interface RollupWritePayload {
  * placement, or unplan a block the account already holds.
  */
 export interface PlanUnplacementWritePayload extends CompensatingWritePayload {
+  persisted_proposal_id?: string | null;
   persisted_task_id?: string | null;
   /** Workflow-local block id, so replay can re-resolve if needed. */
   workflow_block_id: string;
@@ -772,6 +778,7 @@ export interface JournalRollupInput {
 }
 
 export interface JournalPlanUnplacementInput {
+  persistedProposalId?: string | null;
   persistedTaskId?: string | null;
   workflowBlockId: string;
   persistedBlockId: string | null;
@@ -837,6 +844,9 @@ export function journalPlanUnplacementWrite(
   return enqueuePendingWrite<PlanUnplacementWritePayload>({
     entity: "plan_unplacement",
     payload: {
+      ...(input.persistedProposalId
+        ? { persisted_proposal_id: input.persistedProposalId }
+        : {}),
       ...(input.persistedTaskId
         ? { persisted_task_id: input.persistedTaskId }
         : {}),
@@ -1092,7 +1102,10 @@ export interface DurableWriteServerOps {
     args: SyncPlanUnplacementArgs,
   ): Promise<{ provider: "mock" | "supabase" }>;
   /** Only a successful account lookup can establish that the placement is absent. */
-  findPlacementBlockId?(key: string): Promise<string | null>;
+  findPlacementBlockId?(
+    key: string,
+    proposalId?: string | null,
+  ): Promise<string | null>;
   closedTaskHasNoBlocks?(taskId: string): Promise<boolean>;
   resolvePlacementTaskId?(blockId: string): string | null;
   /** Late resolution of the block id for an unplan journalled before it synced. */
@@ -1295,6 +1308,7 @@ async function recoverMissingBlock(
   localId: string,
   key: string | null | undefined,
   taskId: string | null | undefined,
+  proposalId?: string | null,
 ): Promise<string | null | undefined> {
   const session = guardDeviceAccount();
   const placements = await listPendingWrites("plan_placement");
@@ -1308,7 +1322,9 @@ async function recoverMissingBlock(
   )
     return undefined;
   if (key && ops.findPlacementBlockId) {
-    const block = await ops.findPlacementBlockId(key);
+    const block = proposalId
+      ? await ops.findPlacementBlockId(key, proposalId)
+      : await ops.findPlacementBlockId(key);
     session.assertCurrent();
     return block;
   }
@@ -1356,6 +1372,7 @@ function executionSessionHandler(ops: DurableWriteServerOps) {
         payload.workflow_block_id,
         payload.placement_write_id,
         taskId,
+        payload.persisted_proposal_id,
       );
       session.assertCurrent();
       if (recovered === undefined)
@@ -1659,6 +1676,7 @@ function planUnplacementHandler(ops: DurableWriteServerOps) {
         payload.supersedes_client_write_id,
         payload.persisted_task_id ??
           ops.resolvePlacementTaskId?.(payload.workflow_block_id),
+        payload.persisted_proposal_id,
       );
       session.assertCurrent();
       if (recovered === null) return;

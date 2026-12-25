@@ -3,6 +3,7 @@
 // same task lock. Only synthetic seeded accounts and task-scoped rows are used.
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { closedTaskHasNoBlocks } from "../lib/durability/closedPlacement";
 import { promisify } from "node:util";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it } from "vitest";
@@ -295,6 +296,38 @@ describeLocalRls("place_time_block concurrent replay", () => {
         .single();
       expect(current.error).toBeNull();
       expect(current.data?.status).toBe("done");
+    } finally {
+      await cleanup(client, taskId);
+    }
+  });
+
+  it("S1: the owner-scoped recovery join excludes historical blocks and sees open ones", async () => {
+    const client = await signIn(userA);
+    const taskId = await seedTask(client, userA);
+    try {
+      const placed = await client.rpc(
+        "place_time_block",
+        placementArgs(taskId, randomUUID()),
+      );
+      expect(placed.error).toBeNull();
+      const closed = await client
+        .from("tasks")
+        .update({ status: "done" })
+        .eq("id", taskId)
+        .select("status")
+        .single();
+      expect(closed.error).toBeNull();
+      expect(closed.data?.status).toBe("done");
+      expect(await closedTaskHasNoBlocks(client, taskId)).toBe(false);
+      const cancelled = await client
+        .from("calendar_blocks")
+        .update({ status: "cancelled" })
+        .eq("id", placed.data.block.id)
+        .select("status")
+        .single();
+      expect(cancelled.error).toBeNull();
+      expect(cancelled.data?.status).toBe("cancelled");
+      expect(await closedTaskHasNoBlocks(client, taskId)).toBe(true);
     } finally {
       await cleanup(client, taskId);
     }

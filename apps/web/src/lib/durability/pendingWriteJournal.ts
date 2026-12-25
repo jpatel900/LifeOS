@@ -460,6 +460,47 @@ export async function markPendingWriteSynced(
   }
 }
 
+/** Pre-key undo records rely on the task id of a now-obsolete device block.
+ * Amend only still-pending rows in one transaction, never recreate an undo
+ * consumed by another tab or replace its ownership or failure history. */
+export async function rememberLegacyUndoTasks(
+  stale: ReadonlyArray<{ blockId: string; taskId: string }>,
+  isCurrent: () => boolean,
+): Promise<void> {
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const rows = await requestToPromise(
+      store.getAll() as IDBRequest<PendingWrite[]>,
+    );
+    if (isCurrent()) {
+      for (const row of rows) {
+        if (row.entity !== "plan_unplacement" || !maySendAs(row.owner_user_id))
+          continue;
+        const payload = row.payload;
+        if (
+          payload.persisted_block_id ||
+          payload.persisted_task_id ||
+          payload.supersedes_client_write_id
+        )
+          continue;
+        const staleBlock = stale.find(
+          (block) => block.blockId === payload.workflow_block_id,
+        );
+        if (staleBlock)
+          store.put({
+            ...row,
+            payload: { ...payload, persisted_task_id: staleBlock.taskId },
+          });
+      }
+    }
+    await transactionDone(tx);
+  } finally {
+    db.close();
+  }
+}
+
 export async function pendingWriteCount(
   entity?: PendingWriteEntity,
 ): Promise<number> {

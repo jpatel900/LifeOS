@@ -379,6 +379,7 @@ export interface PlaceTimeBlockInput {
 export async function findPlacedCalendarBlockIdByClientWriteId(
   client: MinimalSupabaseClient,
   clientWriteId: string,
+  originalProposalId?: string | null,
 ): Promise<string | null> {
   const normalizedClientWriteId = clientWriteId.trim();
   if (!normalizedClientWriteId) {
@@ -412,9 +413,12 @@ export async function findPlacedCalendarBlockIdByClientWriteId(
   if (proposalError) {
     throw toPersistenceWriteError(proposalError);
   }
-  if (!proposalData) return null;
-
-  const proposalId = (proposalData as { id?: unknown }).id;
+  // The accepted-proposal receipt can predate this placement key. In
+  // that case look up the block by the original account proposal instead.
+  if (!proposalData && !originalProposalId) return null;
+  const proposalId = proposalData
+    ? (proposalData as { id?: unknown }).id
+    : originalProposalId;
   if (typeof proposalId !== "string" || !proposalId) {
     throw new Error("Saved plan lookup returned no proposal id.");
   }

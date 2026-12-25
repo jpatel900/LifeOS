@@ -213,6 +213,7 @@ import {
 } from "./durability/durableWrites";
 import {
   clearPendingWrites,
+  rememberLegacyUndoTasks,
   listPendingWrites,
   visiblePendingWriteCount,
   type PendingWrite,
@@ -1009,6 +1010,14 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             ),
             placements,
           );
+          if (stale.length) {
+            // A pre-key undo relies on the task named by the device block.
+            // Preserve that identity before the refresh removes its only copy.
+            await rememberLegacyUndoTasks(stale, () =>
+              accountSnapshotReadIsCurrent(read),
+            );
+            if (!accountSnapshotReadIsCurrent(read)) return;
+          }
           for (const refusal of stale)
             dispatch({ type: "refusePlacement", ...refusal });
           if (stale.length)
@@ -1435,8 +1444,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           const result = await unplanCalendarBlock(client, args.block_id);
           return { provider: result.provider };
         },
-        findPlacementBlockId: (key) =>
-          findPlacedCalendarBlockIdByClientWriteId(client, key),
+        findPlacementBlockId: (key, proposalId) =>
+          findPlacedCalendarBlockIdByClientWriteId(client, key, proposalId),
         closedTaskHasNoBlocks: (taskId) =>
           closedTaskHasNoBlocks(client, taskId),
         resolvePlacementTaskId: (blockId) => {
@@ -1546,6 +1555,17 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     mountedRef.current &&
     snapshotCursor(stateRef.current).epoch === persistenceEpoch;
   const persistenceOps: PersistenceSyncOps = createPersistenceSync({
+    resolvePlacementProposal: (blockId) => {
+      const proposalId = stateRef.current.calendarBlocks.find(
+        (row) => row.id === blockId,
+      )?.proposal_id;
+      return proposalId
+        ? persistedIdForLocalId(
+            proposalId,
+            persistedProposalIdByLocalIdRef.current,
+          )
+        : null;
+    },
     resolvePlacementKey: (blockId) =>
       stateRef.current.calendarBlocks.find((row) => row.id === blockId)
         ?.placement_write_id,

@@ -832,14 +832,12 @@ describe("closed task placement refusal", () => {
       .mockResolvedValue({ provider: "supabase" });
     await replayDurableWrites(
       serverOps({
-        syncPlanPlacement: vi
-          .fn()
-          .mockResolvedValue({
-            provider: "supabase",
-            refused: "task_finished",
-            persistedBlockId: null,
-            persistedProposalId: null,
-          }),
+        syncPlanPlacement: vi.fn().mockResolvedValue({
+          provider: "supabase",
+          refused: "task_finished",
+          persistedBlockId: null,
+          persistedProposalId: null,
+        }),
         findPlacementBlockId: async () => "other-tab-block",
         syncExecutionSession,
       }),
@@ -898,6 +896,33 @@ describe("closed task placement refusal", () => {
     },
   );
 
+  it("keeps the accepted proposal as a second lookup when the placement key missed", async () => {
+    const saved = await journalExecutionSessionWrite({
+      ...lateSession,
+      persistedProposalId: "original-proposal",
+    });
+    const findPlacementBlockId = vi.fn(
+      async (_key: string, proposal?: string | null) =>
+        proposal === "original-proposal" ? "accepted-block" : null,
+    );
+    const syncExecutionSession = vi
+      .fn()
+      .mockResolvedValue({ provider: "supabase" });
+    await replayDurableWrites(
+      serverOps({ findPlacementBlockId, syncExecutionSession }),
+    );
+    expect(findPlacementBlockId).toHaveBeenCalledWith(
+      "placement-other-tab",
+      "original-proposal",
+    );
+    expect(syncExecutionSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        calendar_block_id: "accepted-block",
+        client_write_id: saved.client_write_id,
+        actual_minutes: 42,
+      }),
+    );
+  });
   it("only retires a late undo after a successful empty placement lookup", async () => {
     await journalPlanUnplacementWrite({
       workflowBlockId: "block-local",
