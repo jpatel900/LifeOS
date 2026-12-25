@@ -271,6 +271,121 @@ function accountId(
     id
   );
 }
+/** Only inspect unconfirmed device placements present before this account read.
+ * A missing journal or an account echo is never evidence of refusal. */
+export function orphanedPlacements(
+  state: WorkflowState,
+  cursor: SnapshotCursor,
+  closed: Set<string>,
+  remote: WorkflowState["calendarBlocks"],
+  queued: ReadonlyArray<{
+    client_write_id: string;
+    payload: Record<string, unknown>;
+  }>,
+) {
+  return state.calendarBlocks.flatMap((block) => {
+    const taskId = block.task_id && accountId(state, "tasks", block.task_id);
+    const creation =
+      state.snapshotOwnership?.rows.calendarBlocks?.[block.id]?.creation;
+    if (
+      !taskId ||
+      !closed.has(taskId) ||
+      block.google_event_id ||
+      !creation?.pending ||
+      creation.revision > cursor.revision ||
+      accountId(state, "calendarBlocks", block.id) !== block.id ||
+      queued.some((row) =>
+        block.placement_write_id
+          ? row.client_write_id === block.placement_write_id
+          : row.payload.workflow_block_id === block.id,
+      ) ||
+      remote.some(
+        (row) =>
+          row.task_id === taskId &&
+          (row.id === block.id ||
+            Date.parse(row.start_at) === Date.parse(block.start_at)),
+      )
+    )
+      return [];
+    return [
+      { taskId, blockId: block.id, proposalId: block.proposal_id ?? null },
+    ];
+  });
+}
+
+/** Undo only the optimistic rows and status debt for a refused placement.
+ * The authoritative state (done, dropped or archived) comes from readback. */
+export function releaseRefusedPlacement(
+  state: WorkflowState,
+  refusal: {
+    taskId: string;
+    blockId: string | null;
+    proposalId: string | null;
+  },
+): WorkflowState {
+  const metadata = copy(state);
+  const target = accountId(state, "tasks", refusal.taskId);
+  const ownsTask = (id: string | null) =>
+    !!id && accountId(state, "tasks", id) === target;
+  const block = state.calendarBlocks.find(
+    (item) =>
+      item.id === refusal.blockId &&
+      ownsTask(item.task_id) &&
+      !item.google_event_id,
+  );
+  const proposal = state.timeBlockProposals.find(
+    (item) =>
+      refusal.proposalId !== null &&
+      accountId(state, "timeBlockProposals", item.id) ===
+        accountId(state, "timeBlockProposals", refusal.proposalId) &&
+      ownsTask(item.task_id),
+  );
+  if (!block && !proposal) return state;
+  const placementRevision = block
+    ? metadata.rows.calendarBlocks?.[ownerId(state, "calendarBlocks", block.id)]
+        ?.creation?.revision
+    : undefined;
+  if (block)
+    delete metadata.rows.calendarBlocks?.[
+      ownerId(state, "calendarBlocks", block.id)
+    ];
+  if (proposal)
+    delete metadata.rows.timeBlockProposals?.[
+      ownerId(state, "timeBlockProposals", proposal.id)
+    ];
+  const task = metadata.rows.tasks?.[ownerId(state, "tasks", target)];
+  delete task?.fields.status;
+  // Placement also superseded other open suggestions. Only release marks
+  // written together with this status change. Keep later edits intact.
+  for (const row of state.timeBlockProposals) {
+    if (
+      !placementRevision ||
+      row.status !== "superseded" ||
+      !ownsTask(row.task_id)
+    )
+      continue;
+    const owner =
+      metadata.rows.timeBlockProposals?.[
+        ownerId(state, "timeBlockProposals", row.id)
+      ];
+    if (owner?.fields.status?.revision === placementRevision)
+      delete owner.fields.status;
+  }
+  return {
+    ...state,
+    snapshotOwnership: metadata,
+    calendarBlocks: state.calendarBlocks.filter((row) => row !== block),
+    timeBlockProposals: state.timeBlockProposals.filter(
+      (row) => row !== proposal,
+    ),
+    executionSessions: state.executionSessions.map((row) =>
+      block && row.calendar_block_id === block.id && ownsTask(row.task_id)
+        ? { ...row, calendar_block_id: null }
+        : row,
+    ),
+  };
+}
+
 export function snapshotAreaId(state: WorkflowState, id: string): string;
 export function snapshotAreaId(
   state: WorkflowState,
@@ -473,6 +588,40 @@ export function acknowledgeSnapshotCreation(
   for (const transfer of owner?.transfers ?? [])
     next = acknowledgeSnapshot(next, transfer);
   return next;
+}
+
+/** A retried acceptance can be acknowledged without a proposal when a
+ * different placement already exists. Retire only the original suggestion,
+ * never a subsequent edit or a proposal that has acquired its own identity. */
+export function retireMissingSuggestion(
+  state: WorkflowState,
+  taskId: string,
+  receipt: { id: string; start: string; end: string },
+) {
+  const { id, start, end } = receipt;
+  const row = state.timeBlockProposals.find((item) => item.id === id);
+  if (
+    !row ||
+    row.status !== "proposed" ||
+    !row.task_id ||
+    accountId(state, "tasks", row.task_id) !==
+      accountId(state, "tasks", taskId) ||
+    row.proposed_start !== start ||
+    row.proposed_end !== end ||
+    accountId(state, "timeBlockProposals", id) !== id ||
+    !state.snapshotOwnership?.rows.timeBlockProposals?.[id]?.creation?.pending
+  )
+    return state;
+  const next = acknowledgeSnapshotCreation(state, "proposals", id);
+  const metadata = copy(next);
+  delete metadata.rows.timeBlockProposals?.[id];
+  return {
+    ...next,
+    snapshotOwnership: metadata,
+    timeBlockProposals: next.timeBlockProposals.filter(
+      (item) => item.id !== id,
+    ),
+  };
 }
 
 export function registerDraftTransfer(

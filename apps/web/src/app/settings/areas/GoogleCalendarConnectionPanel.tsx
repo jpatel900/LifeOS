@@ -1,5 +1,6 @@
 "use client";
 
+import { CANCELLED_CALENDAR_CONSENT } from "@/lib/googleCalendar/connectionErrorCopy";
 import { useEffect, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -110,8 +111,7 @@ function getFlashMessage() {
   if (errorCode === "access_denied") {
     return {
       severity: "warning" as const,
-      message:
-        "You didn't grant Google Calendar access, so nothing was connected.",
+      message: CANCELLED_CALENDAR_CONSENT,
     };
   }
 
@@ -371,6 +371,16 @@ export function GoogleCalendarConnectionPanel() {
     return callback(data.session.access_token);
   }
 
+  // Neither a failed Connect nor a failed Disconnect changes the saved row.
+  // Keep it available so an earlier error cannot prevent removing access.
+  function showActionFailure(message: string) {
+    const failure = normalizePanelFailure(message);
+    setPanelState((current) =>
+      current.status === "ready" ? { ...current, ...failure } : current,
+    );
+    setActionState({ status: "idle" });
+  }
+
   async function handleConnect() {
     setActionState({ status: "submitting", action: "connect" });
 
@@ -397,21 +407,11 @@ export function GoogleCalendarConnectionPanel() {
 
       window.location.assign(payload.authorizeUrl);
     } catch (error) {
-      const normalized = normalizePanelFailure(
+      showActionFailure(
         error instanceof Error
           ? error.message
           : "Google Calendar connection could not start.",
       );
-      setPanelState({
-        status: "ready",
-        configured: true,
-        connected: false,
-        connection: null,
-        message: normalized.message,
-        reason: null,
-        severity: normalized.severity,
-      });
-      setActionState({ status: "idle" });
     }
   }
 
@@ -446,21 +446,11 @@ export function GoogleCalendarConnectionPanel() {
       });
       setActionState({ status: "idle" });
     } catch (error) {
-      const normalized = normalizePanelFailure(
+      showActionFailure(
         error instanceof Error
           ? error.message
           : "Google Calendar could not be disconnected.",
       );
-      setPanelState({
-        status: "ready",
-        configured: true,
-        connected: true,
-        connection: null,
-        message: normalized.message,
-        reason: null,
-        severity: normalized.severity,
-      });
-      setActionState({ status: "idle" });
     }
   }
 
@@ -546,7 +536,10 @@ export function GoogleCalendarConnectionPanel() {
                 variant="secondary"
                 onClick={handleDisconnect}
                 disabled={
-                  actionState.status === "submitting" || !panelState.connected
+                  actionState.status === "submitting" ||
+                  // Earlier callback failures could leave credentials on an error row.
+                  (!panelState.connected &&
+                    panelState.connection?.status !== "error")
                 }
               >
                 {actionState.status === "submitting" &&

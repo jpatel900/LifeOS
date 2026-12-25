@@ -2887,6 +2887,31 @@ describe("workflow data provider", () => {
     });
   });
 
+  it("passes through the account's closed task refusal without recording a placement", async () => {
+    const refusal = {
+      refused: "task_finished",
+      proposal: null,
+      block: null,
+      deduplicated: true,
+    };
+    const from = vi.fn();
+    const client = {
+      ...authenticatedClient(from),
+      rpc: vi.fn().mockResolvedValue({ data: refusal, error: null }),
+    } as unknown as MinimalSupabaseClient;
+    await expect(
+      placeTimeBlock(client, {
+        client_write_id: "stale-placement",
+        task_id: taskId,
+        proposal_id: null,
+        proposed_start: start,
+        proposed_end: end,
+        rationale_note: null,
+      }),
+    ).resolves.toEqual({ ...refusal, provider: "supabase" });
+    expect(from).not.toHaveBeenCalled();
+  });
+
   it("wraps known failures for placeTimeBlock replay", async () => {
     const rpc = vi.fn().mockResolvedValue({
       error: {

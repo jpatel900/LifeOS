@@ -127,9 +127,13 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
         supabaseAccessToken: accessToken,
       });
 
-      // Calendar hunt #7: a cancelled event (deleted in Google, which keeps
-      // it readable with status "cancelled") is not a write that landed.
-      if (remote.exists && remote.status !== "cancelled") {
+      // "primary" may now be a different account. A matching private
+      // marker proves this insert even if the original claim was lost.
+      if (
+        remote.exists &&
+        remote.status !== "cancelled" &&
+        remote.lifeosProposalId === proposal.id
+      ) {
         // Calendar hunt #1: heal with the same one-transaction placement the
         // create-event route uses, so the task is scheduled as well.
         const placement = await recordGoogleCalendarPlacementForAccessToken(
@@ -155,6 +159,28 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
         );
         result.succeeded += 1;
       } else {
+        // A miss releases a stale insert only on the exact calendar that
+        // claimed it. A later time still needs a fresh Google absence check.
+        const removed = !remote.exists || remote.status === "cancelled";
+        const claim = audit.request_summary_json;
+        if (
+          !removed ||
+          !connection.connected_at ||
+          !claim ||
+          typeof claim !== "object" ||
+          Array.isArray(claim) ||
+          !("calendar_id" in claim) ||
+          !("claim_connection_id" in claim) ||
+          !("claim_connected_at" in claim) ||
+          claim.calendar_id !== connection.calendar_id ||
+          claim.claim_connection_id !== connection.id ||
+          typeof claim.claim_connected_at !== "string" ||
+          Date.parse(claim.claim_connected_at) !==
+            Date.parse(connection.connected_at)
+        ) {
+          result.leftPending += 1;
+          continue;
+        }
         await updateExternalWriteEventResultForAccessToken(
           accessToken,
           audit.id,

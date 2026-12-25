@@ -76,6 +76,8 @@ export type TaskReviewPersistenceResult =
   | { status: "failed" | "persisted-refresh-failed"; error: unknown };
 
 export interface PersistenceSyncDeps {
+  resolvePlacementKey?(blockId: string): string | undefined;
+  resolvePlacementProposal?(blockId: string): string | null;
   persistedAreasRef: MutableRefObject<Area[]>;
   persistedCaptureIdByLocalIdRef: MutableRefObject<Map<string, string>>;
   persistedTaskIdByLocalIdRef: MutableRefObject<Map<string, string>>;
@@ -440,6 +442,7 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
       // `place_time_block` mints the row.
       persistedProposalId: null,
       workflowBlockId: localBlock.id,
+      clientWriteId: localBlock.placement_write_id,
       proposedStart: localProposal.proposed_start,
       proposedEnd: localProposal.proposed_end,
       rationale: localProposal.rationale,
@@ -453,6 +456,7 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
    * truth claim made about it, is identical.
    */
   async function journalAndReplayPlacement(input: {
+    clientWriteId?: string;
     workflowTaskId: string;
     persistedTaskId: string | null;
     workflowProposalId: string | null;
@@ -647,6 +651,7 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
         persistedProposalIdByLocalIdRef.current,
       ),
       workflowBlockId: localBlock?.id ?? null,
+      clientWriteId: localBlock?.placement_write_id,
       proposedStart: localProposal.proposed_start,
       proposedEnd: localProposal.proposed_end,
       rationale: localProposal.rationale,
@@ -664,34 +669,50 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
    * undo was not, and the next reconnect delivered a block the user had
    * explicitly deleted (#778 disclosed the exact sequence).
    *
-   * Both cases are now journalled, and the payload's
-   * `supersedes_client_write_id` is what tells them apart:
+   * Both cases are journalled with the placement key when available.
    *
    *  - the placement is STILL QUEUED -> the entry names it, and
    *    `resolveSupersededWrites` annuls both before either is dispatched. No
    *    network call is made, because none is owed: the account never heard
    *    about the block in the first place.
-   *  - the placement ALREADY LANDED -> the entry names nothing, survives the
-   *    pass, and its handler sends the real `unplan_calendar_block`.
+   *  - the placement LEFT THE QUEUE -> the handler checks the block alias
+   *    or the original key, since another tab may have seen a refusal.
    */
-  async function persistUnplannedBlock(localBlockId: string) {
+  async function persistUnplannedBlock(
+    localBlockId: string,
+    localBlock?: Phase2MockCalendarBlock,
+  ) {
     const persistedBlockId = persistedIdForLocalId(
       localBlockId,
       persistedBlockIdByLocalIdRef.current,
     );
 
-    // Matched on the workflow-local block id, which both halves carry and
-    // which exists whether or not the account has ever seen this block. The
-    // persisted id would be null in exactly the case that matters.
-    const supersedes = await findQueuedWriteToSupersede(
-      "plan_placement",
-      (payload) => payload.workflow_block_id === localBlockId,
-    );
+    // Prefer the key saved with the block. Old snapshots carried just the
+    // local id and still need to find the matching queued placement.
+    const supersedes =
+      localBlock?.placement_write_id ??
+      deps.resolvePlacementKey?.(localBlockId) ??
+      (await findQueuedWriteToSupersede(
+        "plan_placement",
+        (payload) => payload.workflow_block_id === localBlockId,
+      ));
 
     let journalled;
     try {
       journalled = await journalPlanUnplacementWrite({
         workflowBlockId: localBlockId,
+        persistedProposalId: localBlock?.proposal_id
+          ? persistedIdForLocalId(
+              localBlock.proposal_id,
+              persistedProposalIdByLocalIdRef.current,
+            )
+          : deps.resolvePlacementProposal?.(localBlockId),
+        persistedTaskId: localBlock?.task_id
+          ? persistedIdForLocalId(
+              localBlock.task_id,
+              persistedTaskIdByLocalIdRef.current,
+            )
+          : null,
         persistedBlockId,
         supersedesClientWriteId: supersedes,
       });
@@ -1163,6 +1184,12 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
         workflowTaskId: localSession.task_id,
         persistedTaskId,
         workflowBlockId: localSession.calendar_block_id,
+        persistedProposalId: localSession?.calendar_block_id
+          ? deps.resolvePlacementProposal?.(localSession.calendar_block_id)
+          : null,
+        placementWriteId: localSession?.calendar_block_id
+          ? deps.resolvePlacementKey?.(localSession.calendar_block_id)
+          : undefined,
         persistedBlockId,
         outcome,
         actualMinutes: actualMinutes ?? localSession.actual_minutes ?? 0,
@@ -1233,6 +1260,12 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
         workflowTaskId: localTaskId,
         persistedTaskId,
         workflowBlockId: localSession?.calendar_block_id ?? null,
+        persistedProposalId: localSession?.calendar_block_id
+          ? deps.resolvePlacementProposal?.(localSession.calendar_block_id)
+          : null,
+        placementWriteId: localSession?.calendar_block_id
+          ? deps.resolvePlacementKey?.(localSession.calendar_block_id)
+          : undefined,
         persistedBlockId,
         outcome: "blocked",
         actualMinutes: actualMinutes ?? localSession?.actual_minutes ?? 0,

@@ -29,14 +29,16 @@ export interface GoogleCalendarConnectionErrorCopy {
 // Codes LifeOS knows how to explain in plain words. Keys are Google's own
 // OAuth error identifiers (https://www.rfc-editor.org/rfc/rfc6749#section-5.2)
 // plus a few LifeOS-local codes used when Google never sent one at all.
+export const CANCELLED_CALENDAR_CONSENT =
+  "You didn't finish granting access, so nothing changed.";
+
 const KNOWN_ERROR_GLANCE_MESSAGES: Readonly<Record<string, string>> = {
   invalid_client: "Google didn't accept LifeOS's app credentials.",
   invalid_grant:
     "The sign-in code expired or was already used. Try connecting again.",
   redirect_uri_mismatch:
     "The app's return address doesn't match Google's records.",
-  access_denied:
-    "You didn't grant Google Calendar access, so nothing was connected.",
+  access_denied: CANCELLED_CALENDAR_CONSENT,
   refresh_token_missing:
     "Google didn't give LifeOS lasting permission, so the connection wasn't turned on. Connect again and allow access when Google asks. If it happens again, remove LifeOS from your Google Account's connected apps, then connect again.",
   missing_code:

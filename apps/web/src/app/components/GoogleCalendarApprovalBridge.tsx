@@ -10,11 +10,13 @@ import {
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser";
 import type { Phase2MockCalendarBlock, Phase2MockTask } from "@/lib/types";
 import { useWorkflow } from "@/lib/WorkflowContext";
+import { useCalendarCancellationWarning } from "./useCalendarCancellationWarning";
 import { cn } from "@/lib/utils";
 
 interface GoogleCalendarApprovalBridgeProps {
   /** null is the Plan sheet's All areas view. */
   cancelAreaId: string | null;
+  onCalendarWarning?(message: string): void;
   proposals: { proposal: Phase2TimeBlockProposal; task: Phase2MockTask }[];
   planned: { block: Phase2MockCalendarBlock; task: Phase2MockTask }[];
 }
@@ -40,7 +42,9 @@ export function GoogleCalendarApprovalBridge({
   proposals,
   planned,
   cancelAreaId,
+  onCalendarWarning,
 }: GoogleCalendarApprovalBridgeProps) {
+  const { show, warning } = useCalendarCancellationWarning();
   const { state, approveProposalGoogleWrite, cancelGoogleCalendarBlock } =
     useWorkflow();
   const [availability, setAvailability] = useState<BridgeAvailability>({
@@ -214,6 +218,10 @@ export function GoogleCalendarApprovalBridge({
     setNotice(null);
     const result = await cancelGoogleCalendarBlock(blockId);
     setBusyId(null);
+    if (result.eventNotFound) {
+      (onCalendarWarning ?? show)(result.message);
+      return;
+    }
     setNotice({
       tone: result.outcome === "cancelled" ? "confirm" : "problem",
       message: result.message,
@@ -311,6 +319,7 @@ export function GoogleCalendarApprovalBridge({
           </div>
         );
       })}
+      {warning}
       {notice?.tone === "confirm" ? (
         <p
           role="status"

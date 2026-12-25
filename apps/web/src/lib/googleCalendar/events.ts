@@ -43,6 +43,8 @@ export interface InsertGoogleCalendarEventResult {
 
 export interface GoogleCalendarEventReadResult {
   exists: boolean;
+  /** A 404 is ambiguous when the owner has reconnected a different calendar. */
+  notFound?: boolean;
   googleEventId: string;
   googleEventEtag: string | null;
   lifeosProposalId: string | null;
@@ -59,6 +61,7 @@ interface DeleteGoogleCalendarEventParams {
 
 export type DeleteGoogleCalendarEventResult =
   | { status: "deleted" }
+  | { status: "not_found" }
   | { status: "already_gone" };
 
 export class GoogleCalendarMissingEtagError extends Error {
@@ -214,6 +217,7 @@ export async function getGoogleCalendarEventForConnection(
   if (response.status === 404 || response.status === 410) {
     return {
       exists: false,
+      notFound: response.status === 404,
       googleEventId: params.eventId,
       googleEventEtag: null,
       lifeosProposalId: null,
@@ -448,7 +452,10 @@ export async function deleteGoogleCalendarEventForConnection(
     },
   );
 
-  if (response.status === 404 || response.status === 410) {
+  if (response.status === 404) {
+    return { status: "not_found" };
+  }
+  if (response.status === 410) {
     return { status: "already_gone" };
   }
 

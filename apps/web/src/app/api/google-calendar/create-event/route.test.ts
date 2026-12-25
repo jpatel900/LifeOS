@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  requireSupabaseServiceRoleClient: vi.fn(),
+  getGoogleCalendarEventForConnection: vi.fn(),
   acknowledgeGoogleCalendarFirstWriteWarningForAccessToken: vi.fn(),
   createCalendarBlockForProposalForAccessToken: vi.fn(),
   createPendingExternalWriteEventForAccessToken: vi.fn(),
@@ -35,6 +37,8 @@ vi.mock("@/lib/googleCalendar/server", () => ({
 }));
 
 vi.mock("@/lib/googleCalendar/events", () => ({
+  getGoogleCalendarEventForConnection:
+    mocks.getGoogleCalendarEventForConnection,
   insertGoogleCalendarEventForConnection:
     mocks.insertGoogleCalendarEventForConnection,
   resolveGoogleCalendarWriteAccessToken:
@@ -71,6 +75,7 @@ vi.mock("@/lib/planning/server", () => ({
 }));
 
 vi.mock("@/lib/supabase/server", () => ({
+  requireSupabaseServiceRoleClient: mocks.requireSupabaseServiceRoleClient,
   requireSupabaseServerUser: mocks.requireSupabaseServerUser,
 }));
 
@@ -396,6 +401,88 @@ describe("google-calendar create-event route", () => {
         }),
       );
 
+    it("approves a later time after reconciling a crashed insert and rechecking its 404", async () => {
+      const {
+        reconcilePendingGoogleCalendarInsertAuditsForAccessToken: reconcile,
+      } = await import("@/lib/externalWrites/reconciliation");
+      const events = await vi.importActual<
+        typeof import("@/lib/googleCalendar/events")
+      >("@/lib/googleCalendar/events");
+      const earlier = {
+        ...proposal,
+        id: sibling,
+        proposed_start: "2026-05-10T13:00:00Z",
+        proposed_end: "2026-05-10T14:00:00Z",
+      };
+      const audit = {
+        id: auditId,
+        user_id: user.id,
+        area_id: proposal.area_id,
+        provider: "google_calendar",
+        operation: "calendar.events.insert",
+        target_type: "time_block_proposal",
+        target_id: sibling,
+        request_summary_json: {
+          claim_task_id: proposal.task_id,
+          claim_connection_id: connection.id,
+          claim_connected_at: connection.connected_at,
+          calendar_id: connection.calendar_id,
+        },
+        result_summary_json: {},
+        result_status: "pending",
+        error_message: null,
+        created_at: "2026-05-09T09:00:00Z",
+      };
+      const query = {
+        from: vi.fn().mockReturnThis(),
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        lte: vi.fn().mockReturnThis(),
+        order: async () => ({ data: [audit], error: null }),
+      };
+      mocks.requireSupabaseServiceRoleClient.mockReturnValue(query);
+      mocks.getTimeBlockProposalForAccessToken.mockResolvedValueOnce(earlier);
+      mocks.updateExternalWriteEventResultForAccessToken.mockImplementationOnce(
+        async (_, id, result) => {
+          if (id === auditId) audit.result_status = result.resultStatus;
+        },
+      );
+      // Model the claim RPC boundary. Pending attempts cannot be vouched absent.
+      mocks.claimGoogleCalendarApprovalForAccessToken.mockImplementation(
+        async (_, claim) => {
+          if (audit.result_status !== "failed")
+            throw new Error("insert pending");
+          if (!claim.absentAttemptIds?.includes(auditId)) throw conflict();
+          return { id: "550e8400-e29b-41d4-a716-446655440701" };
+        },
+      );
+      const read = vi.fn(async () => new Response(null, { status: 404 }));
+      vi.stubGlobal("fetch", read);
+      try {
+        mocks.getGoogleCalendarEventForConnection.mockImplementationOnce(
+          (params) =>
+            events.getGoogleCalendarEventForConnection({
+              ...params,
+              providerAccessToken: "synthetic",
+            }),
+        );
+        mocks.isProposalEventGoneFromGoogle.mockImplementationOnce(
+          events.isProposalEventGoneFromGoogle,
+        );
+        expect(
+          await reconcile("synthetic", {
+            now: () => new Date("2026-05-09T12:00:00Z"),
+          }),
+        ).toEqual({ checked: 1, failed: 1, leftPending: 0, succeeded: 0 });
+        expect((await approve()).status).toBe(200);
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(
+          mocks.insertGoogleCalendarEventForConnection,
+        ).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
     it("retries the claim with the sibling vouched absent when Google says it is gone", async () => {
       mocks.claimGoogleCalendarApprovalForAccessToken
         .mockRejectedValueOnce(conflict())

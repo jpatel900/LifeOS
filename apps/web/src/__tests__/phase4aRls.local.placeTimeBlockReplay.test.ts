@@ -3,6 +3,7 @@
 // same task lock. Only synthetic seeded accounts and task-scoped rows are used.
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { closedTaskHasNoBlocks } from "../lib/durability/closedPlacement";
 import { promisify } from "node:util";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it } from "vitest";
@@ -190,6 +191,197 @@ async function holdUntilBothReplaysWait(taskId: string) {
 }
 
 describeLocalRls("place_time_block concurrent replay", () => {
+  it.each(["done", "dropped", "archived"])(
+    "S1: a late placement from another device cannot reopen a %s task",
+    async (status) => {
+      const a = await signIn(userA);
+      const b = await signIn(userA);
+      const taskId = await seedTask(a, userA);
+      try {
+        const intent = placementArgs(taskId, randomUUID());
+        const seen = await b
+          .from("tasks")
+          .select("status")
+          .eq("id", taskId)
+          .single();
+        expect(seen.error).toBeNull();
+        expect(seen.data?.status).toBe("active");
+        const closed = await a
+          .from("tasks")
+          .update({ status })
+          .eq("id", taskId)
+          .select("status")
+          .single();
+        expect(closed.error).toBeNull();
+        expect(closed.data?.status).toBe(status);
+        const late = await b.rpc("place_time_block", intent);
+        expect(late.error).toBeNull();
+        expect.soft(late.data).toMatchObject({
+          refused: "task_finished",
+          proposal: null,
+          block: null,
+          deduplicated: true,
+        });
+        const current = await a
+          .from("tasks")
+          .select("status")
+          .eq("id", taskId)
+          .single();
+        expect(current.error).toBeNull();
+        expect.soft(current.data?.status).toBe(status);
+        for (const table of ["calendar_blocks", "time_block_proposals"]) {
+          const rows = await a.from(table).select("id").eq("task_id", taskId);
+          expect(rows.error).toBeNull();
+          expect(rows.data, table).toEqual([]);
+        }
+      } finally {
+        await cleanup(a, taskId);
+      }
+    },
+  );
+
+  it("S1: refuses a pending proposal after Done without changing it", async () => {
+    const client = await signIn(userA);
+    const taskId = await seedTask(client, userA);
+    try {
+      const args = placementArgs(taskId, randomUUID());
+      const pending = await client
+        .from("time_block_proposals")
+        .insert({
+          user_id: userA.id,
+          area_id: userA.areaId,
+          task_id: taskId,
+          proposed_start: args.p_proposed_start,
+          proposed_end: args.p_proposed_end,
+          status: "proposed",
+        })
+        .select("*")
+        .single();
+      expect(pending.error).toBeNull();
+      const done = await client
+        .from("tasks")
+        .update({ status: "done" })
+        .eq("id", taskId)
+        .select("status")
+        .single();
+      expect(done.error).toBeNull();
+      expect(done.data?.status).toBe("done");
+      const late = await client.rpc("place_time_block", {
+        ...args,
+        p_proposal_id: pending.data!.id,
+      });
+      expect(late.error).toBeNull();
+      expect(late.data).toMatchObject({
+        refused: "task_finished",
+        proposal: null,
+        block: null,
+        deduplicated: true,
+      });
+      const rows = await client
+        .from("time_block_proposals")
+        .select("*")
+        .eq("task_id", taskId);
+      expect(rows.error).toBeNull();
+      expect(rows.data).toEqual([pending.data]);
+      const blocks = await client
+        .from("calendar_blocks")
+        .select("id")
+        .eq("task_id", taskId);
+      expect(blocks.error).toBeNull();
+      expect(blocks.data).toEqual([]);
+      const current = await client
+        .from("tasks")
+        .select("status")
+        .eq("id", taskId)
+        .single();
+      expect(current.error).toBeNull();
+      expect(current.data?.status).toBe("done");
+    } finally {
+      await cleanup(client, taskId);
+    }
+  });
+
+  it("S1: the owner-scoped recovery join excludes historical blocks and sees open ones", async () => {
+    const client = await signIn(userA);
+    const taskId = await seedTask(client, userA);
+    try {
+      const placed = await client.rpc(
+        "place_time_block",
+        placementArgs(taskId, randomUUID()),
+      );
+      expect(placed.error).toBeNull();
+      const closed = await client
+        .from("tasks")
+        .update({ status: "done" })
+        .eq("id", taskId)
+        .select("status")
+        .single();
+      expect(closed.error).toBeNull();
+      expect(closed.data?.status).toBe("done");
+      expect(await closedTaskHasNoBlocks(client, taskId)).toBe(false);
+      const cancelled = await client
+        .from("calendar_blocks")
+        .update({ status: "cancelled" })
+        .eq("id", placed.data.block.id)
+        .select("status")
+        .single();
+      expect(cancelled.error).toBeNull();
+      expect(cancelled.data?.status).toBe("cancelled");
+      expect(await closedTaskHasNoBlocks(client, taskId)).toBe(true);
+    } finally {
+      await cleanup(client, taskId);
+    }
+  });
+
+  it("S1: scheduled work can still be placed and both receipts survive Done", async () => {
+    const client = await signIn(userA);
+    const taskId = await seedTask(client, userA);
+    try {
+      const scheduled = await client
+        .from("tasks")
+        .update({ status: "scheduled" })
+        .eq("id", taskId)
+        .select("status")
+        .single();
+      expect(scheduled.error).toBeNull();
+      expect(scheduled.data?.status).toBe("scheduled");
+      const args = placementArgs(taskId, randomUUID());
+      const first = await client.rpc("place_time_block", args);
+      expect(first.error).toBeNull();
+      expect(first.data.deduplicated).toBe(false);
+      const done = await client
+        .from("tasks")
+        .update({ status: "done" })
+        .eq("id", taskId)
+        .select("status")
+        .single();
+      expect(done.error).toBeNull();
+      expect(done.data?.status).toBe("done");
+      for (const intent of [
+        args,
+        placementArgs(taskId, randomUUID(), first.data.proposal.id),
+      ]) {
+        const replay = await client.rpc("place_time_block", intent);
+        expect(replay.error).toBeNull();
+        expect(replay.data).toMatchObject({
+          proposal: { id: first.data.proposal.id },
+          block: { id: first.data.block.id },
+          deduplicated: true,
+        });
+        expect(replay.data.refused).toBeUndefined();
+      }
+      const current = await client
+        .from("tasks")
+        .select("status")
+        .eq("id", taskId)
+        .single();
+      expect(current.error).toBeNull();
+      expect(current.data?.status).toBe("done");
+    } finally {
+      await cleanup(client, taskId);
+    }
+  });
+
   it.each([false, true])(
     "returns one placement to both callers (existing proposal: %s)",
     async (existingProposal) => {

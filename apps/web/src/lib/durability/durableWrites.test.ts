@@ -15,6 +15,7 @@ import {
   type DurableWriteServerOps,
 } from "./durableWrites";
 import { listPendingWrites, pendingWriteCount } from "./pendingWriteJournal";
+import { setDeviceAccount } from "./deviceAccount";
 
 /**
  * #737-A slice 2: the win/review durable-write dispatcher.
@@ -809,6 +810,346 @@ describe("journalCaptureWrite / capture replay", () => {
     expect(summary).toMatchObject({ synced: 0, failed: 1, skipped: 0 });
     expect(await pendingWriteCount("capture")).toBe(1);
   });
+});
+
+describe("closed task placement refusal", () => {
+  it("does not detach another tab's session when its local block and task ids coincide", async () => {
+    const refused = await journalPlanPlacementWrite({
+      clientWriteId: "first-placement",
+      workflowTaskId: "task-local",
+      persistedTaskId: PERSISTED_TASK,
+      workflowProposalId: null,
+      persistedProposalId: null,
+      workflowBlockId: "block-local",
+      proposedStart: "2026-05-08T14:00:00Z",
+      proposedEnd: "2026-05-08T15:00:00Z",
+      rationale: null,
+    });
+    expect(refused.client_write_id).toBe("first-placement");
+    const saved = await journalExecutionSessionWrite(lateSession);
+    const syncExecutionSession = vi
+      .fn()
+      .mockResolvedValue({ provider: "supabase" });
+    await replayDurableWrites(
+      serverOps({
+        syncPlanPlacement: vi.fn().mockResolvedValue({
+          provider: "supabase",
+          refused: "task_finished",
+          persistedBlockId: null,
+          persistedProposalId: null,
+        }),
+        findPlacementBlockId: async () => "other-tab-block",
+        syncExecutionSession,
+      }),
+    );
+    expect(syncExecutionSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        calendar_block_id: "other-tab-block",
+        client_write_id: saved.client_write_id,
+      }),
+    );
+  });
+
+  const lateSession = {
+    workflowTaskId: "task-local",
+    persistedTaskId: PERSISTED_TASK,
+    workflowBlockId: "block-local",
+    persistedBlockId: null,
+    placementWriteId: "placement-other-tab",
+    outcome: "completed",
+    actualMinutes: 42,
+    notes: null,
+  };
+
+  it.each([null, "account-block"])(
+    "recovers late minutes after another tab drained the placement (block: %s)",
+    async (blockId) => {
+      const saved = await journalExecutionSessionWrite(lateSession);
+      const unrelated = await journalExecutionSessionWrite({
+        ...lateSession,
+        workflowBlockId: "unrelated",
+        placementWriteId: "other-placement",
+      });
+      const findPlacementBlockId = vi.fn(async (key: string) => {
+        if (key === "other-placement") throw new Error("offline");
+        return blockId;
+      });
+      const syncExecutionSession = vi
+        .fn()
+        .mockResolvedValue({ provider: "supabase" });
+      await replayDurableWrites(
+        serverOps({ findPlacementBlockId, syncExecutionSession }),
+      );
+      expect(findPlacementBlockId).toHaveBeenCalledWith("placement-other-tab");
+      expect(syncExecutionSession).toHaveBeenCalledTimes(1);
+      expect(syncExecutionSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          task_id: PERSISTED_TASK,
+          client_write_id: saved.client_write_id,
+          calendar_block_id: blockId,
+          actual_minutes: 42,
+        }),
+      );
+      expect((await listPendingWrites()).map((w) => w.client_write_id)).toEqual(
+        [unrelated.client_write_id],
+      );
+    },
+  );
+
+  it("keeps the accepted proposal as a second lookup when the placement key missed", async () => {
+    const saved = await journalExecutionSessionWrite({
+      ...lateSession,
+      persistedProposalId: "original-proposal",
+    });
+    const findPlacementBlockId = vi.fn(
+      async (_key: string, proposal?: string | null) =>
+        proposal === "original-proposal" ? "accepted-block" : null,
+    );
+    const syncExecutionSession = vi
+      .fn()
+      .mockResolvedValue({ provider: "supabase" });
+    await replayDurableWrites(
+      serverOps({ findPlacementBlockId, syncExecutionSession }),
+    );
+    expect(findPlacementBlockId).toHaveBeenCalledWith(
+      "placement-other-tab",
+      "original-proposal",
+    );
+    expect(syncExecutionSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        calendar_block_id: "accepted-block",
+        client_write_id: saved.client_write_id,
+        actual_minutes: 42,
+      }),
+    );
+  });
+  it("only retires a late undo after a successful empty placement lookup", async () => {
+    await journalPlanUnplacementWrite({
+      workflowBlockId: "block-local",
+      persistedBlockId: null,
+      supersedesClientWriteId: "placement-other-tab",
+    });
+    const findPlacementBlockId = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(null);
+    const syncPlanUnplacement = vi.fn();
+    const ops = serverOps({ findPlacementBlockId, syncPlanUnplacement });
+    await replayDurableWrites(ops);
+    expect(await pendingWriteCount()).toBe(1);
+    await replayDurableWrites(ops);
+    expect(findPlacementBlockId).toHaveBeenCalledTimes(2);
+    expect(syncPlanUnplacement).not.toHaveBeenCalled();
+    expect(await pendingWriteCount()).toBe(0);
+  });
+
+  it("waits while the named placement is still queued", async () => {
+    const p = await journalPlanPlacementWrite({
+      workflowTaskId: "task-local",
+      persistedTaskId: PERSISTED_TASK,
+      workflowProposalId: null,
+      persistedProposalId: null,
+      workflowBlockId: "block-local",
+      proposedStart: "2026-12-25T02:00:00Z",
+      proposedEnd: "2026-12-25T03:00:00Z",
+      rationale: null,
+    });
+    await journalExecutionSessionWrite({
+      ...lateSession,
+      placementWriteId: p.client_write_id,
+    });
+    const findPlacementBlockId = vi.fn().mockResolvedValue(null);
+    const syncExecutionSession = vi.fn();
+    await replayDurableWrites(
+      serverOps({ findPlacementBlockId, syncExecutionSession }),
+    );
+    expect(findPlacementBlockId).not.toHaveBeenCalled();
+    expect(syncExecutionSession).not.toHaveBeenCalled();
+    expect(await pendingWriteCount()).toBe(2);
+  });
+
+  it("holds pre-key sessions and undos unless the closed account task has no blocks", async () => {
+    await journalExecutionSessionWrite({
+      ...lateSession,
+      placementWriteId: undefined,
+    });
+    await journalPlanUnplacementWrite({
+      workflowBlockId: "block-local",
+      persistedBlockId: null,
+      supersedesClientWriteId: null,
+    });
+    const closedTaskHasNoBlocks = vi.fn().mockResolvedValue(false);
+    const syncExecutionSession = vi
+      .fn()
+      .mockResolvedValue({ provider: "supabase" });
+    const syncPlanUnplacement = vi.fn();
+    const ops = serverOps({
+      closedTaskHasNoBlocks,
+      syncExecutionSession,
+      syncPlanUnplacement,
+      resolvePlacementTaskId: () => PERSISTED_TASK,
+    });
+    await replayDurableWrites(ops);
+    expect(await pendingWriteCount()).toBe(2);
+    closedTaskHasNoBlocks.mockResolvedValue(true);
+    await replayDurableWrites(ops);
+    expect(closedTaskHasNoBlocks).toHaveBeenCalledWith(PERSISTED_TASK);
+    expect(syncExecutionSession).toHaveBeenCalledWith(
+      expect.objectContaining({ calendar_block_id: null, actual_minutes: 42 }),
+    );
+    expect(syncPlanUnplacement).not.toHaveBeenCalled();
+    expect(await pendingWriteCount()).toBe(0);
+  });
+
+  it("holds a late session if the owner changes during lookup", async () => {
+    setDeviceAccount("A");
+    try {
+      await journalExecutionSessionWrite(lateSession);
+      const syncExecutionSession = vi.fn();
+      await replayDurableWrites(
+        serverOps({
+          findPlacementBlockId: async () => {
+            setDeviceAccount("B");
+            return null;
+          },
+          syncExecutionSession,
+        }),
+      );
+      expect(syncExecutionSession).not.toHaveBeenCalled();
+      setDeviceAccount("A");
+      expect(await pendingWriteCount()).toBe(1);
+    } finally {
+      setDeviceAccount(undefined);
+    }
+  });
+
+  it("cannot detach work or release a snapshot when the owner changes during the placement", async () => {
+    setDeviceAccount("A");
+    try {
+      const workflowBlockId = "block-refused";
+      const placement = await journalPlanPlacementWrite({
+        workflowTaskId: "task-1",
+        persistedTaskId: PERSISTED_TASK,
+        workflowProposalId: null,
+        persistedProposalId: null,
+        workflowBlockId,
+        proposedStart: "2026-05-08T14:00:00.000Z",
+        proposedEnd: "2026-05-08T15:00:00.000Z",
+        rationale: null,
+      });
+      const session = await journalExecutionSessionWrite({
+        workflowTaskId: "task-1",
+        persistedTaskId: PERSISTED_TASK,
+        workflowBlockId,
+        persistedBlockId: null,
+        outcome: "completed",
+        actualMinutes: 19,
+        productivityRating: 4,
+        notes: "notes",
+        capOutcome: null,
+        deferTask: false,
+      });
+      const onPlanPlacementRefused = vi.fn();
+      const syncExecutionSession = vi.fn();
+      await replayDurableWrites(
+        serverOps({
+          syncPlanPlacement: async () => {
+            setDeviceAccount("B");
+            return {
+              provider: "supabase",
+              refused: "task_finished",
+              persistedProposalId: null,
+              persistedBlockId: null,
+            };
+          },
+          onPlanPlacementRefused,
+          syncExecutionSession,
+        }),
+      );
+      expect(onPlanPlacementRefused).not.toHaveBeenCalled();
+      expect(syncExecutionSession).not.toHaveBeenCalled();
+      expect(await listPendingWrites()).toMatchObject([placement, session]);
+    } finally {
+      setDeviceAccount(undefined);
+    }
+  });
+
+  it.each([false, true])(
+    "retires its undo and preserves the minutes without the block (lost session reply: %s)",
+    async (loseReply) => {
+      const workflowBlockId = "block-refused";
+      const placement = await journalPlanPlacementWrite({
+        workflowTaskId: "task-1",
+        persistedTaskId: PERSISTED_TASK,
+        workflowProposalId: "proposal-1",
+        persistedProposalId: null,
+        workflowBlockId,
+        proposedStart: "2026-05-08T14:00:00.000Z",
+        proposedEnd: "2026-05-08T15:00:00.000Z",
+        rationale: null,
+      });
+      const session = await journalExecutionSessionWrite({
+        workflowTaskId: "task-1",
+        persistedTaskId: PERSISTED_TASK,
+        workflowBlockId,
+        persistedBlockId: null,
+        outcome: "completed",
+        actualMinutes: 19,
+        productivityRating: 4,
+        notes: "notes",
+        capOutcome: null,
+        deferTask: false,
+      });
+      await journalPlanUnplacementWrite({
+        workflowBlockId,
+        persistedBlockId: null,
+        supersedesClientWriteId: placement.client_write_id,
+      });
+      const syncExecutionSession = vi
+        .fn()
+        .mockResolvedValue({ provider: "supabase" });
+      if (loseReply)
+        syncExecutionSession.mockRejectedValueOnce(new Error("offline"));
+      const ops = {
+        ...serverOps(),
+        syncPlanPlacement: vi.fn().mockResolvedValue({
+          provider: "supabase",
+          refused: "task_finished",
+          persistedBlockId: null,
+          persistedProposalId: null,
+        }),
+        syncExecutionSession,
+        syncPlanUnplacement: vi.fn(),
+        recordPlanPlacementIds: vi.fn(),
+        onPlanPlacementRefused: vi.fn(),
+      };
+      await replayDurableWrites(ops);
+      expect(ops.onPlanPlacementRefused).toHaveBeenCalledWith(
+        placement.payload,
+        PERSISTED_TASK,
+      );
+      expect(ops.recordPlanPlacementIds).not.toHaveBeenCalled();
+      expect(ops.syncPlanUnplacement).not.toHaveBeenCalled();
+      expect(await pendingWriteCount("plan_unplacement")).toBe(0);
+      expect(await pendingWriteCount("plan_placement")).toBe(0);
+      expect(syncExecutionSession).toHaveBeenCalledTimes(1);
+      if (loseReply) {
+        expect(await pendingWriteCount("execution_session")).toBe(1);
+        await replayDurableWrites(serverOps({ syncExecutionSession }));
+        expect(syncExecutionSession).toHaveBeenCalledTimes(2);
+      }
+      expect(syncExecutionSession).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          task_id: PERSISTED_TASK,
+          client_write_id: session.client_write_id,
+          calendar_block_id: null,
+          actual_minutes: 19,
+          notes: "notes",
+        }),
+      );
+      expect(await pendingWriteCount()).toBe(0);
+    },
+  );
 });
 
 describe("cross-runtime compensating writes", () => {

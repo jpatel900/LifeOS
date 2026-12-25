@@ -210,6 +210,43 @@ export async function getGoogleCalendarStoredConnectionForAccessToken(
   };
 }
 
+// A callback failure can race another tab completing consent. Never replace
+// a connected row, including one inserted between these two statements.
+export async function recordGoogleCalendarCallbackErrorForAccessToken(
+  accessToken: string,
+  row: Pick<
+    GoogleCalendarConnectionRow,
+    | "user_id"
+    | "calendar_id"
+    | "connected_at"
+    | "disconnected_at"
+    | "granted_scopes_json"
+    | "last_error_json"
+  > & { status: "error" },
+) {
+  assertServerRuntime();
+  const { user } = await requireSupabaseServerUser(accessToken);
+  if (user.id !== row.user_id)
+    throw new Error("Google Calendar connection user mismatch.");
+  const table = requireSupabaseServiceRoleClient().from(
+    "google_calendar_connections",
+  );
+  const { user_id, ...diagnostic } = row;
+  const { data, error } = await table
+    .update(diagnostic)
+    .eq("user_id", user_id)
+    .neq("status", "connected")
+    .select("id")
+    .maybeSingle();
+  if (error) throw new Error(getSupabaseMessage(error));
+  if (data) return;
+  const inserted = await table.upsert(
+    { ...row, provider: "google_calendar" },
+    { onConflict: "user_id", ignoreDuplicates: true },
+  );
+  if (inserted.error) throw new Error(getSupabaseMessage(inserted.error));
+}
+
 export async function upsertGoogleCalendarConnectionForAccessToken(
   accessToken: string,
   row: GoogleCalendarConnectionRow,
@@ -284,6 +321,51 @@ export async function upsertGoogleCalendarConnectionForAccessToken(
   }
 
   return parseGoogleCalendarConnection(data);
+}
+
+/** A refresh can update credentials or diagnostics only on the generation it read. */
+export async function updateGoogleCalendarRefreshForAccessToken(
+  accessToken: string,
+  connection: GoogleCalendarStoredConnection,
+  values: Pick<
+    GoogleCalendarConnectionRow,
+    | "encrypted_access_token"
+    | "encrypted_refresh_token"
+    | "last_error_json"
+    | "token_expires_at"
+    | "token_type"
+  > & { granted_scopes_json?: string[] },
+) {
+  assertServerRuntime();
+  const { user } = await requireSupabaseServerUser(accessToken);
+  if (user.id !== connection.user_id || !connection.connected_at) {
+    throw new Error("Google Calendar connection changed during refresh.");
+  }
+  const { data, error } = await requireSupabaseServiceRoleClient()
+    .from("google_calendar_connections")
+    .update(values)
+    .eq("user_id", user.id)
+    .eq("id", connection.id)
+    .eq("status", "connected")
+    .eq("connected_at", connection.connected_at)
+    .eq("calendar_id", connection.calendar_id)
+    .select("id")
+    .maybeSingle();
+  if (error) {
+    // Allow only SQLSTATE and PostgREST identifiers. Messages and hints may
+    // include credential values from the rejected update.
+    const code =
+      typeof error.code === "string" &&
+      /^(?:[A-Z0-9]{5}|PGRST[0-9]{3})$/.test(error.code)
+        ? error.code
+        : "unknown";
+    console.error("[google-calendar] refresh storage failed", { code });
+    throw new Error(
+      "LifeOS could not save refreshed access to Google Calendar.",
+    );
+  }
+  if (!data)
+    throw new Error("Google Calendar connection changed during refresh.");
 }
 
 export async function acknowledgeGoogleCalendarFirstWriteWarningForAccessToken(

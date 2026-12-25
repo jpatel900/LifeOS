@@ -333,6 +333,7 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
     if (!response.ok || !payload?.ok) {
       return {
         outcome: "failed",
+        eventNotFound: payload?.event_not_found,
         message:
           payload?.error ??
           "Google Calendar cancel failed. Local block data is unchanged.",
@@ -350,9 +351,13 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
 
     return {
       outcome: "cancelled",
-      message: payload.event_already_gone
-        ? "The Google event was already gone. The local block is now cancelled."
-        : "Google Calendar event cancelled.",
+      eventNotFound: payload.event_not_found,
+      message: payload.event_not_found
+        ? (payload.message ??
+          "LifeOS couldn't find this event on the connected calendar.")
+        : payload.event_already_gone
+          ? "The Google event was already gone. The local block is now cancelled."
+          : "Google Calendar event cancelled.",
     };
   }
 

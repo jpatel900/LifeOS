@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GoogleCalendarConnectionPanel } from "../app/settings/areas/GoogleCalendarConnectionPanel";
 
@@ -200,6 +200,69 @@ describe("Google Calendar settings panel", () => {
   // #743: the owner used to see only "connecting failed safely" with no way
   // to tell WHY. These assert the glance line reads the real reason and the
   // details disclosure carries the sanitized code/description underneath.
+  it("keeps Disconnect available on a legacy error row after failed Connect and failed Disconnect", async () => {
+    mocks.getSession.mockResolvedValue({
+      data: { session: { access_token: "token" } },
+      error: null,
+    });
+    mocks.createSupabaseBrowserClient.mockReturnValue({
+      auth: { getSession: mocks.getSession },
+    });
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(
+        Response.json({
+          ok: true,
+          configured: true,
+          status: "error",
+          message: "Last attempt failed.",
+          connection: {
+            id: "legacy",
+            status: "error",
+            calendar_id: "primary",
+            granted_scopes_json: [],
+            connected_at: null,
+            disconnected_at: null,
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          { ok: false, error: "Google Calendar connection could not start." },
+          { status: 500 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          { ok: false, error: "Google Calendar could not be disconnected." },
+          { status: 500 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, status: "disconnected" }),
+      );
+    render(<GoogleCalendarConnectionPanel />);
+    const button = await screen.findByRole("button", {
+      name: "Disconnect Google Calendar",
+    });
+    expect(button.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Connect Google Calendar" }),
+    );
+    await screen.findByText(/LifeOS couldn't start connecting Google Calendar/);
+    expect(button.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(button);
+    await screen.findByText(/Google Calendar disconnect failed/);
+    expect(screen.getByText("Disconnected")).toBeDefined();
+    expect(button.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(button);
+    await screen.findByText(/LifeOS disconnected Google Calendar/);
+    expect(button.hasAttribute("disabled")).toBe(true);
+    expect(fetch).toHaveBeenLastCalledWith(
+      "/api/google-calendar/disconnect",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
   it("shows the plain-language glance reason and sanitized details for a known Google error code", async () => {
     mocks.getSession.mockResolvedValue({
       data: { session: { access_token: "supabase-access-token" } },

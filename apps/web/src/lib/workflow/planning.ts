@@ -90,6 +90,8 @@ function placeTaskOnSchedule(
 
   const block: Phase2MockCalendarBlock = {
     id: nextId("block"),
+    // The journal is shared, but a running clock can outlive its placement in this tab.
+    placement_write_id: globalThis.crypto?.randomUUID?.(),
     user_id: input.acceptedProposal?.user_id ?? task.user_id,
     area_id: input.acceptedProposal?.area_id ?? task.area_id,
     task_id: task.id,

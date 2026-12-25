@@ -15,6 +15,7 @@ import {
   getGoogleCalendarConnectionForAccessToken,
   getGoogleCalendarStoredConnectionForAccessToken,
   upsertGoogleCalendarConnectionForAccessToken,
+  updateGoogleCalendarRefreshForAccessToken,
 } from "./server";
 
 const user = { id: "550e8400-e29b-41d4-a716-446655440001" };
@@ -75,6 +76,87 @@ describe("Google Calendar server persistence helpers", () => {
       expect.stringContaining("credential_verified_at"),
     );
   });
+
+  it.each([
+    [null, "connection changed"],
+    [{ message: "private database error" }, "could not save refreshed access"],
+  ] as const)(
+    "distinguishes a missing refresh target from a storage failure (%s)",
+    async (error, message) => {
+      const maybeSingle = vi.fn().mockResolvedValue({ data: null, error });
+      const query = {
+        eq: vi.fn().mockReturnThis(),
+        select: vi.fn().mockReturnValue({ maybeSingle }),
+      };
+      const update = vi.fn().mockReturnValue(query);
+      mocks.requireSupabaseServiceRoleClient.mockReturnValue({
+        from: () => ({ update }),
+      });
+      await expect(
+        updateGoogleCalendarRefreshForAccessToken(
+          "token",
+          {
+            ...storedConnection,
+            status: "connected",
+            provider: "google_calendar",
+            token_type: "Bearer",
+          },
+          { last_error_json: null },
+        ),
+      ).rejects.toThrow(message);
+      expect(query.eq.mock.calls).toEqual([
+        ["user_id", user.id],
+        ["id", storedConnection.id],
+        ["status", "connected"],
+        ["connected_at", storedConnection.connected_at],
+        ["calendar_id", "primary"],
+      ]);
+      expect(update).toHaveBeenCalledWith({ last_error_json: null });
+    },
+  );
+
+  it.each([
+    ["23505", "23505"],
+    ["PGRST116", "PGRST116"],
+    ["23505\nprivate", "unknown"],
+    ["secret", "unknown"],
+    [null, "unknown"],
+  ])(
+    "logs only a validated refresh storage error code (%s)",
+    async (code, expected) => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const query = {
+          eq: vi.fn().mockReturnThis(),
+          select: vi.fn().mockReturnThis(),
+          maybeSingle: vi.fn().mockResolvedValue({
+            data: null,
+            error: { code, message: "private detail", hint: "private hint" },
+          }),
+        };
+        mocks.requireSupabaseServiceRoleClient.mockReturnValue({
+          from: () => ({ update: () => query }),
+        });
+        await expect(
+          updateGoogleCalendarRefreshForAccessToken(
+            "token",
+            {
+              ...storedConnection,
+              status: "connected",
+              provider: "google_calendar",
+              token_type: "Bearer",
+            },
+            { last_error_json: null },
+          ),
+        ).rejects.toThrow("could not save refreshed access");
+        expect(log.mock.calls).toEqual([
+          ["[google-calendar] refresh storage failed", { code: expected }],
+        ]);
+      } finally {
+        log.mockRestore();
+      }
+    },
+  );
 
   it("persists and reads verification only through the service client", async () => {
     const verifiedAt = "2026-10-25T12:00:00.000Z";

@@ -86,6 +86,7 @@ import {
   unplanCalendarBlock,
   type MinimalSupabaseClient,
 } from "./data/workflow";
+import { closedTaskHasNoBlocks } from "./durability/closedPlacement";
 import { findPlacedCalendarBlockIdByClientWriteId } from "./data/workflow/calendar";
 import { findJournaledTaskIdByClientWriteId } from "./data/workflow/draftAccept";
 import {
@@ -160,6 +161,7 @@ import { createApplyWorkflowState } from "./workflowContext/applyWorkflowState";
 import {
   hasSnapshotWork,
   acceptsSnapshotRead,
+  orphanedPlacements,
   snapshotCursor,
   snapshotReceipt,
   snapshotAreaId,
@@ -211,6 +213,7 @@ import {
 } from "./durability/durableWrites";
 import {
   clearPendingWrites,
+  rememberLegacyUndoTasks,
   listPendingWrites,
   visiblePendingWriteCount,
   type PendingWrite,
@@ -218,6 +221,7 @@ import {
 } from "./durability/pendingWriteJournal";
 import {
   getDeviceAccount,
+  guardDeviceAccount,
   maySendAs,
   setDeviceAccount,
   visibleToAccount,
@@ -294,6 +298,26 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   const [hasRestoredDeviceDrafts, setHasRestoredDeviceDrafts] = useState(false);
   const [syncStatus, setSyncStatus] =
     useState<WorkflowSyncStatus>(initialSyncStatus);
+  useEffect(() => {
+    if (
+      !syncStatus.placementRefused ||
+      syncStatus.account !== "synced" ||
+      syncStatus.pendingLocalChanges ||
+      syncStatus.storage === "blocked"
+    )
+      return;
+    const timer = setTimeout(
+      () =>
+        setSyncStatus((current) => ({ ...current, placementRefused: false })),
+      15000,
+    );
+    return () => clearTimeout(timer);
+  }, [
+    syncStatus.placementRefused,
+    syncStatus.account,
+    syncStatus.pendingLocalChanges,
+    syncStatus.storage,
+  ]);
   const [captureParse, setCaptureParse] = useState<CaptureParseState>({
     phase: "idle",
   });
@@ -781,7 +805,12 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   // path that learns an account id goes through here; a ref.set with no
   // dispatch is the bug this fixes.
   const recordAccountAlias = useCallback(
-    (family: AccountIdAliasFamily, localId: string, accountId: string) => {
+    (
+      family: AccountIdAliasFamily,
+      localId: string,
+      accountId: string,
+      missingProposal?: { id: string; start: string; end: string },
+    ) => {
       const refByFamily = {
         captures: persistedCaptureIdByLocalIdRef,
         tasks: persistedTaskIdByLocalIdRef,
@@ -790,7 +819,13 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         sessions: persistedSessionIdByLocalIdRef,
       } as const;
       refByFamily[family].current.set(localId, accountId);
-      dispatch({ type: "recordAccountId", family, localId, accountId });
+      dispatch({
+        type: "recordAccountId",
+        family,
+        localId,
+        accountId,
+        missingProposal,
+      });
     },
     [dispatch],
   );
@@ -945,6 +980,53 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      const closed = new Set(
+        executionResult.tasks
+          .filter((task) =>
+            ["done", "dropped", "archived"].includes(task.status),
+          )
+          .map((task) => task.id),
+      );
+      if (
+        closed.size &&
+        typeof indexedDB !== "undefined" &&
+        stateRef.current.calendarBlocks.some(
+          (block) =>
+            stateRef.current.snapshotOwnership?.rows.calendarBlocks?.[block.id]
+              ?.creation?.pending,
+        )
+      ) {
+        const placements = await listPendingWrites("plan_placement").catch(
+          () => null,
+        );
+        if (!accountSnapshotReadIsCurrent(read)) return;
+        if (placements) {
+          const stale = orphanedPlacements(
+            stateRef.current,
+            cursor,
+            closed,
+            executionResult.blocks.map((block) =>
+              toWorkflowBlock(block, areas),
+            ),
+            placements,
+          );
+          if (stale.length) {
+            // A pre-key undo relies on the task named by the device block.
+            // Preserve that identity before the refresh removes its only copy.
+            await rememberLegacyUndoTasks(stale, () =>
+              accountSnapshotReadIsCurrent(read),
+            );
+            if (!accountSnapshotReadIsCurrent(read)) return;
+          }
+          for (const refusal of stale)
+            dispatch({ type: "refusePlacement", ...refusal });
+          if (stale.length)
+            setSyncStatus((current) => ({
+              ...current,
+              placementRefused: true,
+            }));
+        }
+      }
       dispatch({
         type: "syncPersistedWorkflow",
         cursor,
@@ -1127,7 +1209,9 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           recordAccountAlias(...args);
       };
 
-      return replayDurableWrites({
+      let refused = false;
+      const session = guardDeviceAccount();
+      const result = await replayDurableWrites({
         syncWin: (args) => syncJournaledWin(client, args),
         syncReview: async (args) => {
           const receipt = await syncJournaledReviewEntry(client, args);
@@ -1219,9 +1303,36 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           const result = await placeTimeBlock(client, args);
           return {
             provider: result.provider,
+            refused: result.refused,
             persistedProposalId: result.proposal?.id ?? null,
             persistedBlockId: result.block?.id ?? null,
           };
+        },
+        onPlanPlacementRefused: (payload, taskId) => {
+          session.assertCurrent();
+          if (
+            !mountedRef.current ||
+            snapshotCursor(stateRef.current).epoch !== replayEpoch
+          )
+            throw new Error(
+              "Placement response no longer belongs to this view.",
+            );
+          const local = stateRef.current.calendarBlocks.find(
+            (row) => row.id === payload.workflow_block_id,
+          );
+          if (
+            local?.placement_write_id &&
+            local.placement_write_id !== payload.placement_write_id
+          )
+            return;
+          dispatch({
+            type: "refusePlacement",
+            taskId,
+            blockId: payload.workflow_block_id,
+            proposalId: payload.workflow_proposal_id,
+          });
+          setSyncStatus((current) => ({ ...current, placementRefused: true }));
+          refused = true;
         },
         resolvePlanPlacementIds: (payload) => ({
           persistedTaskId: persistedIdForLocalId(
@@ -1264,6 +1375,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           const result = await syncJournaledTaskDraftAccept(client, args);
           return {
             provider: result.provider,
+            deduplicated: result.deduplicated,
             persistedTaskId: result.task?.id ?? null,
             persistedProposalId: result.proposal?.id ?? null,
           };
@@ -1289,6 +1401,18 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
               "tasks",
               String(payload.workflow_task_id),
               result.persistedTaskId,
+              getDeviceAccount() === session.account &&
+                result.deduplicated &&
+                !result.persistedProposalId &&
+                payload.workflow_proposal_id &&
+                payload.proposed_start &&
+                payload.proposed_end
+                ? {
+                    id: payload.workflow_proposal_id,
+                    start: payload.proposed_start,
+                    end: payload.proposed_end,
+                  }
+                : undefined,
             );
           }
           if (payload.workflow_proposal_id && result.persistedProposalId) {
@@ -1320,21 +1444,23 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           const result = await unplanCalendarBlock(client, args.block_id);
           return { provider: result.provider };
         },
-        resolvePlanUnplacementBlockId: async (payload) => {
-          const localAlias = persistedIdForLocalId(
-            String(payload.workflow_block_id),
-            persistedBlockIdByLocalIdRef.current,
-          );
-          if (localAlias) return localAlias;
-
-          const originalClientWriteId = payload.supersedes_client_write_id;
-          return originalClientWriteId
-            ? findPlacedCalendarBlockIdByClientWriteId(
-                client,
-                originalClientWriteId,
-              )
+        findPlacementBlockId: (key, proposalId) =>
+          findPlacedCalendarBlockIdByClientWriteId(client, key, proposalId),
+        closedTaskHasNoBlocks: (taskId) =>
+          closedTaskHasNoBlocks(client, taskId),
+        resolvePlacementTaskId: (blockId) => {
+          const taskId = stateRef.current.calendarBlocks.find(
+            (row) => row.id === blockId,
+          )?.task_id;
+          return taskId
+            ? persistedIdForLocalId(taskId, persistedTaskIdByLocalIdRef.current)
             : null;
         },
+        resolvePlanUnplacementBlockId: async (payload) =>
+          persistedIdForLocalId(
+            String(payload.workflow_block_id),
+            persistedBlockIdByLocalIdRef.current,
+          ),
         syncTaskDrop: async (args) => {
           const result = await applyTaskReviewTransition(
             client,
@@ -1404,7 +1530,23 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           }
         },
       });
-    }, [recordAccountAlias, persistedAreaIdForWorkflowId]);
+      // Reconnect and mount replay can run without a placement caller.
+      // Their journal readback only loads daily evidence, not task status.
+      if (
+        refused &&
+        mountedRef.current &&
+        snapshotCursor(stateRef.current).epoch === replayEpoch
+      ) {
+        session.assertCurrent();
+        await syncPersistedWorkflowRows(client);
+      }
+      return result;
+    }, [
+      recordAccountAlias,
+      persistedAreaIdForWorkflowId,
+      dispatch,
+      syncPersistedWorkflowRows,
+    ]);
 
   const applyWorkflowState = createApplyWorkflowState(stateRef, dispatch);
 
@@ -1413,6 +1555,20 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     mountedRef.current &&
     snapshotCursor(stateRef.current).epoch === persistenceEpoch;
   const persistenceOps: PersistenceSyncOps = createPersistenceSync({
+    resolvePlacementProposal: (blockId) => {
+      const proposalId = stateRef.current.calendarBlocks.find(
+        (row) => row.id === blockId,
+      )?.proposal_id;
+      return proposalId
+        ? persistedIdForLocalId(
+            proposalId,
+            persistedProposalIdByLocalIdRef.current,
+          )
+        : null;
+    },
+    resolvePlacementKey: (blockId) =>
+      stateRef.current.calendarBlocks.find((row) => row.id === blockId)
+        ?.placement_write_id,
     persistedAreasRef,
     persistedCaptureIdByLocalIdRef,
     persistedTaskIdByLocalIdRef,
@@ -2385,6 +2541,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     (account: DeviceAccount) => {
       if (getDeviceAccount() === account) return;
       setDeviceAccount(account);
+      setSyncStatus((current) =>
+        current.placementRefused
+          ? { ...current, placementRefused: false }
+          : current,
+      );
       deviceVisibilityRefreshRef.current = Promise.all([
         refreshUnsyncedCount(),
         refreshJournalledDurableState(),
@@ -4063,9 +4224,14 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       applyWorkflowState(next);
 
       if (next !== previous) {
-        void persistenceOps.persistUnplannedBlock(blockId).catch((error) => {
-          markPersistedSaveFailure(error);
-        });
+        void persistenceOps
+          .persistUnplannedBlock(
+            blockId,
+            previous.calendarBlocks.find((row) => row.id === blockId),
+          )
+          .catch((error) => {
+            markPersistedSaveFailure(error);
+          });
       }
     },
     startTaskSession: startTaskSessionWithPersistence,

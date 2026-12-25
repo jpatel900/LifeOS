@@ -123,6 +123,101 @@ describe("google-calendar callback identity guards (W3-16 #6)", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(["connected", "missing", "disconnected", "racing"])(
+    "preserves a working connection on denied consent (%s)",
+    async (initial) => {
+      const active = {
+        user_id: USER_A,
+        status: "connected",
+        encrypted_refresh_token: "saved",
+        calendar_id: "other",
+        connected_at: "2026-10-23T00:00:00.000Z",
+      };
+      let row: Record<string, unknown> | null =
+        initial === "connected"
+          ? { ...active }
+          : initial === "disconnected"
+            ? { user_id: USER_A, status: "disconnected" }
+            : null;
+      const filters: string[][] = [];
+      const upsert = vi.fn(
+        (
+          values: Record<string, unknown>,
+          options: { ignoreDuplicates?: boolean },
+        ) => {
+          if (initial === "racing") row = { ...active };
+          if (!row || !options.ignoreDuplicates) row = { ...row, ...values };
+          return {
+            error: null,
+            select: () => ({
+              single: async () => ({ data: row, error: null }),
+            }),
+          };
+        },
+      );
+      const update = vi.fn((values: Record<string, unknown>) => {
+        const query = {
+          eq: (k: string, v: string) => {
+            filters.push(["eq", k, v]);
+            return query;
+          },
+          neq: (k: string, v: string) => {
+            filters.push(["neq", k, v]);
+            return query;
+          },
+          select: () => query,
+          maybeSingle: async () => {
+            if (
+              !row ||
+              !filters.every(([op, k, v]) =>
+                op === "eq" ? row?.[k!] === v : row?.[k!] !== v,
+              )
+            )
+              return { data: null, error: null };
+            row = { ...row, ...values };
+            return { data: { id: "existing" }, error: null };
+          },
+        };
+        return query;
+      });
+      mocks.requireSupabaseServerUser.mockResolvedValue({
+        user: { id: USER_A },
+      });
+      mocks.requireSupabaseServiceRoleClient.mockReturnValue({
+        from: () => ({ update, upsert }),
+      });
+      const response = await GET(
+        callbackRequest(sealedStateFor(USER_A), "error=access_denied"),
+      );
+      expect(
+        new URL(response.headers.get("location")!).searchParams.get(
+          "googleCalendarError",
+        ),
+      ).toBe("access_denied");
+      expect(clearedStateCookie(response)).toBe(true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      if (initial === "connected" || initial === "racing")
+        expect.soft(row).toEqual(active);
+      else
+        expect(row).toMatchObject({
+          status: "error",
+          user_id: USER_A,
+          last_error_json: { code: "access_denied" },
+        });
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(filters).toEqual([
+        ["eq", "user_id", USER_A],
+        ["neq", "status", "connected"],
+      ]);
+      if (initial === "disconnected") expect(upsert).not.toHaveBeenCalled();
+      else
+        expect(upsert).toHaveBeenCalledWith(
+          expect.objectContaining({ user_id: USER_A, status: "error" }),
+          { onConflict: "user_id", ignoreDuplicates: true },
+        );
+    },
+  );
+
   it("state sealed for A but a token that authenticates B: auth_required, no exchange, no service-role write", async () => {
     const { client, upsert } = serviceRoleSpy();
     mocks.requireSupabaseServerUser.mockResolvedValue({

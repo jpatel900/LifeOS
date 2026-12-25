@@ -479,6 +479,7 @@ export type TaskEditResult =
   | { status: "failure" };
 
 export interface GoogleCalendarBridgeResult {
+  eventNotFound?: boolean;
   outcome:
     | "created"
     | "cancelled"
@@ -497,9 +498,12 @@ export interface GoogleCalendarWriteRoutePayload {
   google_event_id?: string;
   block?: { id?: string };
   event_already_gone?: boolean;
+  event_not_found?: boolean;
+  message?: string;
 }
 
 export interface WorkflowSyncStatus {
+  placementRefused?: boolean;
   storage: "available" | "blocked";
   account: "checking" | "synced" | "local-only" | "sync-error";
   message: string | null;

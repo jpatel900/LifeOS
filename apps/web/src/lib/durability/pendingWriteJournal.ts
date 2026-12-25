@@ -194,7 +194,14 @@ export interface PendingWrite<
 }
 
 /** Replays one journalled write. Throwing keeps the record queued. */
-export type PendingWriteHandler = (write: PendingWrite) => Promise<void>;
+type ClosedTaskRefusal = {
+  refused: "task_finished";
+  taskId: string;
+  assertCurrent: () => void;
+};
+export type PendingWriteHandler = (
+  write: PendingWrite,
+) => Promise<void | ClosedTaskRefusal>;
 
 export type PendingWriteHandlers = Partial<
   Record<PendingWriteEntity, PendingWriteHandler>
@@ -453,6 +460,47 @@ export async function markPendingWriteSynced(
   }
 }
 
+/** Pre-key undo records rely on the task id of a now-obsolete device block.
+ * Amend only still-pending rows in one transaction, never recreate an undo
+ * consumed by another tab or replace its ownership or failure history. */
+export async function rememberLegacyUndoTasks(
+  stale: ReadonlyArray<{ blockId: string; taskId: string }>,
+  isCurrent: () => boolean,
+): Promise<void> {
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const rows = await requestToPromise(
+      store.getAll() as IDBRequest<PendingWrite[]>,
+    );
+    if (isCurrent()) {
+      for (const row of rows) {
+        if (row.entity !== "plan_unplacement" || !maySendAs(row.owner_user_id))
+          continue;
+        const payload = row.payload;
+        if (
+          payload.persisted_block_id ||
+          payload.persisted_task_id ||
+          payload.supersedes_client_write_id
+        )
+          continue;
+        const staleBlock = stale.find(
+          (block) => block.blockId === payload.workflow_block_id,
+        );
+        if (staleBlock)
+          store.put({
+            ...row,
+            payload: { ...payload, persisted_task_id: staleBlock.taskId },
+          });
+      }
+    }
+    await transactionDone(tx);
+  } finally {
+    db.close();
+  }
+}
+
 export async function pendingWriteCount(
   entity?: PendingWriteEntity,
 ): Promise<number> {
@@ -509,6 +557,8 @@ function sameAttempt(current: PendingWrite, attempted: PendingWrite): boolean {
  */
 async function markPendingWriteAttemptSynced(
   attempted: PendingWrite,
+  refusal: void | ClosedTaskRefusal,
+  replacements: Map<number, PendingWrite | null>,
 ): Promise<void> {
   if (!hasIndexedDb()) {
     return;
@@ -524,11 +574,56 @@ async function markPendingWriteAttemptSynced(
         .get(attempted.client_write_id) as IDBRequest<PendingWrite | undefined>,
     );
 
+    const changed = new Map<number, PendingWrite | null>();
     if (current && sameAttempt(current, attempted)) {
+      // No block id will ever arrive. Keep the session and its original key,
+      // detach it in the same transaction that retires the placement and undo.
+      if (refusal && attempted.entity === "plan_placement") {
+        const rows = await requestToPromise(
+          store.getAll() as IDBRequest<PendingWrite[]>,
+        );
+        refusal.assertCurrent();
+        for (const row of rows) {
+          if (row.seq <= attempted.seq || !maySendAs(row.owner_user_id))
+            continue;
+          const payload = row.payload;
+          if (
+            row.entity === "plan_unplacement" &&
+            payload.supersedes_client_write_id === attempted.client_write_id
+          ) {
+            store.delete(row.seq);
+            changed.set(row.seq, null);
+          } else if (
+            row.entity === "execution_session" &&
+            attempted.payload.workflow_block_id &&
+            payload.workflow_block_id === attempted.payload.workflow_block_id &&
+            (!payload.placement_write_id ||
+              payload.placement_write_id === attempted.client_write_id) &&
+            !payload.persisted_block_id &&
+            (payload.persisted_task_id
+              ? payload.persisted_task_id === refusal.taskId
+              : payload.workflow_task_id ===
+                  attempted.payload.workflow_task_id ||
+                payload.workflow_task_id === refusal.taskId)
+          ) {
+            const detached = {
+              ...row,
+              payload: {
+                ...payload,
+                workflow_block_id: null,
+                persisted_task_id: refusal.taskId,
+              },
+            };
+            store.put(detached);
+            changed.set(row.seq, detached);
+          }
+        }
+      }
       store.delete(current.seq);
     }
 
     await transactionDone(transaction);
+    for (const [seq, row] of changed) replacements.set(seq, row);
   } finally {
     db.close();
   }
@@ -607,7 +702,12 @@ async function replayPendingWritesUnlocked(
   const summary: ReplaySummary = { synced: 0, failed: 0, skipped: 0 };
   const writes = await listPendingWrites();
 
-  for (const write of writes) {
+  const replacements = new Map<number, PendingWrite | null>();
+  for (const queued of writes) {
+    const write = replacements.has(queued.seq)
+      ? replacements.get(queued.seq)
+      : queued;
+    if (!write) continue;
     // W3-16 #1: never send one account's write through another account's
     // session. Checked per write, right before its handler, so an account
     // switch part-way through a pass holds back the rest of the pass too.
@@ -622,8 +722,9 @@ async function replayPendingWritesUnlocked(
       continue;
     }
 
+    let refusal: void | ClosedTaskRefusal;
     try {
-      await handler(write);
+      refusal = await handler(write);
     } catch (error) {
       // Failure evidence must never replace the original durable record or
       // turn a handled failure into a rejected replay. If this best-effort
@@ -645,7 +746,7 @@ async function replayPendingWritesUnlocked(
     }
 
     try {
-      await markPendingWriteAttemptSynced(write);
+      await markPendingWriteAttemptSynced(write, refusal, replacements);
       summary.synced += 1;
     } catch {
       // The account handler already resolved, but the device still holds the

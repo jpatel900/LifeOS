@@ -246,6 +246,15 @@ describe("#737 C1 S3 guard: plans and triage accepts are device-durable", () => 
     // moment the block is journalled, not be minted at send time.
     expect(journalled!.client_write_id).toEqual(expect.any(String));
     expect(journalled!.client_write_id.length).toBeGreaterThan(0);
+    expect(journalled!.payload.placement_write_id).toBe(
+      journalled!.client_write_id,
+    );
+    await waitFor(() =>
+      expect(
+        JSON.parse(sessionStorage.getItem(STORAGE_KEY)!).calendarBlocks[0]
+          .placement_write_id,
+      ).toBe(journalled!.client_write_id),
+    );
   });
 
   it("journals an accepted triage draft, carrying the draft as the user left it", async () => {

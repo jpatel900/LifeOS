@@ -509,6 +509,71 @@ describe("ReviewSheet account save truth", () => {
     expect(screen.getByTestId("block-status")).toHaveTextContent("scheduled");
   });
 
+  it("keeps a missing Google event warning available after the task is released until dismissed", async () => {
+    const originalScroll = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "scrollIntoView",
+    );
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      value: scrollIntoView,
+      configurable: true,
+    });
+    vi.stubGlobal("innerWidth", 390);
+    const expected =
+      "LifeOS couldn't find this event on the connected calendar. If you made it with another Google account, delete it there.";
+    storedTask = accountTask("blocked");
+    storedBlocks = [googleBackedBlock()];
+    (client as { auth: Record<string, unknown> }).auth.getSession =
+      async () => ({
+        data: { session: { access_token: "synthetic-token" } },
+        error: null,
+      });
+    vi.stubGlobal("fetch", async () => {
+      storedBlocks = [googleBackedBlock("cancelled")];
+      return Response.json({
+        ok: true,
+        event_deleted: false,
+        event_not_found: true,
+        message: expected,
+      });
+    });
+    try {
+      mountReview();
+      fireEvent.click(
+        await screen.findByTestId(`review-sheet-cancel-google-${TASK_ID}`),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("block-status")).toHaveTextContent(
+          "cancelled",
+        ),
+      );
+      expect(toast).not.toHaveBeenCalledWith(expected);
+      const alert = screen.getByText(expected).closest('[role="alert"]');
+      expect(alert).toHaveClass("bg-[var(--amb-sf)]");
+      expect.soft(alert).toHaveTextContent("Synthetic review task");
+      const when = new Date(googleBackedBlock().start_at).toLocaleString(
+        undefined,
+        { dateStyle: "medium", timeStyle: "short" },
+      );
+      expect.soft(alert).toHaveTextContent(when.replace(/\s+/g, " "));
+      expect(scrollIntoView.mock.contexts).toContain(alert);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Dismiss calendar warning" }),
+      );
+      expect(screen.queryByText(expected)).toBeNull();
+    } finally {
+      if (originalScroll)
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "scrollIntoView",
+          originalScroll,
+        );
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("cancelling the stuck task's Google event clears the way to put it off", async () => {
     storedTask = accountTask("blocked");
     storedBlocks = [googleBackedBlock()];

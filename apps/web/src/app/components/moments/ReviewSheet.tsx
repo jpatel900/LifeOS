@@ -24,6 +24,7 @@ import {
 import { isLifeOsOwnedGoogleEventIdShape } from "@/lib/cockpit/googleCalendarBridge";
 import type { Phase2MockCalendarBlock } from "@/lib/types";
 import { Button } from "@/components/ui/button";
+import { useCalendarCancellationWarning } from "../useCalendarCancellationWarning";
 import { MomentSheet } from "./MomentSheet";
 import { HIT_TARGET_MIN } from "./hitTarget";
 
@@ -173,6 +174,8 @@ export function ReviewSheet({
     decideOverridePolicyProposal,
     cancelGoogleCalendarBlock,
   } = useWorkflow();
+  const { show: showCalendarWarning, warning } =
+    useCalendarCancellationWarning();
   const [cancellingBlockId, setCancellingBlockId] = useState<string | null>(
     null,
   );
@@ -208,6 +211,7 @@ export function ReviewSheet({
 
         <section className="grid gap-2">
           <SectionTitle>Needs a decision</SectionTitle>
+          {warning}
           {needsDecisionCount === 0 ? (
             <p
               className="text-sm text-muted-foreground"
@@ -326,7 +330,18 @@ export function ReviewSheet({
                               const result = await cancelGoogleCalendarBlock(
                                 googleBlock.id,
                               );
-                              onToast?.(result.message);
+                              if (result.eventNotFound) {
+                                const when = new Date(
+                                  googleBlock.start_at,
+                                ).toLocaleString([], {
+                                  dateStyle: "medium",
+                                  timeStyle: "short",
+                                });
+                                showCalendarWarning(
+                                  result.message,
+                                  `${item.task.title} · ${when}`,
+                                );
+                              } else onToast?.(result.message);
                             } finally {
                               setCancellingBlockId(null);
                             }

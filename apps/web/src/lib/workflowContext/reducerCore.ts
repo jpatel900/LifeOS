@@ -86,6 +86,8 @@ import {
   bindSnapshotAccount,
   acknowledgeSnapshotCreation,
   reconcileSnapshotRead,
+  releaseRefusedPlacement,
+  retireMissingSuggestion,
   registerDraftTransfer,
   resetSnapshotOwnership,
   restoreSnapshotOwnership,
@@ -101,6 +103,12 @@ import {
 export { STORAGE_KEY };
 
 export type WorkflowAction =
+  | {
+      type: "refusePlacement";
+      taskId: string;
+      blockId: string | null;
+      proposalId: string | null;
+    }
   | { type: "bindSnapshotAccount"; userId: string }
   | {
       type: "acknowledgeSnapshot";
@@ -138,6 +146,7 @@ export type WorkflowAction =
        * protects. See `AccountIdAliases` (workflow/shared.ts).
        */
       type: "recordAccountId";
+      missingProposal?: { id: string; start: string; end: string };
       family: AccountIdAliasFamily;
       localId: string;
       accountId: string;
@@ -1007,6 +1016,7 @@ export function workflowReducer(
   const next = reduceWorkflowState(state, action);
   switch (action.type) {
     case "hydrate":
+    case "refusePlacement":
     case "bindSnapshotAccount":
     case "syncAreas":
     case "syncPersistedWorkflow":
@@ -1030,6 +1040,8 @@ function reduceWorkflowState(
   action: WorkflowAction,
 ): WorkflowState {
   switch (action.type) {
+    case "refusePlacement":
+      return releaseRefusedPlacement(state, action);
     case "bindSnapshotAccount":
       return bindSnapshotAccount(state, action.userId);
     case "acknowledgeSnapshot":
@@ -1183,6 +1195,12 @@ function reduceWorkflowState(
       );
     }
     case "recordAccountId": {
+      if (action.family === "tasks" && action.missingProposal)
+        state = retireMissingSuggestion(
+          state,
+          action.localId,
+          action.missingProposal,
+        );
       // A uuid workflow id IS the account id — recording it would only bloat
       // the map. Same-value re-records are no-ops so replay-heavy paths never
       // trigger a render for nothing.

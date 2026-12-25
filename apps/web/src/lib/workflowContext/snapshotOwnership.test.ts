@@ -7,7 +7,7 @@ import {
   reloadWorkflowState,
   workflowSeed,
 } from "@/__tests__/helpers/workflowReachability";
-import { startExecutionSession, swapWipSlot } from "../workflow";
+import { startExecutionSession, swapWipSlot, unplanTask } from "../workflow";
 import { workflowReducer, type PersistedWorkflowPayload } from "./reducerCore";
 import {
   acknowledgeSnapshot,
@@ -502,6 +502,134 @@ describe("snapshot state ownership (#967)", () => {
     ).toBe(saved);
   });
 
+  it.each([false, true])(
+    "shows the account's finished task after a placement refusal, one refresh and a reload (already undone: %s)",
+    (undone) => {
+      const initial = accountTask();
+      const planned = trackSnapshotChanges(
+        initial,
+        planLatestActiveTask(initial),
+      );
+      const block = planned.calendarBlocks[0];
+      const proposal = planned.timeBlockProposals.find(
+        (item) => item.task_id === TASK_ID,
+      )!;
+      expect(hasSnapshotWork(planned)).toBe(true);
+      const before = undone
+        ? trackSnapshotChanges(planned, unplanTask(planned, block.id))
+        : planned;
+      const refused = workflowReducer(before, {
+        type: "refusePlacement",
+        taskId: TASK_ID,
+        blockId: block.id,
+        proposalId: proposal.id,
+      });
+      const refreshed = readTasks(refused, [
+        { ...initial.tasks[0], status: "done" },
+      ]);
+      for (const state of [refreshed, reloadWorkflowState(refreshed)]) {
+        expect(state.tasks.find((task) => task.id === TASK_ID)?.status).toBe(
+          "done",
+        );
+        expect(state.calendarBlocks).toHaveLength(0);
+        expect(
+          state.timeBlockProposals.some((row) => row.id === proposal.id),
+        ).toBe(false);
+        expect(hasSnapshotWork(state)).toBe(false);
+      }
+    },
+  );
+
+  it("releases the placement's superseded suggestion after a later undo and full proposal read", () => {
+    const base = accountTask();
+    const existing = {
+      ...planLatestActiveTask(base).timeBlockProposals[0],
+      id: "77777777-7777-4777-8777-777777777777",
+      task_id: TASK_ID,
+      status: "proposed" as const,
+    };
+    const initial = { ...base, timeBlockProposals: [existing] };
+    const placed = trackSnapshotChanges(initial, planLatestActiveTask(initial));
+    const block = placed.calendarBlocks[0];
+    const undone = trackSnapshotChanges(placed, unplanTask(placed, block.id));
+    const refused = workflowReducer(undone, {
+      type: "refusePlacement",
+      taskId: TASK_ID,
+      blockId: block.id,
+      proposalId: block.proposal_id,
+    });
+    const read = workflowReducer(refused, {
+      type: "syncPersistedWorkflow",
+      payload: {
+        captures: [],
+        tasks: [{ ...initial.tasks[0], status: "done" }],
+        proposals: [existing],
+        blocks: [],
+        sessions: [],
+        reviewLog: [],
+        idAliases: aliases(),
+      },
+    });
+    expect(read.timeBlockProposals).toEqual([existing]);
+    expect(hasSnapshotWork(read)).toBe(false);
+  });
+  it("releases a proposal whose account id replaced its local id", () => {
+    const base = accountTask();
+    const placed = trackSnapshotChanges(base, planLatestActiveTask(base));
+    const block = placed.calendarBlocks[0];
+    const id = "77777777-7777-4777-8777-777777777777";
+    const swapped = workflowReducer(placed, {
+      type: "recordAccountId",
+      family: "proposals",
+      localId: block.proposal_id!,
+      accountId: id,
+    });
+    const state = {
+      ...swapped,
+      timeBlockProposals: swapped.timeBlockProposals.map((row) =>
+        row.id === block.proposal_id ? { ...row, id } : row,
+      ),
+    };
+    const next = workflowReducer(state, {
+      type: "refusePlacement",
+      taskId: TASK_ID,
+      blockId: block.id,
+      proposalId: block.proposal_id,
+    });
+    expect(next.timeBlockProposals.some((row) => row.id === id)).toBe(false);
+  });
+
+  it("S2: a repeat acceptance with no returned proposal retires only its unsaved suggestion", () => {
+    const initial = accountTask();
+    const suggestion = {
+      ...planLatestActiveTask(initial).timeBlockProposals[0],
+      status: "proposed" as const,
+    };
+    const state = trackSnapshotChanges(initial, {
+      ...initial,
+      timeBlockProposals: [suggestion, ...initial.timeBlockProposals],
+    });
+    expect(hasSnapshotWork(state)).toBe(true);
+    const receipt = {
+      type: "recordAccountId" as const,
+      family: "tasks" as const,
+      localId: TASK_ID,
+      accountId: TASK_ID,
+      missingProposal: {
+        id: suggestion.id,
+        start: suggestion.proposed_start,
+        end: suggestion.proposed_end,
+      },
+    };
+    const ignored = workflowReducer(state, {
+      ...receipt,
+      missingProposal: { ...receipt.missingProposal, start: "newer edit" },
+    });
+    expect(ignored.timeBlockProposals).toContainEqual(suggestion);
+    const replay = workflowReducer(state, receipt);
+    expect(replay.timeBlockProposals).toEqual(initial.timeBlockProposals);
+    expect(hasSnapshotWork(replay)).toBe(false);
+  });
   it("keeps established echo deduplication when another tab delivered the local block", () => {
     const initial = accountTask();
     const planned = trackSnapshotChanges(
