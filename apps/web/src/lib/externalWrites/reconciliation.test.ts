@@ -236,7 +236,6 @@ describe("external write reconciliation", () => {
   );
 
   it.each([
-    { exists: false, notFound: true },
     { exists: true, status: "confirmed", lifeosProposalId: "another" },
     { exists: true, status: "confirmed", lifeosProposalId: null },
   ])(
@@ -310,6 +309,7 @@ describe("external write reconciliation", () => {
   it.each([
     { exists: true, status: "cancelled" },
     { exists: false, notFound: false },
+    { exists: false, notFound: true },
   ])(
     "treats confirmed removal on the original connection as a failed insert (%o)",
     async (remote) => {
@@ -330,7 +330,14 @@ describe("external write reconciliation", () => {
       ).toHaveBeenCalledWith(
         "supabase-access-token",
         auditRow.id,
-        expect.objectContaining({ resultStatus: "failed" }),
+        expect.objectContaining({
+          resultStatus: "failed",
+          resultSummary: {
+            google_event_id_stored: false,
+            provider_event_id_present: false,
+            reconciled: true,
+          },
+        }),
       );
       expect(result.succeeded).toBe(0);
       expect(result.failed).toBe(1);

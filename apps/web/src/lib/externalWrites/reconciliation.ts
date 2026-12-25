@@ -159,11 +159,9 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
         );
         result.succeeded += 1;
       } else {
-        // A 404 can mean hidden. Only a tombstone or 410 on the original
-        // connection can prove the event is gone.
-        const removed = remote.exists
-          ? remote.status === "cancelled"
-          : remote.notFound === false;
+        // A miss releases a stale insert only on the exact calendar that
+        // claimed it. A later time still needs a fresh Google absence check.
+        const removed = !remote.exists || remote.status === "cancelled";
         const claim = audit.request_summary_json;
         if (
           !removed ||

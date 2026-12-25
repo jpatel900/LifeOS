@@ -169,6 +169,55 @@ async function withApprovalFixture(
 }
 
 local("calendar approval recovery — exact evidence and origin", () => {
+  it("allows another time for the same task after an original-calendar 404 and an exact absence check", async () => {
+    await withApprovalFixture(async (f) => {
+      const later = {
+        p_start: "2026-05-10T18:00:00.000Z",
+        p_end: "2026-05-10T19:00:00.000Z",
+      };
+      await must(
+        f.userClient
+          .from("time_block_proposals")
+          .update({ proposed_start: later.p_start, proposed_end: later.p_end })
+          .eq("id", f.sibling),
+      );
+      const first = (await must(f.claim(f.winner))) as { id: string };
+      expect((await f.claim(f.sibling, later)).error?.code).toBe("PCA01");
+      // Persist exactly the result produced by reconciliation.test.ts for 404.
+      // This is not a definitive insert rejection. A fresh check is still required.
+      await must(
+        f.service
+          .from("external_write_events")
+          .update({
+            result_status: "failed",
+            result_summary_json: {
+              google_event_id_stored: false,
+              provider_event_id_present: false,
+              reconciled: true,
+            },
+          })
+          .eq("id", first.id),
+      );
+      const { error } = await f.claim(f.sibling, later);
+      expect(error?.details).toMatch(/^checkable-v2:/);
+      const attempts = JSON.parse(error!.details.slice(13)) as {
+        auditId: string;
+        proposalId: string;
+      }[];
+      expect(attempts).toMatchObject([
+        { auditId: first.id, proposalId: f.winner },
+      ]);
+      const next = (await must(
+        f.claim(f.sibling, {
+          ...later,
+          p_absent_attempt_ids: attempts.map((a) => a.auditId),
+        }),
+      )) as { id: string };
+      expect(next.id).toBeTruthy();
+      expect(next.id).not.toBe(first.id);
+    });
+  });
+
   it("serializes simultaneous sibling claims on independent requests", async () => {
     await withApprovalFixture(async (f) => {
       const results = await Promise.all([

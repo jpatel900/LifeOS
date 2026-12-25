@@ -330,9 +330,18 @@ export function ReviewSheet({
                               const result = await cancelGoogleCalendarBlock(
                                 googleBlock.id,
                               );
-                              if (result.eventNotFound)
-                                showCalendarWarning(result.message);
-                              else onToast?.(result.message);
+                              if (result.eventNotFound) {
+                                const when = new Date(
+                                  googleBlock.start_at,
+                                ).toLocaleString([], {
+                                  dateStyle: "medium",
+                                  timeStyle: "short",
+                                });
+                                showCalendarWarning(
+                                  result.message,
+                                  `${item.task.title} · ${when}`,
+                                );
+                              } else onToast?.(result.message);
                             } finally {
                               setCancellingBlockId(null);
                             }

@@ -510,6 +510,16 @@ describe("ReviewSheet account save truth", () => {
   });
 
   it("keeps a missing Google event warning available after the task is released until dismissed", async () => {
+    const originalScroll = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "scrollIntoView",
+    );
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      value: scrollIntoView,
+      configurable: true,
+    });
+    vi.stubGlobal("innerWidth", 390);
     const expected =
       "LifeOS couldn't find this event on the connected calendar. If you made it with another Google account, delete it there.";
     storedTask = accountTask("blocked");
@@ -541,11 +551,25 @@ describe("ReviewSheet account save truth", () => {
       expect(toast).not.toHaveBeenCalledWith(expected);
       const alert = screen.getByText(expected).closest('[role="alert"]');
       expect(alert).toHaveClass("bg-[var(--amb-sf)]");
+      expect.soft(alert).toHaveTextContent("Synthetic review task");
+      const when = new Date(googleBackedBlock().start_at).toLocaleString(
+        undefined,
+        { dateStyle: "medium", timeStyle: "short" },
+      );
+      expect.soft(alert).toHaveTextContent(when.replace(/\s+/g, " "));
+      expect(scrollIntoView.mock.contexts).toContain(alert);
       fireEvent.click(
         screen.getByRole("button", { name: "Dismiss calendar warning" }),
       );
       expect(screen.queryByText(expected)).toBeNull();
     } finally {
+      if (originalScroll)
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "scrollIntoView",
+          originalScroll,
+        );
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
       vi.unstubAllGlobals();
     }
   });
