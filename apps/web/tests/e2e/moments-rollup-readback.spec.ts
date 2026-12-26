@@ -462,13 +462,16 @@ for (const viewport of [
       const draft = page.getByTestId(`close-moment-rollup-${AREA_ID}`);
       await expect(draft).toContainText("Shipped onboarding flow");
       await expect(page.getByTestId("masthead-auth-signed-in")).toHaveCount(0);
-      // A request would leave as soon as the card is there. Give it a second.
-      await page.waitForTimeout(1_000);
-      expect(proseRequests).toBe(0);
       expectContained(await measureRollupCard(page), [
         "Dismiss",
         "Approve rollup",
       ]);
+
+      // A request would leave as soon as the card is there. None has by the
+      // time the person has dealt with it.
+      await page.getByTestId(`close-moment-rollup-dismiss-${AREA_ID}`).click();
+      await expect(draft).toHaveCount(0);
+      expect(proseRequests).toBe(0);
     });
   });
 }
