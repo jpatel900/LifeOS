@@ -7,6 +7,7 @@ import {
   type CompostTransitionIntent,
 } from "../../compost/compostPolicy";
 import { RESOLVABLE_CAPTURE_SOURCE_STATUSES } from "../../workflow/captureStatus";
+import { findOwnIdByKey } from "../ownRowByKey";
 import {
   type CaptureCreateResult,
   type CaptureListResult,
@@ -253,6 +254,13 @@ export async function syncJournaledCapture(
   }
   return { provider: "supabase", captureId: capture.id };
 }
+
+/** The account id of the capture that was sent under this key. */
+export const findJournaledCaptureIdByClientCaptureId = (
+  client: MinimalSupabaseClient,
+  clientCaptureId: string,
+): Promise<string | null> =>
+  findOwnIdByKey(client, "capture_items", "client_capture_id", clientCaptureId);
 
 export async function listCaptureItems(
   client: MinimalSupabaseClient | null,

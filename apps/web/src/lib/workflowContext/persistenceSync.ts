@@ -27,6 +27,10 @@ import {
 // Reads the leaf module directly (the barrel above also re-exports these
 // symbols for other callers, but this call site predates that and has no
 // reason to switch).
+import {
+  findJournaledProposalIdByAccept,
+  findJournaledTaskIdByClientWriteId,
+} from "../data/workflow/draftAccept";
 import { editBacklogTaskAccountRow } from "../data/workflow/taskEditing";
 // `requireSupabaseUser` is deliberately NOT re-exported by the barrel
 // (`INTENTIONALLY_INTERNAL_EXPORTS` in workflowBarrel.test.ts), so this reads
@@ -46,6 +50,7 @@ import {
   journalTaskReviewWrite,
   journalProposalEditWrite,
 } from "../durability/durableWrites";
+import type { DeviceTaskDraft } from "../durability/draftStore";
 import {
   generateClientWriteId,
   PendingWriteOwnershipError,
@@ -64,10 +69,11 @@ import type { WorkflowState } from "../workflow";
 // Direct submodule import: the workflow barrel freezes the pre-split public
 // surface, and this #844 type is consumed only by the state layer.
 import type { AccountIdAliasFamily } from "../workflow/shared";
+import { guardDeviceAccount } from "../durability/deviceAccount";
+import { accountIdOfRow } from "./accountIds";
 import {
   persistedAreaIdForWorkflowId as findPersistedAreaIdForWorkflowId,
   isUuid,
-  persistedIdForLocalId,
 } from "./reducerCore";
 
 /** The write and its following refresh settle separately. */
@@ -78,6 +84,12 @@ export type TaskReviewPersistenceResult =
 export interface PersistenceSyncDeps {
   resolvePlacementKey?(blockId: string): string | undefined;
   resolvePlacementProposal?(blockId: string): string | null;
+  /** The key of the write that sends this thought, if this tab knows it. */
+  resolveCaptureKey?(captureId: string): string | undefined;
+  /** The decision that creates this task, if this tab knows it. */
+  resolveAccept?(
+    taskId: string,
+  ): { key?: string; proposalId?: string } | undefined;
   persistedAreasRef: MutableRefObject<Area[]>;
   persistedCaptureIdByLocalIdRef: MutableRefObject<Map<string, string>>;
   persistedTaskIdByLocalIdRef: MutableRefObject<Map<string, string>>;
@@ -85,6 +97,8 @@ export interface PersistenceSyncDeps {
   persistedBlockIdByLocalIdRef: MutableRefObject<Map<string, string>>;
   persistedSessionIdByLocalIdRef: MutableRefObject<Map<string, string>>;
   selectedAreaId: string | null;
+  /** The account whose data this page shows, also after it signed out. */
+  pageAccount?: () => string | undefined;
   resolveWorkflowAreaId?: (areaId: string | null) => string | null;
   /**
    * #844 — the ONE record point for "this local row became this account row".
@@ -188,6 +202,71 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     replayJournaledWrites,
     syncPersistedWorkflowRows,
   } = deps;
+
+  const acceptKeyOf = (localId: string) => deps.resolveAccept?.(localId)?.key;
+  const accountTaskId = (localId: string, key = acceptKeyOf(localId)) =>
+    accountIdOfRow(
+      localId,
+      [key],
+      "taskId",
+      persistedTaskIdByLocalIdRef.current,
+    );
+  const accountBlockId = (localId: string, key?: string) =>
+    accountIdOfRow(
+      localId,
+      [key ?? deps.resolvePlacementKey?.(localId)],
+      "blockId",
+      persistedBlockIdByLocalIdRef.current,
+    );
+  /** The decision's key names only the proposal that came with it. */
+  const proposalAcceptKey = (id: string, taskId: string | null) => {
+    const accept = taskId ? deps.resolveAccept?.(taskId) : undefined;
+    return accept?.proposalId === id ? accept.key : undefined;
+  };
+  const accountProposalId = (
+    id: string,
+    taskId: string | null,
+    placementKey?: string,
+  ) =>
+    accountIdOfRow(
+      id,
+      [placementKey, proposalAcceptKey(id, taskId)],
+      "proposalId",
+      persistedProposalIdByLocalIdRef.current,
+    );
+
+  // A change that is not queued cannot wait for its id, so it asks the account
+  // by the key. An unreachable account leaves it on this device, as before.
+  const askAccount = async (
+    known: string | null,
+    key: string | undefined,
+    ask: (key: string) => Promise<string | null>,
+  ) => {
+    if (known || !key) return known;
+    const session = guardDeviceAccount();
+    const found = await ask(key).catch(() => null);
+    session.assertCurrent();
+    return found;
+  };
+  // Pass the `key` read before any wait: a refresh can take the row off the
+  // page, and without a key its number would answer.
+  const askAccountTaskId = (
+    client: MinimalSupabaseClient,
+    localId: string,
+    key: string | undefined,
+  ) =>
+    askAccount(accountTaskId(localId, key), key, (exact) =>
+      findJournaledTaskIdByClientWriteId(client, exact),
+    );
+  const askAccountProposalId = (
+    client: MinimalSupabaseClient,
+    { id, task_id }: Phase2TimeBlockProposal,
+  ) =>
+    askAccount(
+      accountProposalId(id, task_id),
+      proposalAcceptKey(id, task_id),
+      (key) => findJournaledProposalIdByAccept(client, key),
+    );
 
   /**
    * #960 defect 3: the raw capture reaches the DEVICE journal before the
@@ -346,8 +425,15 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
       draft.area_id,
       persistedAreasRef.current,
     );
-    const persistedCaptureId = persistedIdForLocalId(
+    // The draft carries its own thought's key. Another thought in this tab may
+    // have taken the number since the draft was made.
+    const captureWriteId =
+      (draft as DeviceTaskDraft).capture_write_id ??
+      deps.resolveCaptureKey?.(draft.capture_item_id);
+    const persistedCaptureId = accountIdOfRow(
       draft.capture_item_id,
+      [captureWriteId],
+      "captureId",
       persistedCaptureIdByLocalIdRef.current,
     );
 
@@ -359,12 +445,17 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     let journalled;
     try {
       journalled = await journalTaskDraftAcceptWrite({
+        clientWriteId: localTask.accept_write_id,
+        captureWriteId,
         workflowDraftId: draft.id,
         workflowTaskId: localTask.id,
         workflowAreaId: draft.area_id,
         persistedAreaId,
         workflowCaptureId: draft.capture_item_id,
         persistedCaptureId,
+        captureOwnerUserId: persistedCaptureId
+          ? deps.pageAccount?.()
+          : undefined,
         title: draft.title,
         description: draft.description,
         confidence: draft.confidence,
@@ -433,10 +524,7 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
   ) {
     await journalAndReplayPlacement({
       workflowTaskId: localTaskId,
-      persistedTaskId: persistedIdForLocalId(
-        localTaskId,
-        persistedTaskIdByLocalIdRef.current,
-      ),
+      persistedTaskId: accountTaskId(localTaskId),
       workflowProposalId: localProposal.id,
       // Freshly minted by the reducer, so the account cannot already hold it —
       // `place_time_block` mints the row.
@@ -466,9 +554,19 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     proposedEnd: string;
     rationale: string | null;
   }) {
+    const accept = deps.resolveAccept?.(input.workflowTaskId);
     let journalled;
     try {
-      journalled = await journalPlanPlacementWrite(input);
+      journalled = await journalPlanPlacementWrite({
+        ...input,
+        acceptWriteId: accept?.key,
+        // Any later proposal for this task is a different one.
+        proposalAcceptWriteId:
+          input.workflowProposalId &&
+          accept?.proposalId === input.workflowProposalId
+            ? accept.key
+            : undefined,
+      });
     } catch {
       markDeviceStorageBlocked();
       return;
@@ -493,10 +591,8 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     localProposal: Phase2TimeBlockProposal,
   ) {
     const client = createSupabaseBrowserClient();
-    let persistedTaskId = persistedIdForLocalId(
-      localProposal.task_id,
-      persistedTaskIdByLocalIdRef.current,
-    );
+    const acceptKey = acceptKeyOf(localProposal.task_id);
+    let persistedTaskId = accountTaskId(localProposal.task_id);
 
     /**
      * #840 follow-up: the drafted block that never reached the account.
@@ -524,9 +620,10 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
       } catch {
         // Best-effort: the re-resolve below decides what the user is told.
       }
-      persistedTaskId = persistedIdForLocalId(
+      persistedTaskId = await askAccountTaskId(
+        client,
         localProposal.task_id,
-        persistedTaskIdByLocalIdRef.current,
+        acceptKey,
       );
     }
 
@@ -558,10 +655,8 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     localProposal: Phase2TimeBlockProposal,
   ) {
     const client = createSupabaseBrowserClient();
-    const persistedProposalId = persistedIdForLocalId(
-      localProposal.id,
-      persistedProposalIdByLocalIdRef.current,
-    );
+    const persistedProposalId =
+      client && (await askAccountProposalId(client, localProposal));
 
     if (!client || !persistedProposalId) {
       markLocalOnly(savedOnThisDeviceBanner("Your proposal edit"));
@@ -609,10 +704,8 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     localProposal: Phase2TimeBlockProposal,
   ) {
     const client = createSupabaseBrowserClient();
-    const persistedProposalId = persistedIdForLocalId(
-      localProposal.id,
-      persistedProposalIdByLocalIdRef.current,
-    );
+    const persistedProposalId =
+      client && (await askAccountProposalId(client, localProposal));
 
     if (!client || !persistedProposalId) {
       markLocalOnly(savedOnThisDeviceBanner("Your rejected proposal"));
@@ -641,14 +734,11 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
   ) {
     await journalAndReplayPlacement({
       workflowTaskId: localProposal.task_id,
-      persistedTaskId: persistedIdForLocalId(
-        localProposal.task_id,
-        persistedTaskIdByLocalIdRef.current,
-      ),
+      persistedTaskId: accountTaskId(localProposal.task_id),
       workflowProposalId: localProposal.id,
-      persistedProposalId: persistedIdForLocalId(
+      persistedProposalId: accountProposalId(
         localProposal.id,
-        persistedProposalIdByLocalIdRef.current,
+        localProposal.task_id,
       ),
       workflowBlockId: localBlock?.id ?? null,
       clientWriteId: localBlock?.placement_write_id,
@@ -682,9 +772,9 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     localBlockId: string,
     localBlock?: Phase2MockCalendarBlock,
   ) {
-    const persistedBlockId = persistedIdForLocalId(
+    const persistedBlockId = accountBlockId(
       localBlockId,
-      persistedBlockIdByLocalIdRef.current,
+      localBlock?.placement_write_id,
     );
 
     // Prefer the key saved with the block. Old snapshots carried just the
@@ -702,16 +792,14 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
       journalled = await journalPlanUnplacementWrite({
         workflowBlockId: localBlockId,
         persistedProposalId: localBlock?.proposal_id
-          ? persistedIdForLocalId(
+          ? accountProposalId(
               localBlock.proposal_id,
-              persistedProposalIdByLocalIdRef.current,
+              localBlock.task_id,
+              localBlock.placement_write_id,
             )
           : deps.resolvePlacementProposal?.(localBlockId),
         persistedTaskId: localBlock?.task_id
-          ? persistedIdForLocalId(
-              localBlock.task_id,
-              persistedTaskIdByLocalIdRef.current,
-            )
+          ? accountTaskId(localBlock.task_id)
           : null,
         persistedBlockId,
         supersedesClientWriteId: supersedes,
@@ -759,15 +847,26 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
   async function persistDroppedTask(
     localTaskId: string,
   ): Promise<TaskReviewPersistenceResult> {
-    const persistedTaskId = persistedIdForLocalId(
-      localTaskId,
-      persistedTaskIdByLocalIdRef.current,
-    );
+    const persistedTaskId = accountTaskId(localTaskId);
 
-    const supersedes = await findQueuedWriteToSupersede(
-      "task_draft_accept",
-      (payload) => payload.workflow_task_id === localTaskId,
-    );
+    const acceptKey = deps.resolveAccept?.(localTaskId)?.key;
+    const queuedAccept = acceptKey
+      ? (await hasPendingWrite(acceptKey))
+        ? acceptKey
+        : null
+      : // Known on the account: its own decision has been sent, so a queued one
+        // with the same number belongs to another task.
+        persistedTaskId
+        ? null
+        : await findQueuedWriteToSupersede(
+            "task_draft_accept",
+            (payload) => payload.workflow_task_id === localTaskId,
+          );
+    // Without an account id here, another tab delivered the decision: its key
+    // still finds the task on the account.
+    const supersedes = persistedTaskId
+      ? queuedAccept
+      : (queuedAccept ?? acceptKey ?? null);
 
     // Nothing queued to annul AND the account already knows this task: this is
     // an ordinary transition with no compensating role, so it keeps the
@@ -775,6 +874,7 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     if (!supersedes && persistedTaskId) {
       return persistTaskReviewTransition(localTaskId, "dropped", {
         settle: true,
+        accountId: persistedTaskId,
       });
     }
 
@@ -809,13 +909,10 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
   async function persistTaskReviewTransition(
     localTaskId: string,
     targetStatus: ReviewTaskTargetStatus,
-    options?: { settle: true },
+    options?: { settle: true; accountId?: string },
   ): Promise<TaskReviewPersistenceResult> {
     const client = createSupabaseBrowserClient();
-    const persistedTaskId = persistedIdForLocalId(
-      localTaskId,
-      persistedTaskIdByLocalIdRef.current,
-    );
+    const persistedTaskId = options?.accountId ?? accountTaskId(localTaskId);
 
     if (!client) {
       markLocalOnly(savedOnThisDeviceBanner("Your recovery choice"));
@@ -863,10 +960,12 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     // it. Queue it on the device instead, like a drop. The queued accept that
     // creates the task is how replay finds its account id — FIFO sends that
     // accept first.
-    const acceptClientWriteId = await findQueuedWriteToSupersede(
-      "task_draft_accept",
-      (payload) => payload.workflow_task_id === localTaskId,
-    );
+    const acceptClientWriteId =
+      deps.resolveAccept?.(localTaskId)?.key ??
+      (await findQueuedWriteToSupersede(
+        "task_draft_accept",
+        (payload) => payload.workflow_task_id === localTaskId,
+      ));
 
     let journalled;
     try {
@@ -948,9 +1047,10 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
       throw new Error("Demo backlog task edits use local workflow state.");
     }
 
-    const persistedTaskId = persistedIdForLocalId(
+    const persistedTaskId = await askAccountTaskId(
+      client,
       localTaskId,
-      persistedTaskIdByLocalIdRef.current,
+      acceptKeyOf(localTaskId),
     );
     const persistedAreaId = persistedAreaIdForWorkflowId(
       patch.area_id,
@@ -1166,21 +1266,16 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
       return "local-only";
     }
 
-    const persistedTaskId = persistedIdForLocalId(
-      localSession.task_id,
-      persistedTaskIdByLocalIdRef.current,
-    );
+    const persistedTaskId = accountTaskId(localSession.task_id);
     const persistedBlockId = localSession.calendar_block_id
-      ? persistedIdForLocalId(
-          localSession.calendar_block_id,
-          persistedBlockIdByLocalIdRef.current,
-        )
+      ? accountBlockId(localSession.calendar_block_id)
       : null;
 
     let journalled;
     try {
       journalled = await journalExecutionSessionWrite({
         clientWriteId: clockWriteId(localSession.id),
+        acceptWriteId: deps.resolveAccept?.(localSession.task_id)?.key,
         workflowTaskId: localSession.task_id,
         persistedTaskId,
         workflowBlockId: localSession.calendar_block_id,
@@ -1242,21 +1337,16 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     actualMinutes: number,
     notes: string | null,
   ): Promise<"persisted" | "local-only"> {
-    const persistedTaskId = persistedIdForLocalId(
-      localTaskId,
-      persistedTaskIdByLocalIdRef.current,
-    );
+    const persistedTaskId = accountTaskId(localTaskId);
     const persistedBlockId = localSession?.calendar_block_id
-      ? persistedIdForLocalId(
-          localSession.calendar_block_id,
-          persistedBlockIdByLocalIdRef.current,
-        )
+      ? accountBlockId(localSession.calendar_block_id)
       : null;
 
     let journalled;
     try {
       journalled = await journalExecutionSessionWrite({
         clientWriteId: clockWriteId(localSession?.id),
+        acceptWriteId: deps.resolveAccept?.(localTaskId)?.key,
         workflowTaskId: localTaskId,
         persistedTaskId,
         workflowBlockId: localSession?.calendar_block_id ?? null,
@@ -1313,6 +1403,7 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
     persistMarkedSession,
     persistDeferredTaskWithSession,
     persistBacklogTaskEdit,
+    askAccountTaskId,
     isSameSignedInUser,
   };
 }

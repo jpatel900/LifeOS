@@ -22,7 +22,12 @@ interface BuildParsedWorkflowResultInput {
   response: ParseCaptureResponse;
   capture: Pick<
     CaptureItem,
-    "id" | "user_id" | "raw_text" | "return_hook" | "created_at"
+    | "id"
+    | "user_id"
+    | "raw_text"
+    | "return_hook"
+    | "created_at"
+    | "client_capture_id"
   >;
   workflowAreaId: string | null;
   areas?: readonly { id: string; name: string }[];
@@ -73,6 +78,9 @@ export function buildParsedWorkflowResult(
 
   const captureItem: Phase2CaptureItem = {
     id: input.capture.id,
+    ...(input.capture.client_capture_id
+      ? { client_capture_id: input.capture.client_capture_id }
+      : {}),
     user_id: input.capture.user_id,
     area_id: input.workflowAreaId,
     raw_text: input.capture.raw_text,

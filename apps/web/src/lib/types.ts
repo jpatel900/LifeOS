@@ -18,7 +18,15 @@ export interface Phase2MockArea {
   created_at: string;
 }
 
-export type Phase2MockTask = SharedTask;
+export type Phase2MockTask = SharedTask & {
+  /**
+   * The key under which this device queued the decision that creates the task.
+   * Work on the task names it, so any tab can find the account task by it.
+   */
+  accept_write_id?: string;
+  /** The proposal that same decision creates, if any. */
+  accept_proposal_id?: string;
+};
 
 export type Phase2MockProject = SharedProject;
 

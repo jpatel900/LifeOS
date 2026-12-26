@@ -16,6 +16,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useWorkflow, WorkflowProvider } from "@/lib/WorkflowContext";
+import { keepReceipt } from "@/lib/durability/deliveryReceipts";
 import { deferTask } from "@/lib/workflow";
 import { STORAGE_KEY } from "@/lib/workflowContext/reducerCore";
 import {
@@ -95,6 +96,15 @@ function seedStaleRefusal() {
 
   const active = state.tasks.find((task) => task.status === "active")!;
   state = deferTask(state, active.id);
+  // The backlog task was delivered: its decision left a receipt by its key.
+  void keepReceipt({
+    key: backlogTask.accept_write_id!,
+    parent: "task_draft_accept",
+    ids: { taskId: ACCOUNT_TASK_ID },
+    owner: null,
+    not_for: [],
+    delivered_at: new Date().toISOString(),
+  });
   // The precondition the bug needs: a slot is free, the refusal is stale.
   expect(state.wipRefusal).not.toBeNull();
 

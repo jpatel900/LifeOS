@@ -110,7 +110,9 @@ function mountRollups(
 beforeEach(() => {
   window.sessionStorage.clear();
   requestProse.mockReset();
-  getSession.mockReset().mockResolvedValue({ data: { session: null } });
+  getSession.mockReset().mockResolvedValue({
+    data: { session: { access_token: "fixture-token" } },
+  });
 });
 
 describe("rollup prose survives equivalent account projection refreshes", () => {
@@ -190,7 +192,9 @@ describe("rollup prose survives equivalent account projection refreshes", () => 
   });
 
   it("does not start a request after unmount while session lookup is pending", async () => {
-    let resolve!: (value: { data: { session: null } }) => void;
+    let resolve!: (value: {
+      data: { session: { access_token: "fixture-token" } };
+    }) => void;
     getSession.mockReturnValue(
       new Promise((done) => {
         resolve = done;
@@ -199,7 +203,9 @@ describe("rollup prose survives equivalent account projection refreshes", () => 
     const hook = mountRollups();
     await waitFor(() => expect(getSession).toHaveBeenCalledTimes(1));
     hook.unmount();
-    await act(async () => resolve({ data: { session: null } }));
+    await act(async () =>
+      resolve({ data: { session: { access_token: "fixture-token" } } }),
+    );
     expect(requestProse).not.toHaveBeenCalled();
   });
 

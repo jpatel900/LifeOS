@@ -71,6 +71,10 @@ export const STALE_AFTER_MS = 12 * 60 * 60 * 1000;
 /** Device record of a session in progress. Snake_case: it is stored data. */
 export interface StoredRunningSession {
   session_id?: string;
+  /** The account that started it. Absent when signed out or from an older build. */
+  owner_user_id?: string;
+  /** Exact name of the decision that creates the task, see `Phase2MockTask`. */
+  accept_write_id?: string;
   task_id: string | null;
   running: boolean;
   /** Seconds left when the record was written. */
@@ -85,6 +89,8 @@ export interface StoredRunningSession {
 /** The in-memory shape the Flow moment works in. */
 export interface RunningSessionState {
   sessionId?: string;
+  ownerUserId?: string;
+  acceptWriteId?: string;
   startedAtMs?: number;
   activeTaskId: string | null;
   running: boolean;
@@ -103,6 +109,10 @@ function isStoredRunningSession(value: unknown): value is StoredRunningSession {
     typeof record.saved_at_ms === "number" &&
     typeof record.started_at_ms === "number" &&
     Number.isFinite(new Date(record.started_at_ms).getTime()) &&
+    (record.owner_user_id === undefined ||
+      typeof record.owner_user_id === "string") &&
+    (record.accept_write_id === undefined ||
+      typeof record.accept_write_id === "string") &&
     (record.session_id === undefined ||
       (typeof record.session_id === "string" &&
         /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(
@@ -157,6 +167,10 @@ export function readRunningSession(
 
   const restored: RunningSessionState = {
     sessionId: parsed.session_id,
+    ...(parsed.owner_user_id ? { ownerUserId: parsed.owner_user_id } : {}),
+    ...(parsed.accept_write_id
+      ? { acceptWriteId: parsed.accept_write_id }
+      : {}),
     startedAtMs: parsed.started_at_ms,
     activeTaskId: parsed.task_id,
     running: parsed.running,
@@ -176,8 +190,19 @@ export function writeRunningSession(
       window.localStorage.removeItem(RUNNING_SESSION_KEY);
       return;
     }
+    const previous = readStored();
+    // Pausing, extending and renaming never change whose clock it is, or
+    // which decision its task came from.
+    const same =
+      state.sessionId && previous?.session_id === state.sessionId
+        ? previous
+        : null;
+    const owner = state.ownerUserId ?? same?.owner_user_id;
+    const accept = state.acceptWriteId ?? same?.accept_write_id;
     const record: StoredRunningSession = {
       session_id: state.sessionId,
+      ...(owner ? { owner_user_id: owner } : {}),
+      ...(accept ? { accept_write_id: accept } : {}),
       task_id: state.activeTaskId,
       running: state.running,
       remaining: state.remaining,
@@ -185,7 +210,7 @@ export function writeRunningSession(
       saved_at_ms: now(),
       // Pauses, extensions and changes to the task alias keep the original
       // start. Older callers without an explicit start inherit the record's.
-      started_at_ms: state.startedAtMs ?? readStartedAtMs() ?? now(),
+      started_at_ms: state.startedAtMs ?? previous?.started_at_ms ?? now(),
     };
     window.localStorage.setItem(RUNNING_SESSION_KEY, JSON.stringify(record));
   } catch {
@@ -195,15 +220,15 @@ export function writeRunningSession(
 }
 
 /**
- * The `started_at_ms` already on the device, if any. Read raw rather than
- * through `readRunningSession`, which applies the expiry this value feeds.
+ * The record already on the device, if any. Read raw rather than through
+ * `readRunningSession`, which applies the expiry its start time feeds.
  */
-function readStartedAtMs(): number | null {
+function readStored(): StoredRunningSession | null {
   try {
     const raw = window.localStorage.getItem(RUNNING_SESSION_KEY);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    return isStoredRunningSession(parsed) ? parsed.started_at_ms : null;
+    return isStoredRunningSession(parsed) ? parsed : null;
   } catch {
     return null;
   }

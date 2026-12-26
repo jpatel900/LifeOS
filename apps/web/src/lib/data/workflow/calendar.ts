@@ -28,6 +28,7 @@ import {
   taskColumns,
   timeBlockProposalColumns,
 } from "./shared";
+import { findOwnRowByKey } from "../ownRowByKey";
 import {
   recordOverrideFireAndForget,
   recordSuggestionFireAndForget,
@@ -375,12 +376,17 @@ export interface PlaceTimeBlockInput {
  * `calendar_blocks` has no client-write key. The key lives on its proposal, so
  * recovery follows the same relation the placement RPC returns: owner-scoped
  * proposal by `client_write_id`, then owner-scoped block by `proposal_id`.
+ *
+ * Null: this account has the proposal, and it has no block. Undefined: it does
+ * not have the proposal under this key, which is no answer. The placement may
+ * belong to another account, may have been refused, or may have met a proposal
+ * that already had its block (`place_time_block` then keeps the older key).
  */
 export async function findPlacedCalendarBlockIdByClientWriteId(
   client: MinimalSupabaseClient,
   clientWriteId: string,
   originalProposalId?: string | null,
-): Promise<string | null> {
+): Promise<string | null | undefined> {
   const normalizedClientWriteId = clientWriteId.trim();
   if (!normalizedClientWriteId) {
     throw new Error("A journalled placement lookup needs a client write id.");
@@ -390,69 +396,33 @@ export async function findPlacedCalendarBlockIdByClientWriteId(
     client,
     "Sign in before finding saved plans.",
   );
-  const proposalQuery = client.from("time_block_proposals") as {
-    select: (columns: string) => {
-      eq: (
-        column: string,
-        value: string,
-      ) => {
-        eq: (
-          column: string,
-          value: string,
-        ) => {
-          maybeSingle: () => Promise<{ data: unknown; error: unknown }>;
-        };
-      };
-    };
+  const find = async (table: string, column: string, value: string) => {
+    const row = await findOwnRowByKey(
+      client,
+      user.id,
+      table,
+      "id",
+      column,
+      value,
+    );
+    if (row === null) return null;
+    const id = (row as { id?: unknown }).id;
+    if (typeof id !== "string" || !id)
+      throw new Error("Saved plan lookup returned no id.");
+    return id;
   };
-  const { data: proposalData, error: proposalError } = await proposalQuery
-    .select("id")
-    .eq("user_id", user.id)
-    .eq("client_write_id", normalizedClientWriteId)
-    .maybeSingle();
-  if (proposalError) {
-    throw toPersistenceWriteError(proposalError);
-  }
-  // The accepted-proposal receipt can predate this placement key. In
-  // that case look up the block by the original account proposal instead.
-  if (!proposalData && !originalProposalId) return null;
-  const proposalId = proposalData
-    ? (proposalData as { id?: unknown }).id
-    : originalProposalId;
-  if (typeof proposalId !== "string" || !proposalId) {
-    throw new Error("Saved plan lookup returned no proposal id.");
-  }
-
-  const blockQuery = client.from("calendar_blocks") as {
-    select: (columns: string) => {
-      eq: (
-        column: string,
-        value: string,
-      ) => {
-        eq: (
-          column: string,
-          value: string,
-        ) => {
-          maybeSingle: () => Promise<{ data: unknown; error: unknown }>;
-        };
-      };
-    };
-  };
-  const { data: blockData, error: blockError } = await blockQuery
-    .select("id")
-    .eq("user_id", user.id)
-    .eq("proposal_id", proposalId)
-    .maybeSingle();
-  if (blockError) {
-    throw toPersistenceWriteError(blockError);
-  }
-  if (!blockData) return null;
-
-  const blockId = (blockData as { id?: unknown }).id;
-  if (typeof blockId !== "string" || !blockId) {
-    throw new Error("Saved plan lookup returned no block id.");
-  }
-  return blockId;
+  const proposals = "time_block_proposals";
+  const byKey = await find(
+    proposals,
+    "client_write_id",
+    normalizedClientWriteId,
+  );
+  const proposalId = byKey ?? originalProposalId;
+  if (!proposalId) return undefined;
+  const block = await find("calendar_blocks", "proposal_id", proposalId);
+  if (block !== null || byKey !== null) return block;
+  // No block under the original proposal says something only if it is ours.
+  return (await find(proposals, "id", proposalId)) === null ? undefined : null;
 }
 
 /**

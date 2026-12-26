@@ -88,7 +88,9 @@ function refreshed(input: ReturnType<typeof options>) {
 }
 
 beforeEach(() => {
-  mocks.getSession.mockReset().mockResolvedValue({ data: { session: null } });
+  mocks.getSession.mockReset().mockResolvedValue({
+    data: { session: { access_token: "fixture-token" } },
+  });
   mocks.requestProse.mockReset();
 });
 
@@ -130,7 +132,9 @@ describe.each(["week", "month"] as const)(
     });
 
     it("continues the same request when session lookup spans a projection refresh", async () => {
-      const session = deferred<{ data: { session: null } }>();
+      const session = deferred<{
+        data: { session: { access_token: string } };
+      }>();
       mocks.getSession.mockReturnValue(session.promise);
       mocks.requestProse.mockImplementation(async (input) => ({
         enhanced: true,
@@ -142,7 +146,11 @@ describe.each(["week", "month"] as const)(
       });
       await waitFor(() => expect(mocks.getSession).toHaveBeenCalledTimes(1));
       rerender(refreshed(input));
-      await act(async () => session.resolve({ data: { session: null } }));
+      await act(async () =>
+        session.resolve({
+          data: { session: { access_token: "fixture-token" } },
+        }),
+      );
       expect(mocks.requestProse).toHaveBeenCalledTimes(1);
       expect(drafts(result.current)[0]?.enhanced).toBe(true);
     });
@@ -166,14 +174,20 @@ describe.each(["week", "month"] as const)(
     });
 
     it("does not start prose after unmount during session lookup", async () => {
-      const session = deferred<{ data: { session: null } }>();
+      const session = deferred<{
+        data: { session: { access_token: string } };
+      }>();
       mocks.getSession.mockReturnValue(session.promise);
       const { unmount } = renderHook(useCloseMomentRollups, {
         initialProps: options(period),
       });
       await waitFor(() => expect(mocks.getSession).toHaveBeenCalledTimes(1));
       unmount();
-      await act(async () => session.resolve({ data: { session: null } }));
+      await act(async () =>
+        session.resolve({
+          data: { session: { access_token: "fixture-token" } },
+        }),
+      );
       expect(mocks.requestProse).not.toHaveBeenCalled();
     });
 
@@ -224,7 +238,7 @@ describe.each(["week", "month"] as const)(
 );
 
 it("continues later areas when the first draft disappears during session lookup", async () => {
-  const session = deferred<{ data: { session: null } }>();
+  const session = deferred<{ data: { session: { access_token: string } } }>();
   mocks.getSession.mockReturnValue(session.promise);
   mocks.requestProse.mockImplementation(async (input) => ({
     enhanced: true,
@@ -246,7 +260,9 @@ it("continues later areas when the first draft disappears during session lookup"
       rollupDrafts: input.closeVM.rollupDrafts.slice(1),
     },
   });
-  await act(async () => session.resolve({ data: { session: null } }));
+  await act(async () =>
+    session.resolve({ data: { session: { access_token: "fixture-token" } } }),
+  );
   expect(result.current.displayedRollups).toMatchObject([
     { areaId: "area-second", enhanced: true },
   ]);

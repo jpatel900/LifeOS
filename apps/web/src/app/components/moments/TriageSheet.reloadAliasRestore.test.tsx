@@ -59,9 +59,20 @@ const {
   mockListOverrideRecords: vi.fn(),
   mockListDurationProfiles: vi.fn(),
   mockListSuggestionRecords: vi.fn(),
-  // These reads are only ever called with the mocked functions above (never
-  // real supabase-js methods), so the "client" only needs to be truthy.
-  mockCreateSupabaseBrowserClient: vi.fn(() => ({ mocked: true })),
+  // The reads are only ever called with the mocked functions above. The
+  // sign-in is real to the page: it always learns whose account this is before
+  // it reads an area, and work on an account's thought waits for that account.
+  mockCreateSupabaseBrowserClient: vi.fn(() => ({
+    auth: {
+      getUser: async () => ({
+        data: { user: { id: "22222222-2222-4222-8222-222222222222" } },
+        error: null,
+      }),
+      onAuthStateChange: () => ({
+        data: { subscription: { unsubscribe: () => undefined } },
+      }),
+    },
+  })),
 }));
 
 vi.mock("@/lib/data/workflow", async () => {
@@ -113,6 +124,14 @@ function seedSortedCaptureBeforeReload() {
   const capture = state.captureItems.at(-1)!;
   return {
     ...state,
+    // A page that has delivered work also saved whose page it is.
+    snapshotOwnership: {
+      version: 1,
+      epoch: 0,
+      revision: 0,
+      rows: {},
+      userId: persistedArea.user_id,
+    },
     accountIdByLocalId: {
       captures: { [capture.id]: ACCOUNT_CAPTURE_ID },
       tasks: {},
