@@ -129,6 +129,7 @@ export {
 // --- capture ---
 export {
   createCaptureItem,
+  findJournaledCaptureIdByClientCaptureId,
   syncQueuedCapture,
   syncJournaledCapture,
   listCaptureItems,
@@ -166,6 +167,8 @@ export type { PlaceTimeBlockInput } from "./workflow/calendar";
 // --- draftAccept (#737 C1 S3) ---
 export {
   acceptProposalClientWriteId,
+  findJournaledProposalIdByAccept,
+  findJournaledTaskByClientWriteId,
   findJournaledTaskIdByClientWriteId,
   syncJournaledTaskDraftAccept,
 } from "./workflow/draftAccept";

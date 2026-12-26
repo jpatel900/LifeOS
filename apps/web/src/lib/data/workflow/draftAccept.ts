@@ -12,6 +12,7 @@ import {
 } from "@lifeos/schemas";
 import { z } from "zod";
 import { acceptedTaskDueAt } from "../../workflow/shared";
+import { findOwnIdByKey, findOwnRowByKey } from "../ownRowByKey";
 import { normalizePersonName } from "../personLinks";
 import { recordPersonLinkAcceptance } from "./people";
 import { recordTaskAcceptance } from "./planning";
@@ -81,39 +82,6 @@ export function acceptProposalClientWriteId(clientWriteId: string): string {
   return `${clientWriteId}:proposal`;
 }
 
-async function findTaskByClientWriteId(
-  client: MinimalSupabaseClient,
-  userId: string,
-  clientWriteId: string,
-): Promise<Task | null> {
-  const query = client.from("tasks") as {
-    select: (columns: string) => {
-      eq: (
-        column: string,
-        value: string,
-      ) => {
-        eq: (
-          column: string,
-          value: string,
-        ) => {
-          maybeSingle: () => Promise<{ data: unknown; error: unknown }>;
-        };
-      };
-    };
-  };
-
-  const { data, error } = await query
-    .select(taskColumns)
-    .eq("user_id", userId)
-    .eq("client_write_id", clientWriteId)
-    .maybeSingle();
-  if (error) {
-    throw toPersistenceWriteError(error);
-  }
-
-  return data ? parseTask(data) : null;
-}
-
 /**
  * Recover the account task created by a journalled accept.
  *
@@ -122,10 +90,10 @@ async function findTaskByClientWriteId(
  * journal id is stable across tabs and unique inside the authenticated
  * account; querying it is the durable fallback.
  */
-export async function findJournaledTaskIdByClientWriteId(
+export async function findJournaledTaskByClientWriteId(
   client: MinimalSupabaseClient,
   clientWriteId: string,
-): Promise<string | null> {
+): Promise<Task | null> {
   const normalizedClientWriteId = clientWriteId.trim();
   if (!normalizedClientWriteId) {
     throw new Error("A journalled task lookup needs a client write id.");
@@ -135,13 +103,36 @@ export async function findJournaledTaskIdByClientWriteId(
     client,
     "Sign in before finding saved tasks.",
   );
-  const task = await findTaskByClientWriteId(
+  const task = await findOwnRowByKey(
     client,
     user.id,
+    "tasks",
+    taskColumns,
+    "client_write_id",
     normalizedClientWriteId,
   );
+  return task ? parseTask(task) : null;
+}
+
+export async function findJournaledTaskIdByClientWriteId(
+  client: MinimalSupabaseClient,
+  clientWriteId: string,
+): Promise<string | null> {
+  const task = await findJournaledTaskByClientWriteId(client, clientWriteId);
   return task?.id ?? null;
 }
+
+/** The proposal the same accept created, if it created one. */
+export const findJournaledProposalIdByAccept = (
+  client: MinimalSupabaseClient,
+  clientWriteId: string,
+): Promise<string | null> =>
+  findOwnIdByKey(
+    client,
+    "time_block_proposals",
+    "client_write_id",
+    acceptProposalClientWriteId(clientWriteId),
+  );
 
 const mentionSchema = z.object({
   name: z.string(),

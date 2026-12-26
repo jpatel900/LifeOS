@@ -10,6 +10,7 @@
 // which function each call is textually nested in), so this is called from
 // WorkflowProvider at the same relative position the four useCallbacks used
 // to occupy, unconditionally, every render.
+import { accountTaskIdIn } from "./accountIds";
 import {
   useCallback,
   useRef,
@@ -29,11 +30,7 @@ import {
 import { createSupabaseBrowserClient } from "../supabase/browser";
 import { savedOnThisDeviceBanner } from "../statusVocabulary";
 import type { WorkflowState } from "../workflow";
-import {
-  persistedAreaIdForWorkflowId,
-  persistedIdForLocalId,
-  workflowReducer,
-} from "./reducerCore";
+import { persistedAreaIdForWorkflowId, workflowReducer } from "./reducerCore";
 import type { WorkflowAction } from "./reducerCore";
 import { snapshotCursor, snapshotReceipt } from "./snapshotOwnership";
 import { createOrderedWrites } from "./orderedWrites";
@@ -48,6 +45,15 @@ export interface TaskMapDraftActionsDeps {
   isActive?: () => boolean;
   persistedAreasRef: MutableRefObject<Area[]>;
   persistedTaskIdByLocalIdRef: MutableRefObject<Map<string, string>>;
+  /**
+   * Ask the account for the task by its key. A map write is not queued. `key`
+   * is read when the person acts: a refresh can take the row off the page.
+   */
+  askAccountTaskId: (
+    client: MinimalSupabaseClient,
+    localId: string,
+    key: string | undefined,
+  ) => Promise<string | null>;
   markLocalOnly: (message: string) => void;
   syncPersistedWorkflowRows: (
     client: MinimalSupabaseClient | null,
@@ -62,6 +68,7 @@ export function useTaskMapDraftActions(deps: TaskMapDraftActionsDeps) {
     stateRef,
     persistedAreasRef,
     persistedTaskIdByLocalIdRef,
+    askAccountTaskId,
     markLocalOnly,
     syncPersistedWorkflowRows,
   } = deps;
@@ -77,14 +84,28 @@ export function useTaskMapDraftActions(deps: TaskMapDraftActionsDeps) {
   // order, while applying every optimistic edit immediately. Receipts alone
   // cannot prevent a slower older request from overwriting a newer saved graph.
   const mapWrites = useRef(createOrderedWrites()).current;
+  // A write that must first ask for its task holds back the ones after it, as
+  // a refresh can give the same task its account id meanwhile.
+  const asking = useRef<Promise<unknown> | null>(null);
   const persistMapWrite = useCallback(
-    (
-      taskId: string,
+    async (
+      known: string | null,
+      ask: () => Promise<string | null>,
       stillCurrent: () => boolean,
-      write: () => Promise<void>,
+      write: (taskId: string) => Promise<void>,
     ) => {
-      return mapWrites(taskId, async () => {
-        if (stillCurrent()) await write();
+      let taskId = known;
+      if (!taskId || asking.current) {
+        const turn = Promise.resolve(asking.current).then(() => known ?? ask());
+        const settled = turn.catch(() => null);
+        asking.current = settled;
+        taskId = await settled;
+        if (asking.current === settled) asking.current = null;
+      }
+      if (!taskId) throw new Error("The account does not know this task.");
+      const id = taskId;
+      return mapWrites(id, async () => {
+        if (stillCurrent()) await write(id);
       });
     },
     [mapWrites],
@@ -110,7 +131,8 @@ export function useTaskMapDraftActions(deps: TaskMapDraftActionsDeps) {
       taskId: string,
       options?: { revisionSignals?: RevisionSignal[] },
     ) => {
-      const persistedTaskId = persistedIdForLocalId(
+      const persistedTaskId = accountTaskIdIn(
+        stateRef.current,
         taskId,
         persistedTaskIdByLocalIdRef.current,
       );
@@ -303,7 +325,8 @@ export function useTaskMapDraftActions(deps: TaskMapDraftActionsDeps) {
           ? priorDraft
           : null;
 
-      const persistedTaskId = persistedIdForLocalId(
+      const persistedTaskId = accountTaskIdIn(
+        stateRef.current,
         taskId,
         persistedTaskIdByLocalIdRef.current,
       );
@@ -314,6 +337,9 @@ export function useTaskMapDraftActions(deps: TaskMapDraftActionsDeps) {
         : taskId;
 
       const previous = stateRef.current;
+      const key = previous.tasks.find(
+        ({ id }) => id === taskId,
+      )?.accept_write_id;
       const next = workflowReducer(previous, {
         type: "approveTaskMapLocal",
         taskId: stateTaskId,
@@ -335,7 +361,7 @@ export function useTaskMapDraftActions(deps: TaskMapDraftActionsDeps) {
 
       const client = createSupabaseBrowserClient();
 
-      if (!client || !persistedTaskId) {
+      if (!client) {
         markLocalOnly(savedOnThisDeviceBanner("Your approved map"));
         return;
       }
@@ -353,25 +379,31 @@ export function useTaskMapDraftActions(deps: TaskMapDraftActionsDeps) {
           : null;
 
       try {
-        await persistMapWrite(persistedTaskId, stillCurrent, async () => {
-          const result = await approveTaskMap(client, {
-            task_id: persistedTaskId,
-            area_id: persistedAreaId,
-            graph: validatedGraph,
-            ai_draft: aiDraftSource
-              ? {
-                  nodes: aiDraftSource.draft.nodes,
-                  edges: aiDraftSource.draft.edges,
-                }
-              : null,
-            suggestion_record_id: aiDraftSource?.suggestionRecordId ?? null,
-            previous_graph: previousGraph,
-          });
-          if (!stillCurrent()) return;
-          if (result?.provider === "supabase")
-            dispatch({ type: "acknowledgeSnapshot", receipt });
-          await syncPersistedWorkflowRows(client);
-        });
+        const ask = () => askAccountTaskId(client, taskId, key);
+        await persistMapWrite(
+          persistedTaskId,
+          ask,
+          stillCurrent,
+          async (id) => {
+            const result = await approveTaskMap(client, {
+              task_id: id,
+              area_id: persistedAreaId,
+              graph: validatedGraph,
+              ai_draft: aiDraftSource
+                ? {
+                    nodes: aiDraftSource.draft.nodes,
+                    edges: aiDraftSource.draft.edges,
+                  }
+                : null,
+              suggestion_record_id: aiDraftSource?.suggestionRecordId ?? null,
+              previous_graph: previousGraph,
+            });
+            if (!stillCurrent()) return;
+            if (result?.provider === "supabase")
+              dispatch({ type: "acknowledgeSnapshot", receipt });
+            await syncPersistedWorkflowRows(client);
+          },
+        );
       } catch {
         if (stillCurrent())
           markLocalOnly(savedOnThisDeviceBanner("Your approved map"));
@@ -392,6 +424,9 @@ export function useTaskMapDraftActions(deps: TaskMapDraftActionsDeps) {
       const nowIso = new Date().toISOString();
 
       const previous = stateRef.current;
+      const key = previous.tasks.find(
+        ({ id }) => id === taskId,
+      )?.accept_write_id;
       const next = workflowReducer(previous, {
         type: "toggleTaskMapNodeCompletionLocal",
         taskId,
@@ -408,12 +443,13 @@ export function useTaskMapDraftActions(deps: TaskMapDraftActionsDeps) {
         (deps.isActive?.() ?? true);
 
       const client = createSupabaseBrowserClient();
-      const persistedTaskId = persistedIdForLocalId(
+      const persistedTaskId = accountTaskIdIn(
+        stateRef.current,
         taskId,
         persistedTaskIdByLocalIdRef.current,
       );
 
-      if (!client || !persistedTaskId) {
+      if (!client) {
         markLocalOnly(savedOnThisDeviceBanner("Your map progress"));
         return;
       }
@@ -424,18 +460,24 @@ export function useTaskMapDraftActions(deps: TaskMapDraftActionsDeps) {
       }
 
       try {
-        await persistMapWrite(persistedTaskId, stillCurrent, async () => {
-          const result = await setTaskMapNodeCompletion(client, {
-            task_id: persistedTaskId,
-            node_id: nodeId,
-            graph: task.progression_map,
-            now: nowIso,
-          });
-          if (!stillCurrent()) return;
-          if (result?.provider === "supabase")
-            dispatch({ type: "acknowledgeSnapshot", receipt });
-          await syncPersistedWorkflowRows(client);
-        });
+        const ask = () => askAccountTaskId(client, taskId, key);
+        await persistMapWrite(
+          persistedTaskId,
+          ask,
+          stillCurrent,
+          async (id) => {
+            const result = await setTaskMapNodeCompletion(client, {
+              task_id: id,
+              node_id: nodeId,
+              graph: task.progression_map,
+              now: nowIso,
+            });
+            if (!stillCurrent()) return;
+            if (result?.provider === "supabase")
+              dispatch({ type: "acknowledgeSnapshot", receipt });
+            await syncPersistedWorkflowRows(client);
+          },
+        );
       } catch {
         if (stillCurrent())
           markLocalOnly(savedOnThisDeviceBanner("Your map progress"));

@@ -392,6 +392,7 @@ function acceptDraftWithStatus(
 
   const task: Phase2MockTask = {
     id: nextId("task"),
+    accept_write_id: globalThis.crypto?.randomUUID?.(),
     user_id: draft.user_id,
     area_id: draft.area_id,
     project_id: null,
@@ -474,7 +475,10 @@ function acceptDraftWithStatus(
     timeBlockProposalDrafts: state.timeBlockProposalDrafts.map((item) =>
       item.task_draft_id === draftId ? { ...item, status: "accepted" } : item,
     ),
-    tasks: [task, ...state.tasks],
+    tasks: [
+      proposal ? { ...task, accept_proposal_id: proposal.id } : task,
+      ...state.tasks,
+    ],
     timeBlockProposals: proposal
       ? [proposal, ...state.timeBlockProposals]
       : state.timeBlockProposals,

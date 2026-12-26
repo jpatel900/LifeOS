@@ -7,6 +7,7 @@ import {
   workflowSeed,
 } from "@/__tests__/helpers/workflowReachability";
 import type { TaskMapDraftRequestResult } from "../ai/taskMapDraftClient";
+import { clearReceipts, keepReceipt } from "../durability/deliveryReceipts";
 import { workflowReducer, type WorkflowAction } from "./reducerCore";
 import type { TaskMapDraftState } from "./types";
 import { useTaskMapDraftActions } from "./taskMapDraft";
@@ -16,6 +17,7 @@ import type { TaskMapGraph } from "../taskmap/graph";
 
 const requestTaskMapDraftMock = vi.hoisted(() => vi.fn());
 const approveTaskMapMock = vi.hoisted(() => vi.fn());
+const askTaskMock = vi.hoisted(() => vi.fn());
 const setTaskMapNodeCompletionMock = vi.hoisted(() => vi.fn());
 const createSupabaseBrowserClientMock = vi.hoisted(() => vi.fn());
 
@@ -49,6 +51,15 @@ function aliasKnownLocalTaskState() {
   state = acceptLatestDraft(state);
   const localTask = state.tasks.at(-1);
   if (!localTask) throw new Error("No accepted task was reachable.");
+  // A delivery is remembered by the decision's own key, too.
+  void keepReceipt({
+    key: localTask.accept_write_id!,
+    parent: "task_draft_accept",
+    ids: { taskId: PERSISTED_TASK_ID },
+    owner: null,
+    not_for: [],
+    delivered_at: new Date().toISOString(),
+  });
   const next = workflowReducer(state, {
     type: "recordAccountId",
     family: "tasks",
@@ -94,6 +105,7 @@ describe("useTaskMapDraftActions (#687)", () => {
   beforeEach(() => {
     requestTaskMapDraftMock.mockReset();
     approveTaskMapMock.mockReset();
+    askTaskMock.mockReset();
     setTaskMapNodeCompletionMock.mockReset();
     createSupabaseBrowserClientMock.mockReset();
     createSupabaseBrowserClientMock.mockReturnValue(null);
@@ -122,6 +134,7 @@ describe("useTaskMapDraftActions (#687)", () => {
         setTaskMapDraft: vi.fn(),
         stateRef,
         persistedAreasRef: { current: [] },
+        askAccountTaskId: askTaskMock,
         persistedTaskIdByLocalIdRef: taskAliasRef(retired.state),
         markLocalOnly: vi.fn(),
         syncPersistedWorkflowRows: vi.fn().mockResolvedValue(undefined),
@@ -207,6 +220,7 @@ describe("useTaskMapDraftActions (#687)", () => {
         setTaskMapDraft: vi.fn(),
         stateRef,
         persistedAreasRef: { current: [] },
+        askAccountTaskId: askTaskMock,
         persistedTaskIdByLocalIdRef: taskAliasRef(prepared),
         markLocalOnly: vi.fn(),
         syncPersistedWorkflowRows: sync,
@@ -244,6 +258,115 @@ describe("useTaskMapDraftActions (#687)", () => {
     expect(sync).toHaveBeenCalledTimes(2);
   });
 
+  describe("a task that only the account knows by its key", () => {
+    const WRONG = "33333333-3333-4333-8333-333333333333";
+
+    /** After a reload: no receipt, and a number that names another task. */
+    function reloaded() {
+      const { state, localTaskId } = aliasKnownLocalTaskState();
+      void clearReceipts();
+      const local = state.tasks.find(({ id }) => id === localTaskId)!;
+      const map = { map_status: "approved", progression_map: DRAFT } as const;
+      const stateRef = {
+        current: { ...state, tasks: [{ ...local, ...map }] } as typeof state,
+      };
+      const markLocalOnly = vi.fn();
+      createSupabaseBrowserClientMock.mockReturnValue({});
+      const { result } = renderHook(() =>
+        useTaskMapDraftActions({
+          dispatch: vi.fn(),
+          taskMapDraftRef: { current: { phase: "idle" } },
+          setTaskMapDraft: vi.fn(),
+          stateRef,
+          persistedAreasRef: { current: [] },
+          persistedTaskIdByLocalIdRef: {
+            current: new Map([[localTaskId, WRONG]]),
+          },
+          askAccountTaskId: askTaskMock,
+          markLocalOnly,
+          syncPersistedWorkflowRows: vi.fn().mockResolvedValue(undefined),
+        }),
+      );
+      const actions = result.current;
+      return {
+        stateRef,
+        localTaskId,
+        key: local.accept_write_id,
+        markLocalOnly,
+        toggle: (id: string) =>
+          actions.toggleTaskMapNodeCompletionAction(id, "first"),
+        approve: (id: string) => actions.approveTaskMapDraftAction(id, DRAFT),
+      };
+    }
+    const sentTo = () =>
+      [approveTaskMapMock, setTaskMapNodeCompletionMock].flatMap((mock) =>
+        mock.mock.calls.map(([, input]) => input.task_id),
+      );
+
+    it.each(["approve", "toggle"] as const)(
+      "sends its map to that task (%s)",
+      async (action) => {
+        askTaskMock.mockResolvedValue(PERSISTED_TASK_ID);
+        const page = reloaded();
+        await act(() => page[action](page.localTaskId));
+        expect(askTaskMock).toHaveBeenCalledWith(
+          expect.anything(),
+          page.localTaskId,
+          page.key,
+        );
+        expect(sentTo()).toEqual([PERSISTED_TASK_ID]);
+        expect(page.markLocalOnly).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["approve", "toggle"] as const)(
+      "sends nothing and says so when the account does not answer (%s)",
+      async (action) => {
+        const page = reloaded();
+        askTaskMock.mockResolvedValueOnce(null);
+        await act(() => page[action](page.localTaskId));
+        askTaskMock.mockRejectedValueOnce(new Error("offline"));
+        await act(() => page[action](page.localTaskId));
+        expect(sentTo()).toEqual([]);
+        expect(page.markLocalOnly).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it("keeps two changes in order when a refresh lands while the first asks", async () => {
+      let answer!: (id: string) => void;
+      askTaskMock.mockReturnValueOnce(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      const page = reloaded();
+      let both!: Promise<unknown>;
+      await act(async () => {
+        const first = page.toggle(page.localTaskId);
+        page.stateRef.current = {
+          ...page.stateRef.current,
+          tasks: page.stateRef.current.tasks.map((task) => ({
+            ...task,
+            id: PERSISTED_TASK_ID,
+            accept_write_id: undefined,
+          })),
+        };
+        both = Promise.all([first, page.toggle(PERSISTED_TASK_ID)]);
+      });
+      expect(sentTo()).toEqual([]);
+      await act(async () => {
+        answer(PERSISTED_TASK_ID);
+        await both;
+      });
+      expect(sentTo()).toEqual([PERSISTED_TASK_ID, PERSISTED_TASK_ID]);
+      // The first was made on the open map, the second on the finished one.
+      const done = setTaskMapNodeCompletionMock.mock.calls.map(
+        ([, input]) => !!input.graph.nodes[0].completed_at,
+      );
+      expect(done).toEqual([false, true]);
+    });
+  });
+
   it("does not refresh or restore an approval after reset", async () => {
     const retired = retiredLocalTaskState();
     const stateRef = { current: retired.state };
@@ -265,6 +388,7 @@ describe("useTaskMapDraftActions (#687)", () => {
         setTaskMapDraft: vi.fn(),
         stateRef,
         persistedAreasRef: { current: [] },
+        askAccountTaskId: askTaskMock,
         persistedTaskIdByLocalIdRef: taskAliasRef(retired.state),
         markLocalOnly: vi.fn(),
         syncPersistedWorkflowRows: sync,
@@ -323,6 +447,7 @@ describe("useTaskMapDraftActions (#687)", () => {
         setTaskMapDraft,
         stateRef,
         persistedAreasRef: { current: [] },
+        askAccountTaskId: askTaskMock,
         persistedTaskIdByLocalIdRef: taskAliasRef(stateRef.current),
         markLocalOnly: vi.fn(),
         syncPersistedWorkflowRows: vi.fn().mockResolvedValue(undefined),
@@ -380,6 +505,7 @@ describe("useTaskMapDraftActions (#687)", () => {
         setTaskMapDraft: vi.fn(),
         stateRef,
         persistedAreasRef: { current: [] },
+        askAccountTaskId: askTaskMock,
         persistedTaskIdByLocalIdRef: taskAliasRef(stateRef.current),
         markLocalOnly: vi.fn(),
         syncPersistedWorkflowRows: vi.fn().mockResolvedValue(undefined),
@@ -429,6 +555,7 @@ describe("useTaskMapDraftActions (#687)", () => {
         setTaskMapDraft: vi.fn(),
         stateRef: { current: local.state },
         persistedAreasRef: { current: [] },
+        askAccountTaskId: askTaskMock,
         persistedTaskIdByLocalIdRef: taskAliasRef(local.state),
         markLocalOnly: vi.fn(),
         syncPersistedWorkflowRows: vi.fn().mockResolvedValue(undefined),
@@ -469,6 +596,7 @@ describe("useTaskMapDraftActions (#687)", () => {
         setTaskMapDraft,
         stateRef: { current: retired.state },
         persistedAreasRef: { current: [] },
+        askAccountTaskId: askTaskMock,
         persistedTaskIdByLocalIdRef: taskAliasRef(retired.state),
         markLocalOnly: vi.fn(),
         syncPersistedWorkflowRows: vi.fn().mockResolvedValue(undefined),
@@ -517,6 +645,7 @@ describe("useTaskMapDraftActions (#687)", () => {
         setTaskMapDraft: vi.fn(),
         stateRef: { current: retired.state },
         persistedAreasRef: { current: [] },
+        askAccountTaskId: askTaskMock,
         persistedTaskIdByLocalIdRef: taskAliasRef(retired.state),
         markLocalOnly: vi.fn(),
         syncPersistedWorkflowRows,
@@ -569,6 +698,7 @@ describe("useTaskMapDraftActions (#687)", () => {
         setTaskMapDraft: vi.fn(),
         stateRef: { current: local.state },
         persistedAreasRef: { current: [] },
+        askAccountTaskId: askTaskMock,
         persistedTaskIdByLocalIdRef: taskAliasRef(local.state),
         markLocalOnly: vi.fn(),
         syncPersistedWorkflowRows: vi.fn().mockResolvedValue(undefined),
@@ -641,6 +771,7 @@ describe("useTaskMapDraftActions: same-task dismiss and reopen (W3-16 #9)", () =
         setTaskMapDraft: vi.fn(),
         stateRef: { current: alias.state },
         persistedAreasRef: { current: [] },
+        askAccountTaskId: askTaskMock,
         persistedTaskIdByLocalIdRef: taskAliasRef(alias.state),
         markLocalOnly: vi.fn(),
         syncPersistedWorkflowRows: vi.fn().mockResolvedValue(undefined),

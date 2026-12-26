@@ -946,6 +946,83 @@ describe("HealthSheet — a local recovery copy for invalid writes (#967)", () =
     expect(document.querySelector("a[download]")).toBeNull();
   });
 
+  it.each([
+    ["signed in", {}, null],
+    ["signed in, beside a failed save", { kind: "unknown" }, "retry"],
+    ["signed out", { signedOut: true }, null],
+  ] as const)(
+    "offers a copy of work without its task, %s",
+    async (_name, options: { kind?: "unknown"; signedOut?: true }, retry) => {
+      vi.spyOn(pendingWriteJournal, "listPendingWrites").mockResolvedValue(
+        ORIGINAL_WRITES,
+      );
+      spySyncStatus({
+        storage: "available",
+        account: "local-only",
+        message: null,
+        signedOut: options.signedOut,
+        pendingLocalChanges: true,
+        pendingSaveFailed: true,
+        pendingSaveFailureKind: options.kind ?? "unlinked",
+        pendingUnlinkedWork: true,
+      });
+      render(
+        <HealthSheet open onClose={vi.fn()} selectedAreaId={AREA} now={NOW} />,
+      );
+      const button = await screen.findByRole("button", {
+        name: "Download a copy",
+      });
+      expect(screen.getByTestId("health-sheet-group-work")).toHaveTextContent(
+        "LifeOS cannot tell which task some saved work belongs to",
+      );
+      expect(screen.queryAllByTestId("health-sheet-retry-save")).toHaveLength(
+        retry ? 1 : 0,
+      );
+      await act(async () => {
+        button.click();
+      });
+      await screen.findByText(
+        "Download started. The originals are still on this device.",
+      );
+      expect((await readDownload(0)).pending_writes).toEqual(ORIGINAL_WRITES);
+    },
+  );
+
+  it("offers a copy and a retry for work whose thought another account may have", async () => {
+    vi.spyOn(pendingWriteJournal, "listPendingWrites").mockResolvedValue(
+      ORIGINAL_WRITES,
+    );
+    spySyncStatus({
+      storage: "available",
+      account: "local-only",
+      message: null,
+      pendingLocalChanges: true,
+      pendingSaveFailed: true,
+      pendingSaveFailureKind: "unknown",
+      pendingUnfoundWork: true,
+    });
+    render(
+      <HealthSheet open onClose={vi.fn()} selectedAreaId={AREA} now={NOW} />,
+    );
+    const button = await screen.findByRole("button", {
+      name: "Download a copy",
+    });
+    expect(screen.getByTestId("health-sheet-retry-save")).toBeEnabled();
+    const work = screen.getByTestId("health-sheet-group-work");
+    expect(work).toHaveTextContent(
+      "goes with something LifeOS has not found yet",
+    );
+    // Another account may have it, so nothing here says it never can be sent.
+    expect(work).not.toHaveTextContent("cannot tell which task");
+    await act(async () => {
+      button.click();
+    });
+    await screen.findByText(
+      "Download started. The originals are still on this device.",
+    );
+    expect((await readDownload(0)).pending_writes).toEqual(ORIGINAL_WRITES);
+  });
+
   it.each(["read", "prepare", "access unavailable storage"])(
     "keeps the concern and reusable recovery action when the copy cannot %s",
     async (failureStage) => {
