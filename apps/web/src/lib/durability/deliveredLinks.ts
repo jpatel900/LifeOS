@@ -29,19 +29,14 @@
  *
  * Pure functions: no IndexedDB, no account state.
  */
-import type { DeliveryReceipt } from "./deliveryReceipts";
-import type { PendingWrite, PendingWriteEntity } from "./pendingWriteJournal";
+import type {
+  DeliveredIds,
+  DeliveryReceipt,
+  PendingWrite,
+  PendingWriteEntity,
+} from "./pendingWriteTypes";
 
-/** What the account gave back for one delivered write. */
-export interface DeliveredIds {
-  /** The account that holds the row, when the response names it. */
-  userId?: string | null;
-  captureId?: string | null;
-  taskId?: string | null;
-  areaId?: string | null;
-  proposalId?: string | null;
-  blockId?: string | null;
-}
+export type { DeliveredIds };
 
 type DeliveredId = Exclude<keyof DeliveredIds, "userId">;
 

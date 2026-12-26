@@ -11,7 +11,12 @@ import {
   clearRunningSession,
   writeRunningSession,
 } from "../execute/runningSession";
-import { createInitialWorkflowState, type WorkflowState } from "../workflow";
+import {
+  acceptLatestDraft,
+  captureWorkflow,
+  workflowSeed,
+} from "../../__tests__/helpers/workflowReachability";
+import { acceptProposal } from "../workflow";
 import {
   accountBlockIdIn,
   accountClockTask,
@@ -25,29 +30,29 @@ import {
 const RIGHT = "550e8400-e29b-41d4-a716-446655440201";
 const WRONG = "550e8400-e29b-41d4-a716-446655440202";
 const USER = "22222222-2222-4222-8222-222222222222";
-const byNumber = new Map(
-  ["task-1", "block-1", "proposal-1"].map((id) => [id, WRONG]),
-);
 
-const onScreen = (keyed: boolean) =>
-  ({
-    ...createInitialWorkflowState(),
-    tasks: [
-      {
-        id: "task-1",
-        ...(keyed
-          ? { accept_write_id: "accept", accept_proposal_id: "proposal-1" }
-          : {}),
-      },
-    ],
-    calendarBlocks: [
-      {
-        id: "block-1",
-        proposal_id: "proposal-1",
-        ...(keyed ? { placement_write_id: "placement" } : {}),
-      },
-    ],
-  }) as unknown as WorkflowState;
+// One thought, taken as a task and put in the plan. An older version kept the
+// same rows without their keys.
+const accepted = acceptLatestDraft(
+  captureWorkflow(workflowSeed(), "Prepare the agenda"),
+);
+const keyed = acceptProposal(accepted, accepted.timeBlockProposals[0]!.id);
+const task = keyed.tasks[0]!;
+const block = keyed.calendarBlocks[0]!;
+const PROPOSAL = block.proposal_id!;
+const ACCEPT = task.accept_write_id!;
+const PLACEMENT = block.placement_write_id!;
+const unkeyed = {
+  ...keyed,
+  tasks: [
+    { ...task, accept_write_id: undefined, accept_proposal_id: undefined },
+  ],
+  calendarBlocks: [{ ...block, placement_write_id: undefined }],
+};
+const byNumber = new Map(
+  [task.id, block.id, PROPOSAL].map((id) => [id, WRONG]),
+);
+type Screen = ReturnType<typeof workflowSeed>;
 
 const deliver = (key: string, ids: DeliveryReceipt["ids"]) =>
   keepReceipt({
@@ -76,33 +81,32 @@ beforeEach(async () => {
 });
 
 const answers = {
-  task: (state: WorkflowState) => accountTaskIdIn(state, "task-1", byNumber),
-  block: (state: WorkflowState) => accountBlockIdIn(state, "block-1", byNumber),
-  proposal: (state: WorkflowState) =>
-    accountProposalIdIn(state, "proposal-1", byNumber),
-  "focus clock": (state: WorkflowState) =>
-    accountClockTask(state, "task-1", byNumber).id,
+  task: (state: Screen) => accountTaskIdIn(state, task.id, byNumber),
+  block: (state: Screen) => accountBlockIdIn(state, block.id, byNumber),
+  proposal: (state: Screen) => accountProposalIdIn(state, PROPOSAL, byNumber),
+  "focus clock": (state: Screen) =>
+    accountClockTask(state, task.id, byNumber).id,
 };
 
 it.each(Object.entries(answers))(
   "answers for a %s only by its key",
   async (_name, answer) => {
-    expect(answer(onScreen(false))).toBe(WRONG); // as the live build does
-    expect(answer(onScreen(true))).toBeNull();
-    await deliver("accept", { taskId: RIGHT, proposalId: RIGHT });
-    await deliver("placement", { blockId: RIGHT });
-    expect(answer(onScreen(true))).toBe(RIGHT);
+    expect(answer(unkeyed)).toBe(WRONG); // as the live build does
+    expect(answer(keyed)).toBeNull();
+    await deliver(ACCEPT, { taskId: RIGHT, proposalId: RIGHT });
+    await deliver(PLACEMENT, { blockId: RIGHT });
+    expect(answer(keyed)).toBe(RIGHT);
     setDeviceAccount("33333333-3333-4333-8333-333333333333");
-    expect(answer(onScreen(true))).toBeNull();
+    expect(answer(keyed)).toBeNull();
   },
 );
 
 it("follows the clock's own key when its task has left the page", async () => {
-  const gone = createInitialWorkflowState();
-  const asked = () => accountClockTask(gone, "task-1", byNumber);
-  clock("task-1", "accept");
+  const gone = workflowSeed();
+  const asked = () => accountClockTask(gone, task.id, byNumber);
+  clock(task.id, ACCEPT);
   expect(asked()).toEqual({ id: null, delivered: false });
-  await deliver("accept", { taskId: RIGHT });
+  await deliver(ACCEPT, { taskId: RIGHT });
   expect(asked()).toEqual({ id: RIGHT, delivered: true });
   // Signed out it gives no account id, but it is not only this browser's.
   setDeviceAccount(null);
@@ -110,10 +114,10 @@ it("follows the clock's own key when its task has left the page", async () => {
 });
 
 it("is in doubt when the clock and the task on screen have different keys", async () => {
-  clock("task-1", "of-the-clock");
-  await deliver("accept", { taskId: RIGHT });
+  clock(task.id, "of-the-clock");
+  await deliver(ACCEPT, { taskId: RIGHT });
   await deliver("of-the-clock", { taskId: WRONG });
-  expect(accountClockTask(onScreen(true), "task-1", byNumber).id).toBeNull();
+  expect(accountClockTask(keyed, task.id, byNumber).id).toBeNull();
 });
 
 it("leaves one door to the number for rows on screen", () => {

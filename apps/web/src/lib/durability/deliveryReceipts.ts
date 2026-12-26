@@ -21,30 +21,16 @@
  * Bounded by age and per account. Every function here is best effort: without
  * a receipt the account is asked by the same exact key.
  */
-import type { DeliveredIds } from "./deliveredLinks";
 import { getDeviceAccount } from "./deviceAccount";
-import type { PendingWriteEntity } from "./pendingWriteJournal";
+import type { DeliveredIds, DeliveryReceipt } from "./pendingWriteTypes";
+
+export type { DeliveryReceipt };
 
 const DB_NAME = "lifeos-delivery-receipts";
 const DB_VERSION = 1;
 const STORE_NAME = "receipts";
 const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_PER_ACCOUNT = 200;
-
-export interface DeliveryReceipt {
-  /** The delivered write's own `client_write_id`. */
-  key: string;
-  parent: PendingWriteEntity;
-  ids: DeliveredIds;
-  /** The account that received it. */
-  owner: string | null;
-  /**
-   * Keys of rows that share its device number but are not its children. Kept
-   * here because a row may be another account's, see `./deliveredLinks.ts`.
-   */
-  not_for: string[];
-  delivered_at: string;
-}
 
 const settled = <T>(request: IDBRequest<T>): Promise<T> =>
   new Promise((resolve, reject) => {

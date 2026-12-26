@@ -23,7 +23,10 @@ import {
   type WorkflowState,
 } from "../workflow";
 import { journalTaskDraftAcceptWrite } from "../durability/durableWrites";
-import { reloadWorkflowState } from "../../__tests__/helpers/workflowReachability";
+import {
+  reloadWorkflowState,
+  workflowSeed,
+} from "../../__tests__/helpers/workflowReachability";
 import type { DeliveredIds } from "../durability/deliveredLinks";
 import { keepReceipt } from "../durability/deliveryReceipts";
 import { createPersistenceSync } from "./persistenceSync";
@@ -41,7 +44,7 @@ const USER_A = "22222222-2222-4222-8222-222222222222";
 const USER_B = "33333333-3333-4333-8333-333333333333";
 
 function sync(
-  state: WorkflowState,
+  state: ReturnType<typeof workflowSeed>,
   tasks = new Map<string, string>(),
   others = new Map<string, string>(),
   block?: WorkflowState["calendarBlocks"][number],
@@ -229,7 +232,7 @@ const PROPOSAL = "550e8400-e29b-41d4-a716-446655440203";
 const WRONG = "550e8400-e29b-41d4-a716-446655440299";
 type Block = WorkflowState["calendarBlocks"][number];
 type Session = WorkflowState["executionSessions"][number];
-const named = (state: WorkflowState) => {
+const named = (state: ReturnType<typeof workflowSeed>) => {
   const { task, proposal } = { task: state.tasks[0]!, proposal: state.timeBlockProposals[0]! }; // prettier-ignore
   const block = {
     id: "block-1",
