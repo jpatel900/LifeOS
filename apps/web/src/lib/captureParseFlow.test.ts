@@ -335,4 +335,34 @@ describe("the complete Sort deadline", () => {
     expect(vi.getTimerCount()).toBe(0);
     await pending;
   });
+
+  it("releases a stalled reply at 35 seconds and protects the retry from late headers", async () => {
+    const response = deferred<unknown>();
+    const json = vi.fn(async () => successBody);
+    fetchMock.mockReturnValueOnce(response.promise);
+    const harness = deadlineHarness();
+    const pending = harness
+      .ops()
+      .parseCaptureIntoDrafts(harness.capture, "auto");
+    await vi.advanceTimersByTimeAsync(34_999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const signal = (fetchMock.mock.calls[0]?.[1] as RequestInit)?.signal;
+    expect(signal?.aborted).toBe(false);
+    expect(harness.phase().phase).toBe("parsing");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(harness.phase().phase).toBe("failed");
+    expect(signal?.aborted).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await pending;
+    await harness.ops().parseCaptureIntoDrafts(harness.capture, "auto");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(harness.phase().phase).toBe("parsed");
+    const afterRetry = harness.stateRef.current;
+    response.resolve({ ok: true, json });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(json).not.toHaveBeenCalled();
+    expect(harness.phase().phase).toBe("parsed");
+    expect(harness.stateRef.current).toBe(afterRetry);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

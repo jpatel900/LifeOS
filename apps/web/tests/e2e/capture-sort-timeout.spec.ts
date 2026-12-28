@@ -15,6 +15,15 @@ test("a stalled sort shows its existing failure, keeps raw text and releases oth
   page,
 }) => {
   await page.clock.install();
+  const attempts: string[] = [];
+  page.on("request", (request) => {
+    if (
+      request.url().endsWith("/api/parse-capture") &&
+      request.method() === "POST"
+    ) {
+      attempts.push(request.postDataJSON().rawText);
+    }
+  });
   await stubParseCaptureRoute(page, { stallFirstRawText: STALLED_TEXT });
   await page.goto("/");
   await expect(page.getByTestId("today-moments")).toBeVisible();
@@ -51,6 +60,7 @@ test("a stalled sort shows its existing failure, keeps raw text and releases oth
   const failure = stalledRow.getByTestId(/^triage-sheet-sort-failed-/);
   await expect(failure).toBeVisible();
   await expect(failure).toHaveClass(/border-amber-500/);
+  expect(attempts).toEqual([STALLED_TEXT]);
   await expect(stalledRow).toContainText(STALLED_TEXT);
   // This device-tier fixture has no account configured. Basic sorting still
   // needs the auth-only route, so this build cannot offer it.
@@ -71,6 +81,9 @@ test("a stalled sort shows its existing failure, keeps raw text and releases oth
   // A different row completes while the failed raw capture remains available.
   await otherRow.getByRole("button", { name: "Sort", exact: true }).click();
   await expect(page.getByTestId("triage-sheet-list")).toContainText(OTHER_TEXT);
+  const drafts = page.getByTestId(/^triage-sheet-item-/);
+  await expect(drafts).toHaveCount(1);
+  expect(attempts).toEqual([STALLED_TEXT, OTHER_TEXT]);
   await expect(stalledRow).toContainText(STALLED_TEXT);
   const savedRaw = await page.evaluate(() => {
     const state = JSON.parse(
@@ -88,4 +101,8 @@ test("a stalled sort shows its existing failure, keeps raw text and releases oth
     STALLED_TEXT,
   );
   await expect(captures).toHaveCount(0);
+  await expect(drafts).toHaveCount(2);
+  await expect(drafts.filter({ hasText: OTHER_TEXT })).toHaveCount(1);
+  await expect(drafts.filter({ hasText: STALLED_TEXT })).toHaveCount(1);
+  expect(attempts).toEqual([STALLED_TEXT, OTHER_TEXT, STALLED_TEXT]);
 });
