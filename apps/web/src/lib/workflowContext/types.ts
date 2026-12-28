@@ -542,15 +542,15 @@ export interface WorkflowSyncStatus {
   // value. Any mix of kinds, any `"unknown"` row, any legacy/invalid
   // stored value, or no failed rows at all yields `"unknown"` (or this
   // field stays absent when nothing is failed — both read the same way to
-  // every consumer). `"invalid-write"` is limited to adapter-proven input
-  // rejection before account mutation. It does not classify HTTP or SQL
-  // status, missing mappings, auth, or readback failures. This is not a full
-  // permanence/transience split: only the LATEST attempt per row is known.
+  // every consumer). "invalid-write" covers input validation and confirmed
+  // content refusals. Missing mappings, auth and outages do not qualify.
   pendingSaveFailureKind?: PersistenceFailureKind;
   // At least one of those failed rows is `"unlinked"`: nothing on this device
   // can say which task it belongs to. Kept apart from the aggregate, so a mix
   // with other failures still offers that work a way out.
   pendingUnlinkedWork?: boolean;
+  /** Also true when another row has a temporary failure. */
+  pendingInvalidWork?: boolean;
   // At least one of those failed rows was made signed out and names something
   // that is not on this device. A retry may still help, so may a copy.
   pendingUnfoundWork?: boolean;

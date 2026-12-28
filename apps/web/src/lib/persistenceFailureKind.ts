@@ -27,8 +27,8 @@ export function classifyPersistenceFailure(
 }
 
 /**
- * The database judged the CONTENT of the row, so sending the same row again
- * can only end the same way: a value it cannot store (class 22), a missing
+ * The database rejected the content under its current rules. A later
+ * migration can change those rules. This covers a bad value (class 22), a missing
  * required value or a failed check. Sign-in, permission, missing references,
  * outages and missing app updates can all change, so they never count.
  */
@@ -56,7 +56,7 @@ export class PersistenceWriteError extends Error {
   }
 }
 
-/** True only when a retry of the same write is proven to be pointless. */
+/** A content refusal releases dependents for this pass only. Retry on later passes. */
 export function isRefusedForGood(error: unknown): boolean {
   return error instanceof PersistenceWriteError && error.refusedForGood;
 }

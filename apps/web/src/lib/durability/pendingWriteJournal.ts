@@ -656,9 +656,8 @@ async function markPendingWriteAttemptSynced(
  * `failureKind` is the safe classification of THIS attempt only, already
  * resolved by the caller via `getPersistenceFailureKind` — this function
  * never inspects the thrown value itself and never stores anything beyond
- * that one allowlisted string. It always overwrites any earlier kind: a
- * later `"unknown"` attempt replaces an earlier known one, because this
- * field is evidence about the LATEST attempt, not a best-ever-seen record.
+ * that one allowlisted string. An inconclusive retry cannot disprove a
+ * content refusal for the same payload. Keep its recovery copy available.
  */
 async function markPendingWriteAttemptFailed(
   attempted: PendingWrite,
@@ -683,7 +682,11 @@ async function markPendingWriteAttemptFailed(
         ...current,
         last_attempt_failed: true,
         last_attempt_failed_at: new Date().toISOString(),
-        last_attempt_failure_kind: failureKind,
+        last_attempt_failure_kind:
+          failureKind === "unknown" &&
+          current.last_attempt_failure_kind === "invalid-write"
+            ? "invalid-write"
+            : failureKind,
       });
     }
 
@@ -745,8 +748,8 @@ async function replayPendingWritesUnlocked(
     // placement is outstanding, so it is the only one that is let through.
     //
     // Waiting is not a second failure, so the parent's own failure keeps its
-    // recovery action. Only one that the account has refused for good lets its
-    // rows go. A write that merely shares a number holds nothing.
+    // recovery action. Only a refusal in this pass releases children.
+    // Account rules can change, so past refusals never suppress a retry.
     const waiting = waitingParents(row, queued.values());
     if (
       waiting.some(
@@ -766,8 +769,7 @@ async function replayPendingWritesUnlocked(
       continue;
     }
 
-    // A parent refused for good never gets an id. There is nothing to ask the
-    // account, and no number to go by.
+    // A parent refused in this pass has no account id to link now.
     const gone = waiting.flatMap(({ parent, field, named }) =>
       named && refusedForGood.has(parent.seq) ? [field] : [],
     );
@@ -803,7 +805,9 @@ async function replayPendingWritesUnlocked(
       // a genuine, allowlisted classification off a `PersistenceWriteError`
       // — it never inspects raw provider detail, and this call site never
       // stores anything beyond its return value.
-      const kind = getPersistenceFailureKind(error);
+      const kind = isRefusedForGood(error)
+        ? "invalid-write"
+        : getPersistenceFailureKind(error);
       // While the write it needs is still on the device, it may yet be linked.
       const failureKind =
         kind === "unlinked" && waiting.length > 0 ? "unknown" : kind;

@@ -10,7 +10,7 @@ import {
 import type { WorkflowSyncStatus } from "./workflowContext/types";
 
 export const ACCOUNT_SAVED_WORK_NEEDS_REPAIR =
-  "Some saved work needs a repair before LifeOS can send it to your account. Keep a copy in Health.";
+  "Your account cannot save some changes as written. They stay on this device. Download a copy in Health.";
 
 export const UNLINKED_WORK_STAYS_HERE =
   "LifeOS cannot tell which task some saved work belongs to, so that work stays on this device. Keep a copy in Health.";

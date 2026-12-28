@@ -281,6 +281,7 @@ function derivePendingSaveFailureAggregate(
   pendingSaveFailed: boolean;
   pendingSaveFailureKind: PersistenceFailureKind | undefined;
   pendingUnlinkedWork: boolean;
+  pendingInvalidWork: boolean;
   pendingUnfoundWork: boolean;
 } {
   const failedRows = pending.filter(
@@ -310,6 +311,9 @@ function derivePendingSaveFailureAggregate(
     pendingSaveFailed,
     pendingSaveFailureKind,
     pendingUnlinkedWork,
+    pendingInvalidWork: failedRows.some(
+      (write) => write.last_attempt_failure_kind === "invalid-write",
+    ),
     pendingUnfoundWork,
   };
 }
@@ -2446,6 +2450,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         setSyncStatus((current) =>
           current.pendingSaveFailed === failure.pendingSaveFailed &&
           current.pendingSaveFailureKind === failure.pendingSaveFailureKind &&
+          (current.pendingInvalidWork ?? false) ===
+            failure.pendingInvalidWork &&
           (current.pendingUnlinkedWork ?? false) ===
             failure.pendingUnlinkedWork &&
           (current.pendingUnfoundWork ?? false) === failure.pendingUnfoundWork
@@ -2519,6 +2525,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         setSyncStatus((current) =>
           current.pendingSaveFailed === failure.pendingSaveFailed &&
           current.pendingSaveFailureKind === failure.pendingSaveFailureKind &&
+          (current.pendingInvalidWork ?? false) ===
+            failure.pendingInvalidWork &&
           (current.pendingUnlinkedWork ?? false) ===
             failure.pendingUnlinkedWork &&
           (current.pendingUnfoundWork ?? false) === failure.pendingUnfoundWork

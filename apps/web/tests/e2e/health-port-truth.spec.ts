@@ -69,10 +69,6 @@ import {
 
 let env: SupabaseEnv;
 
-test.beforeAll(() => {
-  env = requireSupabaseEnv();
-});
-
 /** The four liveness probes, by RPC name (`lib/data/health.ts`). */
 const HEALTH_PROBE_RPCS = [
   "accept_time_block_proposal",
@@ -477,7 +473,77 @@ async function openHealthSheet(page: Page): Promise<void> {
     .toEqual([...HEALTH_PROBE_RPCS].sort());
 }
 
+test("Health keeps refused work available beside a temporary failure after reload", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.getByTestId("today-moments")).toBeVisible();
+  await page.evaluate(
+    ({ dbName, storeName }) =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open(dbName);
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction(storeName, "readwrite");
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onabort = () => reject(tx.error);
+          for (const [key, kind, owner] of [
+            ["keep", "invalid-write"],
+            ["retry", "unknown"],
+            ["private", "invalid-write", "different-owner"],
+          ]) {
+            tx.objectStore(storeName).add({
+              client_write_id: key,
+              entity: "win",
+              owner_user_id: owner,
+              created_at: new Date().toISOString(),
+              payload: { title: key },
+              last_attempt_failed: true,
+              last_attempt_failure_kind: kind,
+            });
+          }
+        };
+      }),
+    { dbName: JOURNAL_DB, storeName: JOURNAL_STORE },
+  );
+  await page.goto("/?sheet=health");
+  const group = page.getByTestId("health-sheet-group-work");
+  await expect(group).toContainText(
+    "Your account cannot save some changes as written.",
+  );
+  const button = group.getByRole("button", { name: "Download a copy" });
+  if (!(await button.isVisible())) await group.locator("summary").click();
+  for (const width of [1160, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    await button.click({ trial: true });
+    await expect(button).toBeInViewport({ ratio: 0.99 });
+    expect(
+      await button.evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(1);
+  }
+  const downloaded = page.waitForEvent("download");
+  await button.click();
+  const stream = await (await downloaded).createReadStream();
+  let content = "";
+  for await (const chunk of stream) content += chunk;
+  expect(
+    JSON.parse(content).pending_writes.map(
+      (row: PendingWriteRow) => row.client_write_id,
+    ),
+  ).toEqual(["keep", "retry"]);
+  expect(await readPendingWrite(page, "keep")).toBeTruthy();
+  expect(await readPendingWrite(page, "private")).toBeTruthy();
+});
+
 test.describe("C2-S4 — the ported Health surface, signed in", () => {
+  test.beforeAll(() => {
+    env = requireSupabaseEnv();
+  });
+
   test(`${SIGNED_IN_TAG} the check is asked-only: the home runs no probe and writes no record until Health is opened`, async ({
     page,
   }) => {

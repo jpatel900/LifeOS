@@ -360,7 +360,7 @@ describe("resolveDeviceSaveNotice (#734)", () => {
         ).toEqual({
           tone: "alarm",
           message:
-            "Some saved work needs a repair before LifeOS can send it to your account. Keep a copy in Health.",
+            "Your account cannot save some changes as written. They stay on this device. Download a copy in Health.",
           signedOut: false,
         });
       },
