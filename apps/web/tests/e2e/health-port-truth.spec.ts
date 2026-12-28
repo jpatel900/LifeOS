@@ -3,6 +3,7 @@ import {
   ACCOUNT_NEEDS_APP_UPDATE,
   ACCOUNT_SAVE_FAILED,
 } from "../../src/lib/statusVocabulary";
+import { UNLINKED_WORK_STAYS_HERE } from "../../src/lib/deviceSaveNotice";
 import { pinMomentPreference } from "./helpers/momentPreference";
 import {
   SEEDED_USERS,
@@ -204,7 +205,10 @@ interface PendingWriteRow {
   created_at: string;
   last_attempt_failed?: true;
   last_attempt_failed_at?: string;
-  last_attempt_failure_kind?: "server-capability-missing" | "unknown";
+  last_attempt_failure_kind?:
+    | "server-capability-missing"
+    | "unlinked"
+    | "unknown";
 }
 
 interface PendingWinPayload {
@@ -232,6 +236,78 @@ async function seedUnmappableWin(
     title: "Health failed-save browser proof",
     detail: null,
   });
+}
+
+/** A real account task, so that a queued win can be linked and really sent. */
+async function insertSourceTask(
+  account: AccountClient,
+): Promise<{ id: string; area_id: string }> {
+  const [area] = await account.rows<{ id: string }>("areas?select=id&limit=1");
+  expect(area?.id).toEqual(expect.any(String));
+  const [task] = await account.insert<{ id: string; area_id: string }>(
+    "tasks",
+    [
+      {
+        user_id: SEEDED_USERS.a.id,
+        area_id: area!.id,
+        title: "Synthetic Health failure-kind source task",
+        status: "active",
+      },
+    ],
+  );
+  expect(task).toMatchObject({ id: expect.any(String), area_id: area!.id });
+  return task!;
+}
+
+/**
+ * Answer the account write of ONE queued win with a synthetic failure. Every
+ * other request goes on to the local account. Returns the attempts so far.
+ */
+async function failWinWrite(
+  page: Page,
+  clientWriteId: string,
+  failure: { status: number; code: string },
+): Promise<() => number> {
+  let attempts = 0;
+  await page.route("**/rest/v1/win_records**", async (route) => {
+    const request = route.request();
+    const submitted =
+      request.method() === "POST" ? (request.postDataJSON() as unknown) : [];
+    const submittedRows = Array.isArray(submitted) ? submitted : [submitted];
+    const isTarget = submittedRows.some(
+      (row) =>
+        typeof row === "object" &&
+        row !== null &&
+        "client_write_id" in row &&
+        row.client_write_id === clientWriteId,
+    );
+    if (!isTarget) {
+      await route.fallback();
+      return;
+    }
+
+    attempts += 1;
+    const path = request.url().split("?")[0]!;
+    expectedSyntheticAccountFailures.push(`${failure.status} POST ${path}`);
+    await route.fulfill({
+      status: failure.status,
+      contentType: "application/json",
+      body: JSON.stringify({
+        code: failure.code,
+        details: null,
+        hint: null,
+        message: "Synthetic fixture response.",
+      }),
+    });
+  });
+  return () => attempts;
+}
+
+/** This spec's failed writes must never reach a hosted account. */
+function requireLoopbackAccount(): void {
+  expect(["127.0.0.1", "localhost", "[::1]"]).toContain(
+    new URL(env.url).hostname,
+  );
 }
 
 /** Add one pending win without pre-stamping any replay result or failure kind. */
@@ -540,7 +616,9 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
   test(`${SIGNED_IN_TAG} a retained failed-save attempt prevents every Health all-clear claim without changing raw checks`, async ({
     page,
   }, testInfo) => {
+    requireLoopbackAccount();
     const account = await openSignedInToday(page, SEEDED_USERS.a);
+    const task = await insertSourceTask(account);
 
     // This fixture must be otherwise healthy or the later attention could
     // come from a server probe instead of the one local failed attempt.
@@ -567,15 +645,26 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
       );
     expect(await accountRowsForMarker()).toEqual([]);
 
-    await seedUnmappableWin(page, clientWriteId);
+    // The account answers with an ordinary error, so trying again can help.
+    const writeAttempts = await failWinWrite(page, clientWriteId, {
+      status: 500,
+      code: "XX000",
+    });
+    await seedPendingWin(page, clientWriteId, {
+      workflow_task_id: task.id,
+      persisted_task_id: task.id,
+      persisted_area_id: task.area_id,
+      title: "Health failed-save browser proof",
+      detail: null,
+    });
     const unstamped = await readPendingWrite(page, clientWriteId);
     expect(unstamped).toMatchObject({
       client_write_id: clientWriteId,
       entity: "win",
       payload: {
-        workflow_task_id: `${clientWriteId}-missing-task`,
-        persisted_task_id: null,
-        persisted_area_id: null,
+        workflow_task_id: task.id,
+        persisted_task_id: task.id,
+        persisted_area_id: task.area_id,
         title: "Health failed-save browser proof",
         detail: null,
       },
@@ -585,9 +674,8 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
     expect(unstamped).not.toHaveProperty("last_attempt_failed");
     expect(unstamped).not.toHaveProperty("last_attempt_failed_at");
 
-    // Reload runs the real account sync and replay. The missing non-UUID task
-    // cannot resolve, so winHandler throws before syncWin and the kernel stamps
-    // the retained row.
+    // Reload runs the real account sync and replay. The account refuses the
+    // write, so the kernel stamps the retained row.
     await reloadWithAccountSync(page);
     await expect
       .poll(() => readPendingWrite(page, clientWriteId), { timeout: 30_000 })
@@ -596,6 +684,7 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
         last_attempt_failed: true,
         last_attempt_failed_at: expect.any(String),
       });
+    expect(writeAttempts()).toBeGreaterThan(0);
     const firstFailedAttempt = await readPendingWrite(page, clientWriteId);
     const firstFailedAt = firstFailedAttempt?.last_attempt_failed_at;
     expect(firstFailedAt).toEqual(expect.any(String));
@@ -646,6 +735,7 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
       exact: true,
     });
     await expect(retry).toBeVisible();
+    const attemptsBeforeRetry = writeAttempts();
     await retry.click();
     await expect
       .poll(
@@ -655,6 +745,7 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
         { timeout: 30_000 },
       )
       .not.toBe(firstFailedAt);
+    expect(writeAttempts()).toBeGreaterThan(attemptsBeforeRetry);
 
     const retried = await readPendingWrite(page, clientWriteId);
     expect(retried).toMatchObject({
@@ -697,27 +788,10 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
   }) => {
     // This test deliberately creates and fails account writes. Refuse to run it
     // unless the signed-in fixture points at an isolated loopback Supabase.
-    expect(["127.0.0.1", "localhost", "[::1]"]).toContain(
-      new URL(env.url).hostname,
-    );
+    requireLoopbackAccount();
 
     const account = await openSignedInToday(page, SEEDED_USERS.a);
-    const [area] = await account.rows<{ id: string }>(
-      "areas?select=id&limit=1",
-    );
-    expect(area?.id).toEqual(expect.any(String));
-    const [task] = await account.insert<{ id: string; area_id: string }>(
-      "tasks",
-      [
-        {
-          user_id: SEEDED_USERS.a.id,
-          area_id: area!.id,
-          title: "Synthetic Health failure-kind source task",
-          status: "active",
-        },
-      ],
-    );
-    expect(task).toMatchObject({ id: expect.any(String), area_id: area!.id });
+    const task = await insertSourceTask(account);
 
     // Establish that the fixture is otherwise healthy before either failed
     // write exists. These raw values must remain unchanged through both queue
@@ -745,47 +819,15 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
         `win_records?select=client_write_id&client_write_id=eq.${encodeURIComponent(clientWriteId)}`,
       );
 
-    let knownWriteAttempts = 0;
-    await page.route("**/rest/v1/win_records**", async (route) => {
-      const request = route.request();
-      if (request.method() !== "POST") {
-        await route.continue();
-        return;
-      }
-
-      const submitted = request.postDataJSON() as unknown;
-      const submittedRows = Array.isArray(submitted) ? submitted : [submitted];
-      const targetsKnownFixture = submittedRows.some(
-        (row) =>
-          typeof row === "object" &&
-          row !== null &&
-          "client_write_id" in row &&
-          row.client_write_id === knownClientWriteId,
-      );
-      if (!targetsKnownFixture) {
-        await route.continue();
-        return;
-      }
-
-      knownWriteAttempts += 1;
-      const path = request.url().split("?")[0]!;
-      expectedSyntheticAccountFailures.push(`404 POST ${path}`);
-      await route.fulfill({
-        status: 404,
-        contentType: "application/json",
-        body: JSON.stringify({
-          code: "PGRST202",
-          details: null,
-          hint: null,
-          message: "Synthetic fixture response.",
-        }),
-      });
+    const knownWriteAttempts = await failWinWrite(page, knownClientWriteId, {
+      status: 404,
+      code: "PGRST202",
     });
 
     await seedPendingWin(page, knownClientWriteId, {
-      workflow_task_id: task!.id,
-      persisted_task_id: task!.id,
-      persisted_area_id: task!.area_id,
+      workflow_task_id: task.id,
+      persisted_task_id: task.id,
+      persisted_area_id: task.area_id,
       title: "Synthetic known failure win",
       detail: null,
     });
@@ -794,8 +836,8 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
       client_write_id: knownClientWriteId,
       entity: "win",
       payload: {
-        persisted_task_id: task!.id,
-        persisted_area_id: task!.area_id,
+        persisted_task_id: task.id,
+        persisted_area_id: task.area_id,
       },
     });
     expect(unstampedKnown).not.toHaveProperty("last_attempt_failed");
@@ -816,7 +858,7 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
         last_attempt_failed_at: expect.any(String),
         last_attempt_failure_kind: "server-capability-missing",
       });
-    expect(knownWriteAttempts).toBeGreaterThan(0);
+    expect(knownWriteAttempts()).toBeGreaterThan(0);
     expect(await accountRowsForMarker(knownClientWriteId)).toEqual([]);
     await expect(page.getByTestId("masthead-save-state-message")).toHaveText(
       ACCOUNT_NEEDS_APP_UPDATE,
@@ -852,14 +894,23 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
     expect(await readPendingWrite(page, knownClientWriteId)).not.toBeNull();
     await page.getByTestId("moment-sheet-close").click();
 
-    // Add a genuinely unmappable legacy-shaped row. Its real handler throws
-    // before any account request, so the kernel must classify it as unknown.
-    // A mixed queue must keep the generic retry path; the known row cannot hide
-    // this second unresolved cause behind app-update guidance.
-    await seedUnmappableWin(page, unknownClientWriteId);
+    // Add a row that the account refuses for a reason nobody knows. A mixed
+    // queue must keep the generic retry path; the known row cannot hide this
+    // second unresolved cause behind app-update guidance.
+    await failWinWrite(page, unknownClientWriteId, {
+      status: 500,
+      code: "XX000",
+    });
+    await seedPendingWin(page, unknownClientWriteId, {
+      workflow_task_id: task.id,
+      persisted_task_id: task.id,
+      persisted_area_id: task.area_id,
+      title: "Synthetic unknown failure win",
+      detail: null,
+    });
     const unstampedUnknown = await readPendingWrite(page, unknownClientWriteId);
     expect(unstampedUnknown).not.toHaveProperty("last_attempt_failure_kind");
-    const attemptsBeforeMixedReplay = knownWriteAttempts;
+    const attemptsBeforeMixedReplay = knownWriteAttempts();
 
     await reloadWithAccountSync(page);
     await expect
@@ -873,7 +924,7 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
         last_attempt_failure_kind: "unknown",
       });
     await expect
-      .poll(() => knownWriteAttempts, { timeout: 30_000 })
+      .poll(() => knownWriteAttempts(), { timeout: 30_000 })
       .toBeGreaterThan(attemptsBeforeMixedReplay);
     expect(await readPendingWrite(page, knownClientWriteId)).toMatchObject({
       last_attempt_failed: true,
@@ -914,6 +965,69 @@ test.describe("C2-S4 — the ported Health surface, signed in", () => {
     ).toBeVisible();
     expect(await readPendingWrite(page, knownClientWriteId)).not.toBeNull();
     expect(await readPendingWrite(page, unknownClientWriteId)).not.toBeNull();
+  });
+
+  test(`${SIGNED_IN_TAG} work that nothing can link says so, stays here, and offers a copy instead of a pointless retry`, async ({
+    page,
+  }) => {
+    const account = await openSignedInToday(page, SEEDED_USERS.a);
+    const clientWriteId = `health-unlinked-${Date.now()}`;
+    let winWrites = 0;
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        request.url().includes("/rest/v1/win_records")
+      )
+        winWrites += 1;
+    });
+
+    // No account id, no exact key, and a task that no tab remembers. The real
+    // win handler refuses it before any account write.
+    await seedUnmappableWin(page, clientWriteId);
+    const seeded = await readPendingWrite(page, clientWriteId);
+    expect(seeded).not.toHaveProperty("last_attempt_failure_kind");
+
+    await reloadWithAccountSync(page);
+    await expect
+      .poll(() => readPendingWrite(page, clientWriteId), { timeout: 30_000 })
+      .toMatchObject({
+        client_write_id: clientWriteId,
+        payload: seeded!.payload,
+        last_attempt_failed: true,
+        last_attempt_failure_kind: "unlinked",
+      });
+    await expect(page.getByTestId("masthead-save-state-message")).toHaveText(
+      UNLINKED_WORK_STAYS_HERE,
+      { timeout: 30_000 },
+    );
+
+    await openHealthSheet(page);
+    await expect(page.getByTestId("health-sheet-message")).toHaveText(
+      "Checked. A record of this check was saved to your account.",
+      { timeout: 30_000 },
+    );
+    const health = await healthSummarySnapshot(page);
+    expect(health.headline).toBe("1 thing needs a look");
+    expect(health.needsYou).toBe("Needs a look: Work without its task.");
+    expect(health.work).toContain(UNLINKED_WORK_STAYS_HERE);
+    expect(health.work).not.toContain("All good");
+
+    const workGroup = page.getByTestId("health-sheet-group-work");
+    await workGroup.locator("summary").click();
+    await expect(
+      workGroup.getByRole("button", { name: "Download a copy", exact: true }),
+    ).toBeVisible();
+    await expect(
+      workGroup.getByRole("button", { name: "Try saving again", exact: true }),
+    ).toHaveCount(0);
+
+    expect(winWrites).toBe(0);
+    expect(
+      await account.rows(
+        `win_records?select=client_write_id&client_write_id=eq.${encodeURIComponent(clientWriteId)}`,
+      ),
+    ).toEqual([]);
+    expect(await readPendingWrite(page, clientWriteId)).not.toBeNull();
   });
 
   test(`${SIGNED_IN_TAG} C2 Target Card 2: the Health surface is in the URL, and refresh, Back and Forward all agree`, async ({

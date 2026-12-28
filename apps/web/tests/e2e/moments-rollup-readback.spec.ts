@@ -172,11 +172,12 @@ test.describe("moments rollup readback (/, #260)", () => {
  * needs a Supabase browser client to exist (the prose request is skipped
  * without one), which only the `e2e-signed-in` job's server has — so it
  * carries the @signed-in tag and runs there, and `requireSupabaseEnv()` makes
- * it fail loudly (never skip) if the env is missing. It never signs in and
- * never touches the account: the page stays signed out, every request to the
- * Supabase origin is aborted, and the prose response is a local stub, so no
- * AI provider is called. The class-level pin for both weekly and monthly rows
- * lives in CloseMoment.test.tsx.
+ * it fail loudly (never skip) if the env is missing. A summary leaves the
+ * device only for somebody who is signed in, so the browser holds a made-up
+ * session. No account is touched: every request to the Supabase origin is
+ * aborted, and the prose response is a local stub, so no AI provider is
+ * called. The class-level pin for both weekly and monthly rows lives in
+ * CloseMoment.test.tsx.
  */
 
 // Fixed clock + zone so the week label and moment are the same on every run.
@@ -196,6 +197,45 @@ function localSupabaseOrigin(): string {
     );
   }
   return parsed.origin;
+}
+
+/**
+ * Give the browser a session that no account issued, before the app starts.
+ * It is written in the page, not in the request, so the server's session
+ * refresh never sees it on the first load. The person is the seed's own
+ * `e2e-user`, so the seeded rows are theirs.
+ */
+async function holdMadeUpSession(page: Page, supabaseOrigin: string) {
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  const expiresAt = Date.parse("2100-01-01T00:00:00Z") / 1000;
+  const session = {
+    access_token: [
+      encode({ alg: "none", typ: "JWT" }),
+      encode({ sub: "e2e-user", exp: expiresAt }),
+      "made-up",
+    ].join("."),
+    refresh_token: "made-up",
+    token_type: "bearer",
+    expires_in: 3600,
+    expires_at: expiresAt,
+    user: {
+      id: "e2e-user",
+      aud: "authenticated",
+      email: "made-up@example.test",
+      app_metadata: {},
+      user_metadata: {},
+      created_at: "2026-01-01T00:00:00Z",
+    },
+  };
+  // The name `@supabase/supabase-js` gives its storage key for this host.
+  const name = `sb-${new URL(supabaseOrigin).hostname.split(".")[0]}-auth-token`;
+  await page.addInitScript(
+    (cookie) => {
+      if (window.location.protocol.startsWith("http")) document.cookie = cookie;
+    },
+    `${name}=base64-${encode(session)}; path=/; samesite=lax`,
+  );
 }
 
 async function measureRollupCard(page: Page) {
@@ -327,8 +367,9 @@ for (const viewport of [
     }) => {
       // Fails (never skips) without NEXT_PUBLIC_SUPABASE_*; loopback only.
       const supabaseOrigin = localSupabaseOrigin();
-      // No account reads or writes: every Supabase request is aborted and
-      // the page stays signed out.
+      // No account reads or writes: every Supabase request is aborted, and
+      // the session in the browser is made up.
+      await holdMadeUpSession(page, supabaseOrigin);
       let supabaseRequests = 0;
       await page.route(`${supabaseOrigin}/**`, (route) => {
         supabaseRequests += 1;
@@ -337,6 +378,7 @@ for (const viewport of [
       let proseRequests = 0;
       await page.route("**/api/rollup-prose", async (route) => {
         proseRequests += 1;
+        expect(route.request().headers().authorization).toMatch(/^Bearer \S+$/);
         await route.fulfill({
           status: 200,
           contentType: "application/json",
@@ -365,7 +407,7 @@ for (const viewport of [
       await expect(toggle).toHaveText("Keep original");
       await expect(draft).toContainText("You shipped the onboarding flow");
       expect(proseRequests).toBe(1);
-      await expect(page.getByTestId("masthead-auth-signed-in")).toHaveCount(0);
+      await expect(page.getByTestId("masthead-auth-signed-in")).toBeVisible();
 
       await maybeShoot(page, `enhanced-${viewport.width}`);
       expectContained(await measureRollupCard(page), [
@@ -404,6 +446,32 @@ for (const viewport of [
         type: "aborted-supabase-requests",
         description: String(supabaseRequests),
       });
+    });
+
+    test(`${SIGNED_IN_TAG} signed out: the summary stays on this device in its plain wording`, async ({
+      page,
+    }) => {
+      await page.route(`${localSupabaseOrigin()}/**`, (route) => route.abort());
+      let proseRequests = 0;
+      await page.route("**/api/rollup-prose", async (route) => {
+        proseRequests += 1;
+        await route.abort();
+      });
+
+      await openCloseMoment(page, FIXED_NOW_MS);
+      const draft = page.getByTestId(`close-moment-rollup-${AREA_ID}`);
+      await expect(draft).toContainText("Shipped onboarding flow");
+      await expect(page.getByTestId("masthead-auth-signed-in")).toHaveCount(0);
+      expectContained(await measureRollupCard(page), [
+        "Dismiss",
+        "Approve rollup",
+      ]);
+
+      // A request would leave as soon as the card is there. None has by the
+      // time the person has dealt with it.
+      await page.getByTestId(`close-moment-rollup-dismiss-${AREA_ID}`).click();
+      await expect(draft).toHaveCount(0);
+      expect(proseRequests).toBe(0);
     });
   });
 }

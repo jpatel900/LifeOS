@@ -71,6 +71,24 @@
 
 import type { Phase2TaskDraft } from "@lifeos/schemas";
 
+/**
+ * A draft with the key under which its thought was queued. A tab that restores
+ * the draft may not hold the thought, and its number alone proves nothing.
+ */
+export type DeviceTaskDraft = Phase2TaskDraft & { capture_write_id?: string };
+
+/** The drafts as the device keeps them, each naming its thought if known. */
+export function withCaptureKeys(
+  drafts: readonly DeviceTaskDraft[],
+  captures: readonly { id: string; client_capture_id?: string | null }[],
+): DeviceTaskDraft[] {
+  const keys = new Map(captures.map((row) => [row.id, row.client_capture_id]));
+  return drafts.map((draft) => {
+    const key = draft.capture_write_id ?? keys.get(draft.capture_item_id);
+    return key ? { ...draft, capture_write_id: key } : draft;
+  });
+}
+
 const DB_NAME = "lifeos-triage-drafts";
 const DB_VERSION = 1;
 const STORE_NAME = "drafts";

@@ -12,6 +12,12 @@ import type { WorkflowSyncStatus } from "./workflowContext/types";
 export const ACCOUNT_SAVED_WORK_NEEDS_REPAIR =
   "Some saved work needs a repair before LifeOS can send it to your account. Keep a copy in Health.";
 
+export const UNLINKED_WORK_STAYS_HERE =
+  "LifeOS cannot tell which task some saved work belongs to, so that work stays on this device. Keep a copy in Health.";
+
+export const UNFOUND_WORK_WAITS_HERE =
+  "Some work you saved while signed out goes with something LifeOS has not found yet. It waits on this device. Sign in to the account it belongs to and try again, and keep a copy in Health.";
+
 /**
  * ONE READING OF "WHERE IS MY WORK RIGHT NOW" FOR EVERY SURFACE (#734)
  * ===================================================================
@@ -114,6 +120,32 @@ function hasInvalidPendingWrite(status: WorkflowSyncStatus): boolean {
   );
 }
 
+const onlyUnlinkedWorkFailed = (status: WorkflowSyncStatus) =>
+  Boolean(
+    status.pendingSaveFailed && status.pendingSaveFailureKind === "unlinked",
+  );
+
+/**
+ * What Health says about work that cannot be linked, next to any other notice
+ * and also signed out: signing in does not tell LifeOS which task it was.
+ */
+export function resolveUnlinkedWorkNotice(
+  status: WorkflowSyncStatus,
+): string | null {
+  return status.pendingUnlinkedWork && status.storage !== "blocked"
+    ? UNLINKED_WORK_STAYS_HERE
+    : null;
+}
+
+/** What Health says about work that another account may still have the rest of. */
+export function resolveUnfoundWorkNotice(
+  status: WorkflowSyncStatus,
+): string | null {
+  return status.pendingUnfoundWork && status.storage !== "blocked"
+    ? UNFOUND_WORK_WAITS_HERE
+    : null;
+}
+
 /**
  * Recovery belongs to the same status policy as the notice. Unknown or mixed
  * failures retain retry. Proven invalid writes get a local copy, while sign-in,
@@ -129,6 +161,7 @@ export function resolvePendingWriteRecoveryAction(
     status.signedOut ||
     status.storage === "blocked" ||
     status.pendingSaveFailureKind === "server-capability-missing" ||
+    onlyUnlinkedWorkFailed(status) ||
     notice.message === ACCOUNT_NEEDS_APP_UPDATE
   ) {
     return null;
@@ -193,6 +226,19 @@ export function resolveDeviceSaveNotice(
     return {
       tone: "alarm",
       message: ACCOUNT_SAVED_WORK_NEEDS_REPAIR,
+      signedOut: false,
+    };
+  }
+
+  if (
+    status.account !== "checking" &&
+    status.pendingLocalChanges &&
+    onlyUnlinkedWorkFailed(status) &&
+    !hasSpecificActionableMessage
+  ) {
+    return {
+      tone: "alarm",
+      message: UNLINKED_WORK_STAYS_HERE,
       signedOut: false,
     };
   }

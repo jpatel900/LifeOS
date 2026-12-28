@@ -46,6 +46,16 @@ beforeEach(() => {
 });
 
 describe.each(["week", "month"] as const)("%s queued prose auth", (period) => {
+  it("keeps signed-out summaries on this device", async () => {
+    mocks.getSession.mockResolvedValue({ data: { session: null } });
+    const drafts = [draft("private")];
+    await act(async () => {
+      renderHook(() => useRollupProseSummaries(drafts, period));
+    });
+    expect(mocks.getSession).toHaveBeenCalledTimes(1);
+    expect(mocks.requestProse).not.toHaveBeenCalled();
+  });
+
   it("handles a later batch's session rejection while the first request is pending", async () => {
     mocks.getSession
       .mockResolvedValueOnce({
@@ -122,4 +132,55 @@ describe.each(["week", "month"] as const)("%s queued prose auth", (period) => {
       });
     },
   );
+});
+
+describe.each(["week", "month"] as const)("%s queued prose owner", (period) => {
+  const session = (id: string, token = `test-token-${id}`) => ({
+    data: { session: { access_token: token, user: { id } } },
+  });
+
+  async function changeAccountWhileWaiting(next: unknown) {
+    mocks.getSession.mockResolvedValue(session("account-a"));
+    const first = deferred<RequestRollupProseResult>();
+    mocks.requestProse
+      .mockReturnValueOnce(first.promise)
+      .mockImplementation(async (input) => ({
+        enhanced: true,
+        summary: input.draft,
+      }));
+    const drafts = [draft("a-first"), draft("a-queued"), draft("a-last")];
+    renderHook(() => useRollupProseSummaries(drafts, period));
+    await waitFor(() => expect(mocks.requestProse).toHaveBeenCalledTimes(1));
+    if (next instanceof Error) mocks.getSession.mockRejectedValue(next);
+    else mocks.getSession.mockResolvedValue(next);
+    await act(async () =>
+      first.resolve({ enhanced: true, summary: drafts[0].summary }),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+  }
+
+  it.each([
+    ["signing out", { data: { session: null } }],
+    ["switching to account B", session("account-b")],
+    ["losing the session read", new Error("Session unavailable")],
+  ])("sends no waiting text after %s", async (_name, next) => {
+    await changeAccountWhileWaiting(next);
+    expect(mocks.requestProse).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(mocks.requestProse.mock.calls)).not.toContain(
+      "a-queued",
+    );
+  });
+
+  it("sends the rest of the same person's batch with their current token", async () => {
+    await changeAccountWhileWaiting(session("account-a", "test-token-renewed"));
+    expect(
+      mocks.requestProse.mock.calls.map((call) => call[1].accessToken),
+    ).toEqual([
+      "test-token-account-a",
+      "test-token-renewed",
+      "test-token-renewed",
+    ]);
+  });
 });

@@ -1,6 +1,7 @@
 "use client";
 
 import { releaseMissingClock } from "./workflow/execution";
+import { checkClockTask, clockTaskIsQueued } from "./execute/clockTask";
 import { readRunningSession } from "./execute/runningSession";
 import {
   createContext,
@@ -88,7 +89,11 @@ import {
 } from "./data/workflow";
 import { closedTaskHasNoBlocks } from "./durability/closedPlacement";
 import { findPlacedCalendarBlockIdByClientWriteId } from "./data/workflow/calendar";
-import { findJournaledTaskIdByClientWriteId } from "./data/workflow/draftAccept";
+import { findJournaledCaptureIdByClientCaptureId } from "./data/workflow/capture";
+import {
+  findJournaledProposalIdByAccept,
+  findJournaledTaskByClientWriteId,
+} from "./data/workflow/draftAccept";
 import {
   AREA_DURATION_TASK_TYPE,
   applyStoredDuration,
@@ -119,6 +124,7 @@ import {
   clearStoredTaskDrafts,
   listStoredTaskDrafts,
   reconcileStoredTaskDrafts,
+  withCaptureKeys,
 } from "./durability/draftStore";
 import type { Phase2MockExecutionSession } from "./types";
 import {
@@ -174,6 +180,11 @@ import {
   createPersistenceSync,
   type PersistenceSyncOps,
 } from "./workflowContext/persistenceSync";
+import {
+  accountClockTask,
+  accountProposalIdIn,
+  accountTaskIdIn,
+} from "./workflowContext/accountIds";
 import { createCalendarApproval } from "./workflowContext/calendarApproval";
 import { createCaptureParseOps } from "./workflowContext/captureParse";
 import { replayCapture } from "./workflowContext/replayCapture";
@@ -219,6 +230,11 @@ import {
   type PendingWrite,
   type ReplaySummary,
 } from "./durability/pendingWriteJournal";
+import { listReceipts } from "./durability/deliveryReceipts";
+import {
+  needsLostParent,
+  needsParentElsewhere,
+} from "./durability/deliveredLinks";
 import {
   getDeviceAccount,
   guardDeviceAccount,
@@ -257,9 +273,15 @@ export { decidedPolicyKeysFromSuggestionRecords, mergePersistedCalendarBlocks };
  * compute the aggregate identically and update it atomically alongside
  * `pendingSaveFailed`.
  */
-function derivePendingSaveFailureAggregate(pending: PendingWrite[]): {
+function derivePendingSaveFailureAggregate(
+  pending: PendingWrite[],
+  account: DeviceAccount,
+  queued: PendingWrite[],
+): {
   pendingSaveFailed: boolean;
   pendingSaveFailureKind: PersistenceFailureKind | undefined;
+  pendingUnlinkedWork: boolean;
+  pendingUnfoundWork: boolean;
 } {
   const failedRows = pending.filter(
     (write) => write.last_attempt_failed === true,
@@ -268,12 +290,28 @@ function derivePendingSaveFailureAggregate(pending: PendingWrite[]): {
   const firstKind = failedRows[0]?.last_attempt_failure_kind;
   const pendingSaveFailureKind = pendingSaveFailed
     ? (firstKind === "server-capability-missing" ||
-        firstKind === "invalid-write") &&
+        firstKind === "invalid-write" ||
+        firstKind === "unlinked") &&
       failedRows.every((write) => write.last_attempt_failure_kind === firstKind)
       ? firstKind
       : "unknown"
     : undefined;
-  return { pendingSaveFailed, pendingSaveFailureKind };
+  // Nothing is sent while signed out, so a row that an older build tried still
+  // has that build's category. Then the row itself tells.
+  const pendingUnlinkedWork = failedRows.some(
+    (write) =>
+      write.last_attempt_failure_kind === "unlinked" ||
+      (account === null && needsLostParent(write, queued)),
+  );
+  const pendingUnfoundWork = failedRows.some((write) =>
+    needsParentElsewhere(write, queued),
+  );
+  return {
+    pendingSaveFailed,
+    pendingSaveFailureKind,
+    pendingUnlinkedWork,
+    pendingUnfoundWork,
+  };
 }
 
 const WorkflowContext = createContext<WorkflowContextValue | null>(null);
@@ -473,6 +511,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
+    // A reload empties what `deliveredAs` knows.
+    void listReceipts();
     return () => {
       mountedRef.current = false;
     };
@@ -578,7 +618,15 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           current.account === "local-only" &&
           current.pendingLocalChanges
         ) {
-          return current;
+          // The account just answered, so only the queued work keeps this
+          // local-only. "Signed out" is no longer the reason.
+          return current.signedOut
+            ? {
+                ...current,
+                signedOut: false,
+                message: SOME_WORK_ON_THIS_DEVICE,
+              }
+            : current;
         }
         return {
           ...current,
@@ -907,6 +955,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   const [sessionReadGeneration, setSessionReadGeneration] = useState<
     number | null
   >(null);
+  // Each finished read is one new reason to look for a clock's task again.
+  const [sessionReadCount, setSessionReadCount] = useState(0);
   const syncPersistedWorkflowRows = useCallback(
     async (
       client: MinimalSupabaseClient | null,
@@ -958,6 +1008,18 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       const idAliases = buildIdAliasSnapshot();
       const cursor = read.cursor;
 
+      // Snapshot dependencies before the account reads. An accept draining
+      // during a read cannot make that earlier task list authoritative.
+      // Every account's rows count: the clock is shared by this device, and
+      // B's list says nothing about a task A has still to deliver.
+      const clockTask = readRunningSession(Date.now, "active")?.activeTaskId;
+      const pendingTasks =
+        clockTask &&
+        (await listPendingWrites().then(
+          (rows) => clockTaskIsQueued(rows, clockTask),
+          () => true,
+        ));
+      if (!accountSnapshotReadIsCurrent(read)) return;
       const [capturesResult, planningResult, executionResult] =
         await Promise.all([
           listCaptureItems(client),
@@ -1054,7 +1116,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           idAliases,
         },
       });
-      setSessionReadGeneration(read.generation);
+      setSessionReadGeneration(pendingTasks ? null : read.generation);
+      setSessionReadCount((count) => count + 1);
       if (
         options?.preserveLocalOnlyWhilePending &&
         read.userId &&
@@ -1183,8 +1246,10 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   // provider "mock", and the dispatcher's own `requireAccountWrite` guard
   // rejects that so the entry survives. Two guards because losing a write here
   // is the failure this program exists to end.
-  const replayJournaledWrites =
-    useCallback(async (): Promise<ReplaySummary> => {
+  const replayJournaledWrites = useCallback(
+    async (
+      readAfterDelivery = false,
+    ): Promise<ReplaySummary & { readFailed?: true }> => {
       // #737 C1 S5: preserve the existing unconfigured/demo cancellation
       // path. An account-capable replay keeps the pair durable and replays it
       // in FIFO order because response loss makes its delivery ambiguous.
@@ -1210,8 +1275,27 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       };
 
       let refused = false;
+      // Daily closes have their own confirmation read below. An extra full
+      // snapshot there can race that evidence and retire unrelated rows.
+      // Everything else a list on screen shows is read again once per pass.
+      let deliveredShownWork = false;
+      const shown = <T extends { provider: "mock" | "supabase" }>(
+        result: T,
+      ): T => {
+        if (result.provider === "supabase") deliveredShownWork = true;
+        return result;
+      };
       const session = guardDeviceAccount();
       const result = await replayDurableWrites({
+        // Rows whose parent left the queue unseen, asked by its exact key.
+        findCaptureId: (key) =>
+          findJournaledCaptureIdByClientCaptureId(client, key),
+        findAcceptedTask: async (key) => {
+          const task = await findJournaledTaskByClientWriteId(client, key);
+          return task && { taskId: task.id, areaId: task.area_id };
+        },
+        findAcceptedProposalId: (key) =>
+          findJournaledProposalIdByAccept(client, key),
         syncWin: (args) => syncJournaledWin(client, args),
         syncReview: async (args) => {
           const receipt = await syncJournaledReviewEntry(client, args);
@@ -1246,7 +1330,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             )
           )
             recordReplayAlias("sessions", localId, receipt.sessionId);
-          return receipt;
+          return shown(receipt);
         },
         // Late id resolution: a win journalled while signed out carries only its
         // workflow-local task id. By replay time the account rows have loaded,
@@ -1301,12 +1385,13 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         // --- #737 C1 S3: plans ------------------------------------------
         syncPlanPlacement: async (args) => {
           const result = await placeTimeBlock(client, args);
-          return {
+          return shown({
+            userId: result.block?.user_id,
             provider: result.provider,
             refused: result.refused,
             persistedProposalId: result.proposal?.id ?? null,
             persistedBlockId: result.block?.id ?? null,
-          };
+          });
         },
         onPlanPlacementRefused: (payload, taskId) => {
           session.assertCurrent();
@@ -1374,6 +1459,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         syncTaskDraftAccept: async (args) => {
           const result = await syncJournaledTaskDraftAccept(client, args);
           return {
+            userId: result.task?.user_id,
             provider: result.provider,
             deduplicated: result.deduplicated,
             persistedTaskId: result.task?.id ?? null,
@@ -1396,6 +1482,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
                 ),
         }),
         recordTaskDraftAcceptIds: (payload, result) => {
+          deliveredShownWork = true;
           if (result.persistedTaskId) {
             recordReplayAlias(
               "tasks",
@@ -1442,7 +1529,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         // network call. So they are real server undos, not cancellations.
         syncPlanUnplacement: async (args) => {
           const result = await unplanCalendarBlock(client, args.block_id);
-          return { provider: result.provider };
+          return shown({ provider: result.provider });
         },
         findPlacementBlockId: (key, proposalId) =>
           findPlacedCalendarBlockIdByClientWriteId(client, key, proposalId),
@@ -1467,20 +1554,13 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             args.task_id,
             "dropped",
           );
-          return { provider: result.provider };
+          return shown({ provider: result.provider });
         },
-        resolveTaskDropTaskId: async (payload) => {
-          const localAlias = persistedIdForLocalId(
+        resolveTaskDropTaskId: async (payload) =>
+          persistedIdForLocalId(
             String(payload.workflow_task_id),
             persistedTaskIdByLocalIdRef.current,
-          );
-          if (localAlias) return localAlias;
-
-          const originalClientWriteId = payload.supersedes_client_write_id;
-          return originalClientWriteId
-            ? findJournaledTaskIdByClientWriteId(client, originalClientWriteId)
-            : null;
-        },
+          ),
 
         // --- calendar hunt #4: proposal time edits -----------------------
         syncProposalEdit: async (args) => {
@@ -1488,7 +1568,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             proposed_start: args.proposed_start,
             proposed_end: args.proposed_end,
           });
-          return { provider: result.provider };
+          return shown({ provider: result.provider });
         },
 
         // --- calendar hunt #3: review transitions ------------------------
@@ -1498,20 +1578,13 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             args.task_id,
             args.target_status,
           );
-          return { provider: result.provider };
+          return shown({ provider: result.provider });
         },
-        resolveTaskReviewTaskId: async (payload) => {
-          const localAlias = persistedIdForLocalId(
+        resolveTaskReviewTaskId: async (payload) =>
+          persistedIdForLocalId(
             String(payload.workflow_task_id),
             persistedTaskIdByLocalIdRef.current,
-          );
-          if (localAlias) return localAlias;
-
-          const acceptClientWriteId = payload.accept_client_write_id;
-          return acceptClientWriteId
-            ? findJournaledTaskIdByClientWriteId(client, acceptClientWriteId)
-            : null;
-        },
+          ),
 
         // --- #960 defect 3: raw captures ---------------------------------
         syncCaptureWrite: (payload, clientCaptureId) =>
@@ -1521,6 +1594,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         // once `syncPersistedWorkflowRows` next loads it (`mergePersistedRows`
         // only retires a local row whose alias is recorded).
         recordCaptureId: (payload, result) => {
+          deliveredShownWork = true;
           if (result.captureId) {
             recordReplayAlias(
               "captures",
@@ -1533,20 +1607,43 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       // Reconnect and mount replay can run without a placement caller.
       // Their journal readback only loads daily evidence, not task status.
       if (
-        refused &&
+        (refused ||
+          (readAfterDelivery && deliveredShownWork && result.synced > 0)) &&
         mountedRef.current &&
         snapshotCursor(stateRef.current).epoch === replayEpoch
       ) {
         session.assertCurrent();
-        await syncPersistedWorkflowRows(client);
+        if (!readAfterDelivery) {
+          await syncPersistedWorkflowRows(client);
+          return result;
+        }
+        // The journal is safe either way, but a screen that could not be
+        // refreshed must not be reported as synced.
+        try {
+          // `preserveLocalOnlyWhilePending` needs a fresh count, see
+          // `markAccountSynced`. This pass may not have sent everything.
+          await refreshPendingLocalChanges();
+          await syncPersistedWorkflowRows(client, undefined, {
+            preserveLocalOnlyWhilePending: true,
+          });
+        } catch (error) {
+          // A read that belongs to an account no longer here reports nothing.
+          session.assertCurrent();
+          if (mountedRef.current) markPersistedLoadFailure(error);
+          return { ...result, readFailed: true };
+        }
       }
       return result;
-    }, [
+    },
+    [
       recordAccountAlias,
       persistedAreaIdForWorkflowId,
       dispatch,
       syncPersistedWorkflowRows,
-    ]);
+      refreshPendingLocalChanges,
+      markPersistedLoadFailure,
+    ],
+  );
 
   const applyWorkflowState = createApplyWorkflowState(stateRef, dispatch);
 
@@ -1556,15 +1653,28 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     snapshotCursor(stateRef.current).epoch === persistenceEpoch;
   const persistenceOps: PersistenceSyncOps = createPersistenceSync({
     resolvePlacementProposal: (blockId) => {
-      const proposalId = stateRef.current.calendarBlocks.find(
+      const block = stateRef.current.calendarBlocks.find(
         (row) => row.id === blockId,
-      )?.proposal_id;
-      return proposalId
-        ? persistedIdForLocalId(
-            proposalId,
+      );
+      return block?.proposal_id
+        ? accountProposalIdIn(
+            stateRef.current,
+            block.proposal_id,
             persistedProposalIdByLocalIdRef.current,
           )
         : null;
+    },
+    resolveCaptureKey: (captureId) =>
+      stateRef.current.captureItems.find((row) => row.id === captureId)
+        ?.client_capture_id ?? undefined,
+    resolveAccept: (taskId) => {
+      const task = stateRef.current.tasks.find((row) => row.id === taskId);
+      return (
+        task && {
+          key: task.accept_write_id,
+          proposalId: task.accept_proposal_id,
+        }
+      );
     },
     resolvePlacementKey: (blockId) =>
       stateRef.current.calendarBlocks.find((row) => row.id === blockId)
@@ -1576,6 +1686,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     persistedBlockIdByLocalIdRef,
     persistedSessionIdByLocalIdRef,
     selectedAreaId,
+    pageAccount: () => stateRef.current.snapshotOwnership?.userId,
     resolveWorkflowAreaId: (areaId) => snapshotAreaId(stateRef.current, areaId),
     recordAccountAlias: (...args) => {
       if (persistenceStillCurrent()) recordAccountAlias(...args);
@@ -1628,7 +1739,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       if (title.length === 0) return "failure";
 
       const task = stateRef.current.tasks.find((t) => t.id === input.taskId);
-      const persistedTaskId = persistedIdForLocalId(
+      const persistedTaskId = accountTaskIdIn(
+        stateRef.current,
         input.taskId,
         persistedTaskIdByLocalIdRef.current,
       );
@@ -1654,6 +1766,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           workflowTaskId: input.taskId,
           persistedTaskId,
           persistedAreaId,
+          acceptWriteId: task?.accept_write_id,
           title,
           detail: input.detail ?? null,
           occurredAt,
@@ -1706,6 +1819,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     isActive: () => mountedRef.current,
     persistedAreasRef,
     persistedTaskIdByLocalIdRef,
+    askAccountTaskId: persistenceOps.askAccountTaskId,
     markLocalOnly,
     syncPersistedWorkflowRows,
   });
@@ -2178,7 +2292,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     const account = getDeviceAccount();
     try {
       // W3-16 #1: another account's held work is never shown to this one.
-      const pending = visibleToAccount(await listPendingWrites(), account);
+      const queued = await listPendingWrites();
+      const pending = visibleToAccount(queued, account);
       // See `mountedRef`'s note above the ref/refs block — a provider
       // unmounted while this read was in flight must not touch state. One
       // check covers every setter below: none of them awaits between here
@@ -2323,13 +2438,19 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       if (
         pendingSaveFailedGenerationRef.current === myPendingSaveFailedGeneration
       ) {
-        const { pendingSaveFailed, pendingSaveFailureKind } =
-          derivePendingSaveFailureAggregate(pending);
+        const failure = derivePendingSaveFailureAggregate(
+          pending,
+          account,
+          queued,
+        );
         setSyncStatus((current) =>
-          current.pendingSaveFailed === pendingSaveFailed &&
-          current.pendingSaveFailureKind === pendingSaveFailureKind
+          current.pendingSaveFailed === failure.pendingSaveFailed &&
+          current.pendingSaveFailureKind === failure.pendingSaveFailureKind &&
+          (current.pendingUnlinkedWork ?? false) ===
+            failure.pendingUnlinkedWork &&
+          (current.pendingUnfoundWork ?? false) === failure.pendingUnfoundWork
             ? current
-            : { ...current, pendingSaveFailed, pendingSaveFailureKind },
+            : { ...current, ...failure },
         );
       }
     } catch {
@@ -2371,7 +2492,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     ) => {
       const myGeneration = ++pendingSaveFailedGenerationRef.current;
       try {
-        const pending = visibleToAccount(await listPendingWrites());
+        const queued = await listPendingWrites();
+        const pending = visibleToAccount(queued);
         if (!mountedRef.current) return;
         if (pendingSaveFailedGenerationRef.current !== myGeneration) return;
 
@@ -2389,13 +2511,19 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           if (afterUserId !== expectedUserId) return;
         }
 
-        const { pendingSaveFailed, pendingSaveFailureKind } =
-          derivePendingSaveFailureAggregate(pending);
+        const failure = derivePendingSaveFailureAggregate(
+          pending,
+          getDeviceAccount(),
+          queued,
+        );
         setSyncStatus((current) =>
-          current.pendingSaveFailed === pendingSaveFailed &&
-          current.pendingSaveFailureKind === pendingSaveFailureKind
+          current.pendingSaveFailed === failure.pendingSaveFailed &&
+          current.pendingSaveFailureKind === failure.pendingSaveFailureKind &&
+          (current.pendingUnlinkedWork ?? false) ===
+            failure.pendingUnlinkedWork &&
+          (current.pendingUnfoundWork ?? false) === failure.pendingUnfoundWork
             ? current
-            : { ...current, pendingSaveFailed, pendingSaveFailureKind },
+            : { ...current, ...failure },
         );
       } catch {
         // best-effort signal; a journal read failure must not break the shell
@@ -2567,7 +2695,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         generation: number;
         userId?: string | null;
       },
-    ): Promise<"resync" | void> => {
+    ): Promise<"resync" | "read-failed" | void> => {
       const read = hydrationRead ?? {
         cursor: snapshotCursor(stateRef.current),
         generation: snapshotIdentityRef.current.generation,
@@ -2705,8 +2833,9 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
 
       // ORDERING IS LOAD-BEARING (#960 defect 1) — this must run AFTER
       // the two calls above have populated `persistedAreasRef`.
+      let readFailed = false;
       try {
-        await replayJournaledWrites();
+        readFailed = !!(await replayJournaledWrites(true)).readFailed;
       } catch {
         // Best-effort: the journal stays populated and the next
         // mount, reconnect, or sign-in retries it.
@@ -2772,6 +2901,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       if (accountConfirmedExpectedDays && !expectedDailyPeriodsSnapshotFailed) {
         await refreshJournalledDurableState();
       }
+      if (readFailed) return "read-failed";
     },
     [
       accountSnapshotReadIsCurrent,
@@ -2870,10 +3000,13 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           )
             return;
           if (options?.replayAfter) {
-            if ((await replayAndReleaseJournal(client, read)) === "resync") {
+            const outcome = await replayAndReleaseJournal(client, read);
+            if (outcome === "resync") {
               accountSyncRequestedRef.current = true;
               return;
             }
+            // Already reported. Everything was sent, the screen is not fresh.
+            if (outcome === "read-failed") return;
           }
           if (!accountSnapshotReadIsCurrent(read)) return;
           markAccountSynced({ preserveLocalOnlyWhilePending: true });
@@ -3117,7 +3250,9 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     // decision). A reject has no account write, so dropping it from the
     // device made a new tab offer the thought again as "not sorted yet",
     // while the banner said the drop was saved on this device.
-    void reconcileStoredTaskDrafts(state.taskDrafts).catch(() => {
+    void reconcileStoredTaskDrafts(
+      withCaptureKeys(state.taskDrafts, stateRef.current.captureItems),
+    ).catch(() => {
       markDeviceStorageBlocked();
     });
   }, [hasRestoredDeviceDrafts, state.taskDrafts, markDeviceStorageBlocked]);
@@ -3492,7 +3627,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
 
   function resolveSessionTaskId(taskId: string): string | null {
     const tasks = stateRef.current.tasks;
-    const canonical = persistedIdForLocalId(
+    const { id: canonical, delivered } = accountClockTask(
+      stateRef.current,
       taskId,
       persistedTaskIdByLocalIdRef.current,
     );
@@ -3513,7 +3649,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       if (
         account !== null ||
         stateRef.current.snapshotOwnership?.userId ||
-        canonical
+        delivered
       )
         return null;
       return tasks.some(
@@ -4236,6 +4372,17 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     },
     startTaskSession: startTaskSessionWithPersistence,
     resolveSessionTaskId,
+    sessionReadCount,
+    checkSessionTask: (sessionId, taskId) =>
+      checkClockTask(
+        createSupabaseBrowserClient(),
+        { sessionId, taskId },
+        accountClockTask(
+          stateRef.current,
+          taskId,
+          persistedTaskIdByLocalIdRef.current,
+        ).id ?? taskId,
+      ),
     sessionReadComplete:
       hasHydratedFromStorage &&
       (!createSupabaseBrowserClient() ||

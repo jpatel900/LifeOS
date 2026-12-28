@@ -40,6 +40,11 @@ import {
   RUNNING_SESSION_KEY,
   writeRunningSession,
 } from "@/lib/execute/runningSession";
+import {
+  getDeviceAccount,
+  isHeldForAnotherAccount,
+  ownerStampForNewEntry,
+} from "@/lib/durability/deviceAccount";
 import { historyReplaceState } from "@/lib/rawHistory";
 import { urlWithOverlay, useOverlayUrlState } from "./useOverlayUrlState";
 import { isAffirmativeFlag } from "./deepLink";
@@ -65,6 +70,7 @@ export interface FlowSessionState {
 interface TimedSession extends FlowSessionState {
   endsAt: number | null;
   sessionId?: string;
+  ownerUserId?: string;
   startedAtMs?: number;
 }
 
@@ -102,6 +108,11 @@ interface UseFlowFocusSessionOptions {
   signedOut: boolean;
   sessionReadComplete: boolean;
   resolveSessionTaskId: ReturnType<typeof useWorkflow>["resolveSessionTaskId"];
+  sessionReadCount: number;
+  checkSessionTask: ReturnType<typeof useWorkflow>["checkSessionTask"];
+  refreshPersistedWorkflow: ReturnType<
+    typeof useWorkflow
+  >["refreshPersistedWorkflow"];
   startTaskSession: ReturnType<typeof useWorkflow>["startTaskSession"];
   markSession: ReturnType<typeof useWorkflow>["markSession"];
   // #613: atomic cap-DEFER path (replaces the interim markSession+deferTask
@@ -178,6 +189,9 @@ export function useFlowFocusSession({
   setMoment,
   startTaskSession,
   resolveSessionTaskId,
+  sessionReadCount,
+  checkSessionTask,
+  refreshPersistedWorkflow,
   signedOut,
   sessionReadComplete,
   releaseOrphanedSession,
@@ -258,6 +272,52 @@ export function useFlowFocusSession({
     [closeEndOverlay, showToast],
   );
 
+  // This page's task list can be older than the clock: another tab may have
+  // queued or delivered its task since. Ask the device and the account again
+  // before ending it, once per finished read. No clear answer keeps the clock.
+  const sessionRef = useRef(session);
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
+  const taskCheckRef = useRef<string | null>(null);
+  const taskRefreshRef = useRef<string | null>(null);
+  useEffect(
+    () => () => {
+      taskCheckRef.current = null;
+    },
+    [],
+  );
+  const discardIfTaskIsGone = useCallback(
+    (sessionId: string, taskId: string) => {
+      const clock = `${sessionId}:${taskId}`;
+      const check = `${clock}:${sessionReadCount}`;
+      if (taskCheckRef.current === check) return;
+      taskCheckRef.current = check;
+      void checkSessionTask(sessionId, taskId).then((verdict) => {
+        const current = sessionRef.current;
+        if (
+          taskCheckRef.current !== check ||
+          !restoring.current ||
+          current.sessionId !== sessionId ||
+          current.activeTaskId !== taskId
+        )
+          return;
+        if (verdict === "missing") discardUnrecorded(sessionId);
+        // The account has the task and this page does not: read it, once.
+        if (verdict === "present" && taskRefreshRef.current !== clock) {
+          taskRefreshRef.current = clock;
+          void refreshPersistedWorkflow().catch(() => undefined);
+        }
+      });
+    },
+    [
+      checkSessionTask,
+      discardUnrecorded,
+      refreshPersistedWorkflow,
+      sessionReadCount,
+    ],
+  );
+
   useEffect(() => {
     if (
       !hydrated ||
@@ -298,19 +358,29 @@ export function useFlowFocusSession({
       (row) => row.outcome === "in_progress",
     );
     if (!restoring.current && live?.id === "focus-" + session.sessionId) return;
+    const stored = readRunningSession(Date.now, "active");
     if (
       deviceClockAvailable.current &&
-      readRunningSession(Date.now, "active")?.sessionId !== session.sessionId
+      stored?.sessionId !== session.sessionId
     ) {
       restoring.current = false;
       setSession(EMPTY_SESSION);
       return;
     }
     restoring.current = true;
+    // Another account's clock: neither its task nor its minutes are ours.
+    if (isHeldForAnotherAccount(stored?.ownerUserId ?? session.ownerUserId))
+      return;
     const resolved = resolveSessionTaskId(session.activeTaskId);
     if (!resolved) {
-      if (sessionReadComplete && navigator.onLine !== false)
-        discardUnrecorded(session.sessionId);
+      if (stored?.activeTaskId && stored.activeTaskId !== session.activeTaskId)
+        // Another tab delivered the task and gave the clock its account id.
+        setSession((current) => ({
+          ...current,
+          activeTaskId: stored.activeTaskId,
+        }));
+      else if (sessionReadComplete && navigator.onLine !== false)
+        discardIfTaskIsGone(session.sessionId, session.activeTaskId);
       return;
     }
     // A readback can briefly contain both IDs. Prefer the verified account
@@ -320,7 +390,7 @@ export function useFlowFocusSession({
       state.tasks.find((t) => t.id === session.activeTaskId);
     if (!task) {
       if (sessionReadComplete && navigator.onLine !== false)
-        discardUnrecorded(session.sessionId);
+        discardIfTaskIsGone(session.sessionId, session.activeTaskId);
       return;
     }
     restoring.current = false;
@@ -365,6 +435,7 @@ export function useFlowFocusSession({
     state.tasks,
     state.executionSessions,
     discardUnrecorded,
+    discardIfTaskIsGone,
   ]);
 
   // A peer can finish or replace this clock. Its next tick must never
@@ -395,9 +466,18 @@ export function useFlowFocusSession({
     if (!hydrated || !session.sessionId || !session.activeTaskId) return;
     const stored = readRunningSession(Date.now, "active");
     if (!stored || stored.sessionId !== session.sessionId) return;
+    // The same number can be a different task in this account.
+    if (isHeldForAnotherAccount(stored.ownerUserId)) return;
     const canonical = resolveSessionTaskId(session.activeTaskId);
-    if (canonical && canonical !== stored.activeTaskId) {
-      writeRunningSession({ ...stored, activeTaskId: canonical });
+    if (!canonical) return;
+    // A clock from an older build learns its owner once its task is confirmed
+    // in this account.
+    const ownerUserId = stored.ownerUserId ?? ownerStampForNewEntry();
+    if (
+      canonical !== stored.activeTaskId ||
+      ownerUserId !== stored.ownerUserId
+    ) {
+      writeRunningSession({ ...stored, activeTaskId: canonical, ownerUserId });
     }
   }, [hydrated, session, resolveSessionTaskId]);
 
@@ -612,6 +692,10 @@ export function useFlowFocusSession({
       sessionGenerationRef.current += 1;
       const next = {
         ...identity,
+        ownerUserId: ownerStampForNewEntry(),
+        // Another tab may already have sent this task away under a new id.
+        acceptWriteId: state.tasks.find((task) => task.id === taskId)
+          ?.accept_write_id,
         endsAt: identity.startedAtMs + minutes * 60_000,
         activeTaskId: taskId,
         running: true,
@@ -872,6 +956,10 @@ export function useFlowFocusSession({
       setSession(EMPTY_SESSION);
       return;
     }
+    // Its owner may pause it while signed out. Another account may not
+    // change its minutes at all.
+    if (getDeviceAccount() && isHeldForAnotherAccount(stored?.ownerUserId))
+      return;
     if (stored && stored.sessionId === next.sessionId) {
       writeRunningSession({ ...next, activeTaskId: stored.activeTaskId });
     }

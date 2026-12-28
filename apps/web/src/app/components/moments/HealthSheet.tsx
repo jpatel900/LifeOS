@@ -18,6 +18,8 @@ import { buildCockpitViewModel } from "@/lib/cockpit/viewModel";
 import {
   resolveDeviceSaveNotice,
   resolvePendingWriteRecoveryAction,
+  resolveUnfoundWorkNotice,
+  resolveUnlinkedWorkNotice,
 } from "@/lib/deviceSaveNotice";
 import { downloadPendingWriteRecoveryCopy } from "@/lib/durability/pendingWriteRecovery";
 import {
@@ -314,16 +316,32 @@ function OpenHealthSheet({
   const saveNotice =
     syncStatus.pendingSaveFailed && resolveDeviceSaveNotice(syncStatus);
 
-  const localConcerns: Array<LocalConcern> = saveNotice
-    ? [
-        {
-          id: "health-save-concern",
-          label: "Saving your work",
-          details: saveNotice.message,
-          recoveryAction: resolvePendingWriteRecoveryAction(syncStatus),
-        },
-      ]
-    : [];
+  const unlinkedNotice = resolveUnlinkedWorkNotice(syncStatus);
+
+  const localConcerns: Array<LocalConcern> = [];
+  // One concern, not two, when that work is all there is to say.
+  if (saveNotice && saveNotice.message !== unlinkedNotice)
+    localConcerns.push({
+      id: "health-save-concern",
+      label: "Saving your work",
+      details: saveNotice.message,
+      recoveryAction: resolvePendingWriteRecoveryAction(syncStatus),
+    });
+  if (unlinkedNotice)
+    localConcerns.push({
+      id: "health-unlinked-concern",
+      label: "Work without its task",
+      details: unlinkedNotice,
+      recoveryAction: "download",
+    });
+  const unfoundNotice = resolveUnfoundWorkNotice(syncStatus);
+  if (unfoundNotice)
+    localConcerns.push({
+      id: "health-unfound-concern",
+      label: "Work saved while signed out",
+      details: unfoundNotice,
+      recoveryAction: "download",
+    });
 
   const critical = viewChecks.filter(
     (check) => check.status === "critical",

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { resolveDeviceSaveNotice } from "./deviceSaveNotice";
+import {
+  resolveDeviceSaveNotice,
+  resolvePendingWriteRecoveryAction,
+  resolveUnlinkedWorkNotice,
+  UNLINKED_WORK_STAYS_HERE,
+} from "./deviceSaveNotice";
 import {
   ACCOUNT_NEEDS_APP_UPDATE,
   ACCOUNT_SAVE_FAILED,
@@ -525,5 +530,50 @@ describe("resolveDeviceSaveNotice (#734)", () => {
         ),
       ).toEqual(notice);
     });
+  });
+});
+
+describe("work that nothing here can link to its task", () => {
+  const unlinked = (overrides: Partial<WorkflowSyncStatus> = {}) =>
+    status({
+      pendingLocalChanges: true,
+      pendingSaveFailed: true,
+      pendingSaveFailureKind: "unlinked",
+      pendingUnlinkedWork: true,
+      ...overrides,
+    });
+
+  it.each(["synced", "local-only", "sync-error"] as const)(
+    "says so instead of offering a pointless retry while the account is %s",
+    (account) => {
+      expect(resolveDeviceSaveNotice(unlinked({ account }))).toEqual({
+        tone: "alarm",
+        message: UNLINKED_WORK_STAYS_HERE,
+        signedOut: false,
+      });
+      expect(
+        resolvePendingWriteRecoveryAction(unlinked({ account })),
+      ).toBeNull();
+    },
+  );
+
+  it("keeps the retry for other failures beside it", () => {
+    const mixed = unlinked({ pendingSaveFailureKind: "unknown" });
+    expect(resolveDeviceSaveNotice(mixed)?.message).toBe(ACCOUNT_SAVE_FAILED);
+    expect(resolvePendingWriteRecoveryAction(mixed)).toBe("retry");
+    expect(resolveUnlinkedWorkNotice(mixed)).toBe(UNLINKED_WORK_STAYS_HERE);
+  });
+
+  it("keeps the sign-in door first, and is still told signed out", () => {
+    const signedOut = unlinked({ account: "local-only", signedOut: true });
+    expect(resolveDeviceSaveNotice(signedOut)?.signedOut).toBe(true);
+    expect(resolveUnlinkedWorkNotice(signedOut)).toBe(UNLINKED_WORK_STAYS_HERE);
+  });
+
+  it("is silent without such work, and when this browser blocks storage", () => {
+    expect(resolveUnlinkedWorkNotice(status())).toBeNull();
+    expect(
+      resolveUnlinkedWorkNotice(unlinked({ storage: "blocked" })),
+    ).toBeNull();
   });
 });

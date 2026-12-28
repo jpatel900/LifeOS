@@ -74,13 +74,37 @@
  * `syncOfflineQueue`).
  */
 
-import { getPersistenceFailureKind } from "../persistenceFailureKind";
+import {
+  getPersistenceFailureKind,
+  isRefusedForGood,
+} from "../persistenceFailureKind";
 import type { PersistenceFailureKind } from "../persistenceFailureKind";
 import {
+  asksMemory,
+  idsOfOthers,
+  inDoubt,
+  keepLinkedIds,
+  linkDependents,
+  linkToReceipts,
+  notePossibleParents,
+  rowsItIsNotFor,
+  waitingParents,
+} from "./deliveredLinks";
+import { clearReceipts, keepReceipt, listReceipts } from "./deliveryReceipts";
+import {
+  guardDeviceAccount,
   maySendAs,
   ownerStampForNewEntry,
   visibleToAccount,
 } from "./deviceAccount";
+import type {
+  DeliveredIds,
+  PendingWrite,
+  PendingWriteEntity,
+  PendingWritePayload,
+} from "./pendingWriteTypes";
+
+export type { PendingWrite, PendingWriteEntity, PendingWritePayload };
 
 const DB_NAME = "lifeos-pending-writes";
 /**
@@ -92,116 +116,18 @@ const DB_VERSION = 2;
 const STORE_NAME = "pending";
 const CLIENT_WRITE_ID_INDEX = "by_client_write_id";
 
-/**
- * The write shapes the inventory found with no device-durable home. Listing
- * them as a union (rather than a bare `string`) keeps a typo from silently
- * creating an entity no replay handler will ever match. Entities are added
- * here as later slices wire them; an entity with no registered handler is
- * *kept queued*, never dropped.
- */
-export type PendingWriteEntity =
-  | "win"
-  | "rollup"
-  | "review"
-  | "first_tiny_step"
-  | "draft_edit"
-  | "project_draft_decision"
-  | "wip_swap"
-  | "task_map_approval"
-  // #737 C1 card 1 (slice S4): the outcome the user picked in the end sheet.
-  // The ONLY execution-session write there is — a running session carries no
-  // outcome and is device state, never a journal entry.
-  | "execution_session"
-  // #737 C1 slice S3: a block the user put on the day. Covers BOTH placement
-  // paths (`planTaskAtHour` and `acceptLocalProposal`) because they produce the
-  // same thing — one scheduled block — and differ only in whether the account
-  // already holds a proposal row for it.
-  | "plan_placement"
-  // #737 C1 slice S3: a triage draft the user accepted, to today or to the
-  // backlog. The payload carries the draft AS EDITED, which is what makes an
-  // edit-then-accept durable; a draft edit with no accept has no server
-  // destination and is deliberately NOT journalled (see `durableWrites.ts`).
-  // #737 C1 re-score GAP 3: that undecided draft is device-durable all the
-  // same — in `durability/draftStore.ts`, a store this journal never touches,
-  // because holding work in progress and owing a row to the account are two
-  // different jobs.
-  | "task_draft_accept"
-  // #737 C1 slice S5 — THE COMPENSATING ACTIONS. Both undo a write that may
-  // still be queued, and both are journalled for the same reason the write
-  // they undo is: an undo the user made offline must survive the tab, or the
-  // reconnect delivers a write the user already took back (#778's disclosed
-  // resurrection). See `SUPERSEDES_KEY` in `durableWrites.ts` for how a
-  // compensating entry cancels its target.
-  | "plan_unplacement"
-  | "task_drop"
-  // Calendar hunt #3: "Move to today", carry forward and put off. Before
-  // this they were sent directly, or — with no account id yet — reported as
-  // saved on this device and then lost.
-  | "task_review"
-  // Calendar hunt #4: a "Move later" edit to a proposal the account already
-  // holds. Lost before on any failed send, while the approval used the
-  // account's older time.
-  | "proposal_edit"
-  // #960 defect 3: a raw capture whose account write could not be resolved at
-  // the moment it was made (a client existed but the area id, or the
-  // account itself, had not synced yet). Previously `persistCapture` simply
-  // dropped these — `markLocalOnly` and returned, with no device-durable
-  // record anywhere. See `durableWrites.ts`'s `CaptureWritePayload`.
-  | "capture";
-
-export type PendingWritePayload = Record<string, unknown>;
-
-export interface PendingWrite<
-  TPayload extends PendingWritePayload = PendingWritePayload,
-> {
-  /**
-   * Auto-increment primary key and the ONLY ordering authority. Assigned by
-   * IndexedDB at first enqueue; a re-enqueue under the same
-   * `client_write_id` keeps its original `seq`, so a retry never jumps the
-   * queue. Never set this by hand.
-   */
-  seq: number;
-  /**
-   * Unique index, and the idempotency key a later slice sends to the server.
-   * Deliberately NOT the primary key — see the FIFO note in the file header.
-   */
-  client_write_id: string;
-  entity: PendingWriteEntity;
-  payload: TPayload;
-  created_at: string;
-  /**
-   * W3-16 #1: the account that was signed in when this write was made. Absent
-   * for a write made signed out (or before the account was known), which the
-   * next account to sign in receives (#960). An owned write is sent only
-   * through its own account's session; see `./deviceAccount.ts`.
-   */
-  owner_user_id?: string;
-  /** Factual replay evidence only; absent until a handler has thrown. */
-  last_attempt_failed?: true;
-  /** ISO time for the failed attempt; never contains a raw handler error. */
-  last_attempt_failed_at?: string;
-  /**
-   * #967 typed failure category: the safe classification of the MOST
-   * RECENT failed attempt, from `getPersistenceFailureKind` — never a raw
-   * thrown object, code, message, id, or stack. Absent until a handler has
-   * thrown at least once; every later failed attempt overwrites this with
-   * ITS OWN kind (an `"unknown"` attempt replaces an earlier known one —
-   * this field describes the LATEST attempt, not the best one ever seen).
-   * Any value that is not a recognized `PersistenceFailureKind` (absent,
-   * legacy, or otherwise invalid) reads as `"unknown"` to every consumer.
-   */
-  last_attempt_failure_kind?: PersistenceFailureKind;
-}
-
 /** Replays one journalled write. Throwing keeps the record queued. */
 type ClosedTaskRefusal = {
   refused: "task_finished";
   taskId: string;
   assertCurrent: () => void;
 };
+/** The account ids a delivery produced, for the rows waiting behind it. */
+type Delivery = { delivered: DeliveredIds };
+type HandlerResult = void | ClosedTaskRefusal | Delivery;
 export type PendingWriteHandler = (
   write: PendingWrite,
-) => Promise<void | ClosedTaskRefusal>;
+) => Promise<HandlerResult>;
 
 export type PendingWriteHandlers = Partial<
   Record<PendingWriteEntity, PendingWriteHandler>
@@ -273,6 +199,10 @@ function transactionDone(transaction: IDBTransaction): Promise<void> {
   });
 }
 
+/** Every row of the store in order. */
+const readRows = (store: IDBObjectStore): Promise<PendingWrite[]> =>
+  requestToPromise(store.getAll() as IDBRequest<PendingWrite[]>);
+
 /** An ownership rejection must never be treated as a storage outage. */
 export class PendingWriteOwnershipError extends Error {
   constructor() {
@@ -296,6 +226,10 @@ export async function enqueuePendingWrite<
   entity: PendingWriteEntity;
   payload: TPayload;
   clientWriteId?: string;
+  /** Whose work this is when nobody is known to be signed in. */
+  ownerUserId?: string;
+  /** The writes this one waits for, by the id field each will fill. */
+  parents?: Record<string, string | null | undefined>;
 }): Promise<PendingWrite<TPayload>> {
   if (!hasIndexedDb()) {
     throw new Error(
@@ -306,13 +240,20 @@ export async function enqueuePendingWrite<
   const clientWriteId = input.clientWriteId ?? generateClientWriteId();
   // W3-16 #1: read before any await, so the owner is the account signed in
   // at the moment the user made this write.
-  const ownerStamp = ownerStampForNewEntry();
+  const ownerStamp = ownerStampForNewEntry() ?? input.ownerUserId;
+  const named = Object.entries(input.parents ?? {}).filter(
+    (entry): entry is [string, string] => !!entry[1],
+  );
   const baseFields = {
     client_write_id: clientWriteId,
     entity: input.entity,
     payload: input.payload,
     created_at: new Date().toISOString(),
   };
+  // Its parent may have reached the account while this tab was not looking.
+  // Read before the transaction, which cannot wait for another database. A
+  // delivery that slips in between is found when the queue is next replayed.
+  const receipts = await listReceipts();
 
   const db = await openDatabase();
   try {
@@ -358,10 +299,23 @@ export async function enqueuePendingWrite<
     // Same-owner retries retain ownership. Unowned entries keep their
     // existing signed-out handoff policy.
     const owner = existing ? existing.owner_user_id : ownerStamp;
-    const fields =
-      owner !== undefined
-        ? { ...baseFields, owner_user_id: owner }
-        : baseFields;
+    const names: Record<string, string> = Object.fromEntries(named);
+    const parents = { ...existing?.parents, ...names };
+    const written = {
+      ...baseFields,
+      ...(existing
+        ? { payload: keepLinkedIds(existing, input.payload, names) }
+        : undefined),
+      ...(owner !== undefined ? { owner_user_id: owner } : undefined),
+      ...(Object.keys(parents).length > 0 ? { parents } : undefined),
+      ...(existing?.possible_parents
+        ? { possible_parents: existing.possible_parents }
+        : undefined),
+    };
+    const { seq: _place, ...fields } = linkToReceipts(
+      { ...written, seq: existing?.seq ?? Infinity },
+      receipts,
+    ) as PendingWrite<TPayload>;
 
     // A retry of the same logical write keeps its original queue position:
     // reuse the stored `seq` rather than appending a fresh one, so replay
@@ -401,14 +355,42 @@ export async function listPendingWrites(
   try {
     const transaction = db.transaction(STORE_NAME, "readonly");
     const store = transaction.objectStore(STORE_NAME);
-    const writes = await requestToPromise(
-      store.getAll() as IDBRequest<PendingWrite[]>,
-    );
+    const queued = await readRows(store);
     await transactionDone(transaction);
 
-    return writes.filter(
+    return queued.filter(
       (write) => entity === undefined || write.entity === entity,
     );
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * The queue at the start of a replay. Every named row whose parent has been
+ * delivered has its id, and every other one of an older build has a note of
+ * the write it can mean, stored before anything is sent.
+ */
+async function listSettledWrites(): Promise<PendingWrite[]> {
+  if (!hasIndexedDb()) return [];
+  const receipts = await listReceipts();
+  const db = await openDatabase();
+  try {
+    const transaction = db.transaction(STORE_NAME, "readwrite");
+    const store = transaction.objectStore(STORE_NAME);
+    const queued = await readRows(store);
+    const noted = new Map(
+      notePossibleParents(queued).map((row) => [row.seq, row]),
+    );
+    const settled = queued.map((row) =>
+      linkToReceipts(noted.get(row.seq) ?? row, receipts),
+    );
+    settled.forEach((row, index) => {
+      if (row !== queued[index]) store.put(row);
+    });
+    // A device that cannot store this can still use it in this pass.
+    await transactionDone(transaction).catch(() => undefined);
+    return settled;
   } finally {
     db.close();
   }
@@ -471,10 +453,13 @@ export async function rememberLegacyUndoTasks(
   try {
     const tx = db.transaction(STORE_NAME, "readwrite");
     const store = tx.objectStore(STORE_NAME);
-    const rows = await requestToPromise(
-      store.getAll() as IDBRequest<PendingWrite[]>,
-    );
+    const rows = await readRows(store);
     if (isCurrent()) {
+      // The refresh that calls this may come before the first pass, which is
+      // what stores these notes.
+      const noted = new Map(
+        notePossibleParents(rows).map((row) => [row.seq, row]),
+      );
       for (const row of rows) {
         if (row.entity !== "plan_unplacement" || !maySendAs(row.owner_user_id))
           continue;
@@ -482,7 +467,8 @@ export async function rememberLegacyUndoTasks(
         if (
           payload.persisted_block_id ||
           payload.persisted_task_id ||
-          payload.supersedes_client_write_id
+          payload.supersedes_client_write_id ||
+          inDoubt(noted.get(row.seq) ?? row, "persisted_block_id")
         )
           continue;
         const staleBlock = stale.find(
@@ -504,25 +490,7 @@ export async function rememberLegacyUndoTasks(
 export async function pendingWriteCount(
   entity?: PendingWriteEntity,
 ): Promise<number> {
-  if (!hasIndexedDb()) {
-    return 0;
-  }
-
-  if (entity !== undefined) {
-    return (await listPendingWrites(entity)).length;
-  }
-
-  const db = await openDatabase();
-  try {
-    const transaction = db.transaction(STORE_NAME, "readonly");
-    const count = await requestToPromise(
-      transaction.objectStore(STORE_NAME).count(),
-    );
-    await transactionDone(transaction);
-    return count;
-  } finally {
-    db.close();
-  }
+  return (await listPendingWrites(entity)).length;
 }
 
 export async function clearPendingWrites(): Promise<void> {
@@ -530,6 +498,7 @@ export async function clearPendingWrites(): Promise<void> {
     return;
   }
 
+  await clearReceipts();
   const db = await openDatabase();
   try {
     const transaction = db.transaction(STORE_NAME, "readwrite");
@@ -554,16 +523,36 @@ function sameAttempt(current: PendingWrite, attempted: PendingWrite): boolean {
  * the handler acknowledged. Another runtime may have re-enqueued the same
  * client id with newer content while this handler was in flight; that newer
  * record must remain for its own replay.
+ *
+ * The account ids it produced go into its waiting dependents in this same
+ * transaction, even when another tab has already settled the row. A receipt
+ * for work queued later follows, see `./deliveryReceipts.ts`. `owner` is the
+ * account that took the write. Every rewritten row is also published to
+ * `queued`, this pass's view of the journal.
  */
 async function markPendingWriteAttemptSynced(
   attempted: PendingWrite,
-  refusal: void | ClosedTaskRefusal,
-  replacements: Map<number, PendingWrite | null>,
+  result: HandlerResult,
+  owner: string | undefined,
+  queued: Map<number, PendingWrite>,
 ): Promise<void> {
   if (!hasIndexedDb()) {
     return;
   }
 
+  // An older tab may have queued a row during this pass. The delivered row
+  // counts as queued for it, also when another tab has just removed it.
+  const withNotes = (rows: PendingWrite[]) => {
+    const all = [...rows.filter(({ seq }) => seq !== attempted.seq), attempted];
+    const noted = new Map(
+      notePossibleParents(all.sort((a, b) => a.seq - b.seq)).map((row) => [
+        row.seq,
+        row,
+      ]),
+    );
+    return rows.map((row) => noted.get(row.seq) ?? row);
+  };
+  let notFor: string[] = [];
   const db = await openDatabase();
   try {
     const transaction = db.transaction(STORE_NAME, "readwrite");
@@ -574,14 +563,28 @@ async function markPendingWriteAttemptSynced(
         .get(attempted.client_write_id) as IDBRequest<PendingWrite | undefined>,
     );
 
+    const refusal = result && "refused" in result ? result : null;
     const changed = new Map<number, PendingWrite | null>();
+    if (result && "delivered" in result) {
+      const rows = await readRows(store);
+      const settled = new Map(withNotes(rows).map((row) => [row.seq, row]));
+      notFor = rowsItIsNotFor(attempted, owner, [...settled.values()]);
+      for (const row of linkDependents(attempted, result.delivered, owner, [
+        ...settled.values(),
+      ]))
+        settled.set(row.seq, row);
+      for (const row of rows) {
+        const next = settled.get(row.seq)!;
+        if (next !== row) store.put(next);
+        // Another tab may have linked a row after this pass read it.
+        changed.set(row.seq, next);
+      }
+    }
     if (current && sameAttempt(current, attempted)) {
       // No block id will ever arrive. Keep the session and its original key,
       // detach it in the same transaction that retires the placement and undo.
       if (refusal && attempted.entity === "plan_placement") {
-        const rows = await requestToPromise(
-          store.getAll() as IDBRequest<PendingWrite[]>,
-        );
+        const rows = withNotes(await readRows(store));
         refusal.assertCurrent();
         for (const row of rows) {
           if (row.seq <= attempted.seq || !maySendAs(row.owner_user_id))
@@ -595,6 +598,8 @@ async function markPendingWriteAttemptSynced(
             changed.set(row.seq, null);
           } else if (
             row.entity === "execution_session" &&
+            !inDoubt(row, "persisted_block_id") &&
+            !inDoubt(row, "persisted_task_id") &&
             attempted.payload.workflow_block_id &&
             payload.workflow_block_id === attempted.payload.workflow_block_id &&
             (!payload.placement_write_id ||
@@ -623,10 +628,22 @@ async function markPendingWriteAttemptSynced(
     }
 
     await transactionDone(transaction);
-    for (const [seq, row] of changed) replacements.set(seq, row);
+    for (const [seq, row] of changed) {
+      if (!row) queued.delete(seq);
+      else if (queued.has(seq)) queued.set(seq, row);
+    }
   } finally {
     db.close();
   }
+  if (result && "delivered" in result)
+    await keepReceipt({
+      key: attempted.client_write_id,
+      parent: attempted.entity,
+      ids: result.delivered,
+      owner: owner ?? null,
+      not_for: notFor,
+      delivered_at: new Date().toISOString(),
+    });
 }
 
 /**
@@ -700,32 +717,84 @@ async function replayPendingWritesUnlocked(
   handlers: PendingWriteHandlers,
 ): Promise<ReplaySummary> {
   const summary: ReplaySummary = { synced: 0, failed: 0, skipped: 0 };
-  const writes = await listPendingWrites();
+  const writes = await listSettledWrites();
 
-  const replacements = new Map<number, PendingWrite | null>();
-  for (const queued of writes) {
-    const write = replacements.has(queued.seq)
-      ? replacements.get(queued.seq)
-      : queued;
-    if (!write) continue;
+  // What is still queued, as this pass rewrites and retires rows.
+  const queued = new Map(writes.map((row) => [row.seq, row]));
+  const refusedForGood = new Set<number>();
+  for (const { seq } of writes) {
+    const row = queued.get(seq);
+    if (!row) continue;
+    // Read before the account check below: nothing may wait between that check
+    // and the handler, or a switch of account in between would go unseen.
+    const notItsParents = asksMemory(row)
+      ? idsOfOthers(row, await listReceipts())
+      : [];
     // W3-16 #1: never send one account's write through another account's
     // session. Checked per write, right before its handler, so an account
     // switch part-way through a pass holds back the rest of the pass too.
     // The write stays queued, untouched, for its own account.
-    if (!maySendAs(write.owner_user_id)) {
+    if (!maySendAs(row.owner_user_id)) {
       continue;
     }
 
-    const handler = handlers[write.entity];
+    // Work made signed out belongs with the work it names, so it also waits
+    // while that is held for another account.
+    //
+    // An undo may still find its block in the account while the answer about its
+    // placement is outstanding, so it is the only one that is let through.
+    //
+    // Waiting is not a second failure, so the parent's own failure keeps its
+    // recovery action. Only one that the account has refused for good lets its
+    // rows go. A write that merely shares a number holds nothing.
+    const waiting = waitingParents(row, queued.values());
+    if (
+      waiting.some(
+        ({ parent, named }) =>
+          named &&
+          (!maySendAs(parent.owner_user_id) ||
+            (parent.entity !== "plan_placement" &&
+              !refusedForGood.has(parent.seq))),
+      )
+    ) {
+      summary.skipped += 1;
+      continue;
+    }
+    const handler = handlers[row.entity];
     if (!handler) {
       summary.skipped += 1;
       continue;
     }
 
-    let refusal: void | ClosedTaskRefusal;
+    // A parent refused for good never gets an id. There is nothing to ask the
+    // account, and no number to go by.
+    const gone = waiting.flatMap(({ parent, field, named }) =>
+      named && refusedForGood.has(parent.seq) ? [field] : [],
+    );
+    const linked: PendingWrite = gone.length
+      ? {
+          ...row,
+          parents: Object.fromEntries(
+            Object.entries(row.parents ?? {}).filter(
+              ([field]) => !gone.includes(field),
+            ),
+          ),
+          possible_parents: {
+            ...row.possible_parents,
+            ...Object.fromEntries(gone.map((field) => [field, null])),
+          },
+        }
+      : row;
+    const write: PendingWrite = notItsParents.length
+      ? { ...linked, not_parent_ids: notItsParents }
+      : linked;
+
+    const session = guardDeviceAccount();
+    let result: HandlerResult;
     try {
-      refusal = await handler(write);
+      result = await handler(write);
     } catch (error) {
+      if (isRefusedForGood(error)) refusedForGood.add(row.seq);
       // Failure evidence must never replace the original durable record or
       // turn a handled failure into a rejected replay. If this best-effort
       // write fails, the next drain still gets its normal retry opportunity.
@@ -734,7 +803,10 @@ async function replayPendingWritesUnlocked(
       // a genuine, allowlisted classification off a `PersistenceWriteError`
       // — it never inspects raw provider detail, and this call site never
       // stores anything beyond its return value.
-      const failureKind = getPersistenceFailureKind(error);
+      const kind = getPersistenceFailureKind(error);
+      // While the write it needs is still on the device, it may yet be linked.
+      const failureKind =
+        kind === "unlinked" && waiting.length > 0 ? "unknown" : kind;
       try {
         await markPendingWriteAttemptFailed(write, failureKind);
       } catch {
@@ -746,7 +818,14 @@ async function replayPendingWritesUnlocked(
     }
 
     try {
-      await markPendingWriteAttemptSynced(write, refusal, replacements);
+      const ids = result && "delivered" in result ? result.delivered : null;
+      await markPendingWriteAttemptSynced(
+        row,
+        result,
+        ids?.userId ?? row.owner_user_id ?? session.account ?? undefined,
+        queued,
+      );
+      queued.delete(row.seq);
       summary.synced += 1;
     } catch {
       // The account handler already resolved, but the device still holds the

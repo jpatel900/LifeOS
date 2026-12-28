@@ -1,3 +1,4 @@
+import { startAfter } from "./idSequence";
 import type {
   Phase2AmbiguityAssessmentResponse,
   Phase2CaptureItem,
@@ -127,7 +128,7 @@ export interface AddAreaInput {
   color: string;
 }
 
-let idCounter = 0;
+let idCounter = startAfter(0);
 
 /** IDs produced by `nextId` use these prefixes; used to resync the counter after hydration. */
 const WORKFLOW_GENERATED_ID =
@@ -168,24 +169,20 @@ function maxWorkflowGeneratedIdSuffix(state: WorkflowState): number {
   return max;
 }
 
-/**
- * Sets the module id counter from existing workflow entities (e.g. after sessionStorage restore
- * or reset) so `nextId` never reuses a suffix already present in state.
- */
+// Hydration, reset and cross-tab draft reads must never lower the counter.
+// Jump independently past a higher shared floor so two tabs cannot simply
+// converge on the same next number after reading the same device drafts.
 export function syncWorkflowIdCounterFromState(state: WorkflowState): void {
-  idCounter = maxWorkflowGeneratedIdSuffix(state);
+  const floor = maxWorkflowGeneratedIdSuffix(state);
+  if (floor > idCounter) idCounter = startAfter(floor);
 }
 
-/**
- * Like `syncWorkflowIdCounterFromState`, but never LOWERS the counter. Used
- * when rows minted in other tabs arrive (the device draft store), so a new
- * local id cannot collide with one of them (bug hunt #12).
- */
-export function raiseWorkflowIdCounterFromState(state: WorkflowState): void {
-  idCounter = Math.max(idCounter, maxWorkflowGeneratedIdSuffix(state));
-}
+export const raiseWorkflowIdCounterFromState = syncWorkflowIdCounterFromState;
 
 export function nextId(prefix: string) {
+  if (idCounter >= Number.MAX_SAFE_INTEGER - 1) {
+    throw new Error("No safe workflow IDs remain on this device.");
+  }
   idCounter += 1;
   return `${prefix}-${idCounter}`;
 }

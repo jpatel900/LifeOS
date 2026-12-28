@@ -5,6 +5,8 @@
 // calendar write happens without explicit UI approval — every call here is
 // reached only from an explicit `approveProposalGoogleWrite` /
 // `cancelGoogleCalendarBlock` context action, never a background effect.
+import { listReceipts } from "../durability/deliveryReceipts";
+import { accountBlockIdIn, accountProposalIdIn } from "./accountIds";
 import type { MutableRefObject } from "react";
 import {
   applyGoogleCalendarCancelResult,
@@ -19,7 +21,6 @@ import {
 } from "../statusVocabulary";
 import { isLifeOsOwnedGoogleEventIdShape } from "../cockpit/googleCalendarBridge";
 import type { MinimalSupabaseClient } from "../data/workflow";
-import { persistedIdForLocalId } from "./reducerCore";
 import type { ApplyWorkflowState } from "./applyWorkflowState";
 import type {
   GoogleCalendarBridgeResult,
@@ -91,6 +92,9 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
       };
     }
 
+    // A row is found by what was delivered under its key. Right after a reload
+    // this tab may not have read that back yet.
+    await listReceipts();
     return { ok: true, accessToken: data.session.access_token };
   }
 
@@ -147,12 +151,15 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
       };
     }
 
+    // The row as it was approved: a refresh can take it, and its key, away.
+    const state = stateRef.current;
     const session = await getGoogleBridgeAccessToken();
     if (!session.ok) {
       return session.result;
     }
 
-    const persistedProposalId = persistedIdForLocalId(
+    const persistedProposalId = accountProposalIdIn(
+      state,
       proposalId,
       persistedProposalIdByLocalIdRef.current,
     );
@@ -300,12 +307,15 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
       };
     }
 
+    // The row as it was approved: a refresh can take it, and its key, away.
+    const state = stateRef.current;
     const session = await getGoogleBridgeAccessToken();
     if (!session.ok) {
       return session.result;
     }
 
-    const persistedBlockId = persistedIdForLocalId(
+    const persistedBlockId = accountBlockIdIn(
+      state,
       blockId,
       persistedBlockIdByLocalIdRef.current,
     );

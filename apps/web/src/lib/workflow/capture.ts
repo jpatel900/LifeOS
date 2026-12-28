@@ -211,6 +211,8 @@ export function createRawCaptureItem(
 
   return {
     id: nextId("capture"),
+    // Known from the start, so a decision about it can name its queued write.
+    client_capture_id: globalThis.crypto?.randomUUID?.(),
     user_id: MOCK_USER_ID,
     area_id: input.areaId ?? null,
     raw_text: rawText,
@@ -242,6 +244,7 @@ export function submitCapture(
     ? {
         ...parsed.captureItem,
         id: input.existingCapture.id,
+        client_capture_id: input.existingCapture.client_capture_id,
         created_at: input.existingCapture.created_at,
       }
     : parsed.captureItem;
@@ -301,6 +304,7 @@ export function submitRawCapture(
   const areaId = resolveRawCaptureAreaId(state.areas, input.areaId);
   const captureItem: Phase2CaptureItem = {
     id: nextId("capture"),
+    client_capture_id: globalThis.crypto?.randomUUID?.(),
     user_id: MOCK_USER_ID,
     area_id: areaId,
     raw_text: rawText,

@@ -47,7 +47,12 @@
  */
 
 import type { RollupSummaryContent } from "@lifeos/schemas";
-import { guardDeviceAccount } from "./deviceAccount";
+import {
+  ownersCompatible,
+  parentKeyOf,
+  withoutNumbers,
+} from "./deliveredLinks";
+import { getDeviceAccount, guardDeviceAccount } from "./deviceAccount";
 import { isDailyCloseConflict } from "@/lib/review/dayClose";
 import {
   enqueuePendingWrite,
@@ -59,6 +64,8 @@ import {
   type PendingWriteHandlers,
   type ReplaySummary,
 } from "./pendingWriteJournal";
+import { moveClockToAccountTask } from "../execute/clockTask";
+import { PersistenceWriteError } from "../persistenceFailureKind";
 
 /**
  * Is this specific write still waiting to reach the account?
@@ -208,26 +215,26 @@ export async function resolveSupersededWrites(): Promise<SupersedeSummary> {
 }
 
 /**
- * The `client_write_id` of the newest queued write of `entity` that `matches`,
- * or `null`. This is how a compensating action finds what it is undoing at the
- * moment the user undoes it.
+ * The `client_write_id` of the queued write of `entity` that `matches`, or
+ * `null`. This is how a compensating action finds what it is undoing when the
+ * row on screen does not carry that name itself (it came from an older build).
  *
- * Newest-first because a user undoing something means the most recent one:
- * placing an hour, undoing it, placing it again and undoing THAT must annul
- * the second placement, not re-annul the first (which is already gone anyway).
+ * A device number can repeat, and naming a write here cancels it for good. So
+ * it is named only when exactly one queued write fits and no other account
+ * owns it. With any doubt both stay queued.
  */
 export async function findQueuedWriteToSupersede(
   entity: PendingWriteEntity,
   matches: (payload: Record<string, unknown>) => boolean,
 ): Promise<string | null> {
-  const writes = await listPendingWrites(entity);
-  for (let index = writes.length - 1; index >= 0; index -= 1) {
-    const write = writes[index]!;
-    if (matches(write.payload as Record<string, unknown>)) {
-      return write.client_write_id;
-    }
-  }
-  return null;
+  const account = getDeviceAccount() ?? undefined;
+  const found = (await listPendingWrites(entity)).filter((write) =>
+    matches(write.payload),
+  );
+  return found.length === 1 &&
+    ownersCompatible(found[0]!.owner_user_id, account)
+    ? found[0]!.client_write_id
+    : null;
 }
 
 /** Journalled shape of a confirmed win. Snake_case: it is stored data. */
@@ -384,6 +391,8 @@ export interface TaskDraftAcceptWritePayload {
 }
 
 export interface JournalWinInput {
+  /** The queued decision that creates the task, when this tab knows it. */
+  acceptWriteId?: string;
   workflowTaskId: string;
   persistedTaskId: string | null;
   persistedAreaId: string | null;
@@ -394,6 +403,8 @@ export interface JournalWinInput {
 }
 
 export interface JournalExecutionSessionInput {
+  /** The queued decision that creates the task, when this tab knows it. */
+  acceptWriteId?: string;
   persistedProposalId?: string | null;
   placementWriteId?: string;
   /** Shared by all tabs restoring the same running clock. */
@@ -487,6 +498,7 @@ export function journalWinWrite(
       input.persistedTaskId ?? input.workflowTaskId,
       input.occurredAt,
     ),
+    parents: { persisted_task_id: input.acceptWriteId },
     payload: {
       workflow_task_id: input.workflowTaskId,
       persisted_task_id: input.persistedTaskId,
@@ -510,6 +522,7 @@ export function journalExecutionSessionWrite(
   return enqueuePendingWrite<ExecutionSessionWritePayload>({
     entity: "execution_session",
     clientWriteId: input.clientWriteId,
+    parents: { persisted_task_id: input.acceptWriteId },
     payload: {
       ...(input.persistedProposalId
         ? { persisted_proposal_id: input.persistedProposalId }
@@ -551,6 +564,10 @@ export function journalReviewWrite(
 }
 
 export interface JournalPlanPlacementInput {
+  /** The queued decision that creates the task, when this tab knows it. */
+  acceptWriteId?: string;
+  /** The same decision, only when it creates this proposal too. */
+  proposalAcceptWriteId?: string;
   clientWriteId?: string;
   workflowTaskId: string;
   persistedTaskId: string | null;
@@ -563,6 +580,12 @@ export interface JournalPlanPlacementInput {
 }
 
 export interface JournalTaskDraftAcceptInput {
+  /** The key the task carries on this device, see `accept_write_id`. */
+  clientWriteId?: string;
+  /** The write that sends the thought, when this tab knows it. */
+  captureWriteId?: string;
+  /** The account that already holds the thought, if any. */
+  captureOwnerUserId?: string;
   workflowDraftId: string;
   workflowTaskId: string;
   workflowAreaId: string;
@@ -598,6 +621,10 @@ export function journalPlanPlacementWrite(
   return enqueuePendingWrite<PlanPlacementWritePayload>({
     entity: "plan_placement",
     clientWriteId: input.clientWriteId,
+    parents: {
+      persisted_task_id: input.acceptWriteId,
+      persisted_proposal_id: input.proposalAcceptWriteId,
+    },
     payload: {
       ...(input.clientWriteId
         ? { placement_write_id: input.clientWriteId }
@@ -620,6 +647,9 @@ export function journalTaskDraftAcceptWrite(
 ): Promise<PendingWrite<TaskDraftAcceptWritePayload>> {
   return enqueuePendingWrite<TaskDraftAcceptWritePayload>({
     entity: "task_draft_accept",
+    clientWriteId: input.clientWriteId,
+    ownerUserId: input.captureOwnerUserId,
+    parents: { persisted_capture_id: input.captureWriteId },
     payload: {
       workflow_draft_id: input.workflowDraftId,
       workflow_task_id: input.workflowTaskId,
@@ -972,6 +1002,8 @@ export interface SyncPlanPlacementArgs {
 
 /** What the account gave back for a placement, so ids can be mapped locally. */
 export interface SyncPlanPlacementResult {
+  /** The account that holds the block, when the response names it. */
+  userId?: string | null;
   refused?: "task_finished";
   provider: "mock" | "supabase";
   persistedProposalId: string | null;
@@ -1009,6 +1041,8 @@ export interface SyncTaskDraftAcceptArgs {
 
 /** What the account gave back for an accept, so ids can be mapped locally. */
 export interface SyncTaskDraftAcceptResult {
+  /** The account that holds the task, when the response names it. */
+  userId?: string | null;
   deduplicated?: boolean;
   provider: "mock" | "supabase";
   persistedTaskId: string | null;
@@ -1021,6 +1055,19 @@ export interface SyncTaskDraftAcceptResult {
  * without React: the caller owns "which account" and "what maps to what".
  */
 export interface DurableWriteServerOps {
+  /*
+   * Every `resolve…` below may answer from what this tab remembers about a
+   * device number. The payload it gets has no number in the places where that
+   * memory may not answer, see `withoutNumbers`.
+   */
+  /**
+   * Ask the signed-in account for a row by the exact key of the write that
+   * created it. Used when that write has left the queue without a receipt.
+   * Null: this account does not hold it. A failed question must throw.
+   */
+  findCaptureId?(captureWriteId: string): Promise<string | null>;
+  findAcceptedTask?(acceptWriteId: string): Promise<AcceptedTask | null>;
+  findAcceptedProposalId?(acceptWriteId: string): Promise<string | null>;
   syncWin(args: SyncWinArgs): Promise<{ provider: "mock" | "supabase" }>;
   syncReview(args: SyncReviewArgs): Promise<{ provider: "mock" | "supabase" }>;
   /**
@@ -1101,11 +1148,14 @@ export interface DurableWriteServerOps {
   syncPlanUnplacement?(
     args: SyncPlanUnplacementArgs,
   ): Promise<{ provider: "mock" | "supabase" }>;
-  /** Only a successful account lookup can establish that the placement is absent. */
+  /**
+   * Null only when the account establishes that the placement has no block.
+   * Undefined when it cannot tell, see `findPlacedCalendarBlockIdByClientWriteId`.
+   */
   findPlacementBlockId?(
     key: string,
     proposalId?: string | null,
-  ): Promise<string | null>;
+  ): Promise<string | null | undefined>;
   closedTaskHasNoBlocks?(taskId: string): Promise<boolean>;
   resolvePlacementTaskId?(blockId: string): string | null;
   /** Late resolution of the block id for an unplan journalled before it synced. */
@@ -1154,6 +1204,12 @@ export interface DurableWriteServerOps {
     payload: CaptureWritePayload,
     result: SyncCaptureResult,
   ): void;
+}
+
+/** A task the account holds, found by the key of the decision behind it. */
+export interface AcceptedTask {
+  taskId: string;
+  areaId: string | null;
 }
 
 /** The account-side call for a journalled rollup. */
@@ -1220,23 +1276,117 @@ function requireAccountWrite(result: { provider: "mock" | "supabase" }): void {
   }
 }
 
+/**
+ * No account id for `field`. Trying again can only help while something can
+ * still name it: a row with its parent's exact key, made signed out, may find
+ * the parent in the account that signs in next. A row without a key, or whose
+ * own account does not have that key, has nothing left to ask.
+ */
+function notLinked(
+  write: PendingWrite,
+  field: string,
+  message: string,
+): PersistenceWriteError {
+  const answered =
+    write.owner_user_id !== undefined &&
+    write.owner_user_id === getDeviceAccount();
+  return new PersistenceWriteError(
+    message,
+    parentKeyOf(write, field) !== null && !answered ? "unknown" : "unlinked",
+  );
+}
+
+/** A number's answer, unless a receipt says that it is another row's id. */
+const notAnothers = (write: PendingWrite, id: string | null | undefined) =>
+  id && !write.not_parent_ids?.includes(id) ? id : null;
+
+/**
+ * The account id behind `field`: the one the row has, else what the account
+ * says about its parent's exact key, else what `lookUp` makes of the payload.
+ *
+ * `lookUp` never sees a number that may not answer (`withoutNumbers`), so no
+ * handler can read a tab's memory for a row that has a key or was in doubt.
+ * Null: nothing was found. Not being able to ask by a key is not an answer,
+ * and the row waits.
+ */
+async function accountIdFor<T extends PendingWrite["payload"]>(
+  write: PendingWrite<T>,
+  field: string,
+  ask: ((key: string) => Promise<string | null>) | undefined,
+  lookUp:
+    | ((payload: T) => string | null | undefined | Promise<string | null>)
+    | undefined,
+): Promise<string | null> {
+  const known = write.payload[field];
+  if (typeof known === "string" && known) return known;
+  const key = parentKeyOf(write, field);
+  const session = guardDeviceAccount();
+  const found =
+    key !== null && ask
+      ? await ask(key)
+      : notAnothers(write, await lookUp?.(withoutNumbers<T>(write)));
+  session.assertCurrent();
+  if (key !== null && !ask && !found)
+    throw notLinked(
+      write,
+      field,
+      "Cannot send this change yet: your account cannot be asked what it belongs to.",
+    );
+  return found || null;
+}
+
+const taskIdFor = <T extends PendingWrite["payload"]>(
+  write: PendingWrite<T>,
+  ops: DurableWriteServerOps,
+  lookUp:
+    | ((payload: T) => string | null | undefined | Promise<string | null>)
+    | undefined,
+) =>
+  accountIdFor(
+    write,
+    "persisted_task_id",
+    ops.findAcceptedTask &&
+      (async (key) => (await ops.findAcceptedTask!(key))?.taskId ?? null),
+    lookUp,
+  );
+
+/** A win is filed under the area of its task, found the way the task is. */
+async function winAreaId(
+  write: PendingWrite,
+  ops: DurableWriteServerOps,
+): Promise<string | null> {
+  const key = parentKeyOf(write, "persisted_task_id");
+  if (key === null || !ops.findAcceptedTask)
+    return (
+      ops.resolveWinIds?.(withoutNumbers<WinWritePayload>(write))
+        .persistedAreaId ?? null
+    );
+  const session = guardDeviceAccount();
+  const task = await ops.findAcceptedTask(key);
+  session.assertCurrent();
+  return task?.areaId ?? null;
+}
+
 function winHandler(ops: DurableWriteServerOps) {
   return async (write: PendingWrite): Promise<void> => {
     const payload = write.payload as WinWritePayload;
-    const resolved = ops.resolveWinIds?.(payload);
-    const areaId =
-      payload.persisted_area_id ?? resolved?.persistedAreaId ?? null;
-    const taskId =
-      payload.persisted_task_id ?? resolved?.persistedTaskId ?? null;
+    const taskId = await taskIdFor(
+      write as PendingWrite<WinWritePayload>,
+      ops,
+      (row) => ops.resolveWinIds?.(row).persistedTaskId,
+    );
+    const areaId = payload.persisted_area_id ?? (await winAreaId(write, ops));
 
     if (!areaId || !taskId) {
       // Not droppable and not sendable: a win must reference the task and area
       // it came from (`CreateWinRecordInputSchema`), and inventing them would
       // file it against the wrong area. Throwing keeps it queued for the next
       // replay, when the mapping may exist.
-      throw new Error(
-        "Cannot send this win yet: its account task or area is not known on this device.",
-      );
+      const message =
+        "Cannot send this win yet: its account task or area is not known on this device.";
+      throw taskId
+        ? new Error(message)
+        : notLinked(write, "persisted_task_id", message);
     }
 
     const result = await ops.syncWin({
@@ -1300,36 +1450,51 @@ function reviewHandler(ops: DurableWriteServerOps) {
   };
 }
 
-// Another runtime may already have consumed the placement while the
-// originating tab was still running its clock. Undefined means wait, null
-// means the account positively confirmed that no block needs this write.
-async function recoverMissingBlock(
+/**
+ * The account block that a session or an undo needs. Another tab may already
+ * have consumed its placement while this one was still running its clock.
+ * Undefined means wait. Null means the account positively confirmed that no
+ * block needs this write.
+ */
+async function blockIdFor<
+  T extends PendingWrite["payload"] & { workflow_block_id: string | null },
+>(
+  write: PendingWrite<T>,
   ops: DurableWriteServerOps,
-  localId: string,
-  key: string | null | undefined,
-  taskId: string | null | undefined,
-  proposalId?: string | null,
+  by: {
+    proposalId?: string | null;
+    taskId: (payload: T) => string | null | undefined;
+    lookUp: (payload: T) => string | null | undefined | Promise<string | null>;
+  },
 ): Promise<string | null | undefined> {
   const session = guardDeviceAccount();
+  const key = parentKeyOf(write, "persisted_block_id");
+  const asked = withoutNumbers<T>(write);
+  const remembered = notAnothers(write, await by.lookUp(asked));
+  session.assertCurrent();
+  if (remembered) return remembered;
   const placements = await listPendingWrites("plan_placement");
   session.assertCurrent();
   if (
     placements.some((row) =>
       key
         ? row.client_write_id === key
-        : row.payload.workflow_block_id === localId,
+        : row.payload.workflow_block_id === write.payload.workflow_block_id,
     )
   )
     return undefined;
-  if (key && ops.findPlacementBlockId) {
-    const block = proposalId
-      ? await ops.findPlacementBlockId(key, proposalId)
+  if (key) {
+    if (!ops.findPlacementBlockId) return undefined;
+    const block = by.proposalId
+      ? await ops.findPlacementBlockId(key, by.proposalId)
       : await ops.findPlacementBlockId(key);
     session.assertCurrent();
-    return block;
+    if (block !== undefined) return block;
   }
-  // Older tabs did not save the key. Never detach by a local block id alone.
-  if (!key && taskId && ops.closedTaskHasNoBlocks) {
+  // Older tabs did not save the key, and a key alone cannot find every block.
+  // A finished task without an open block still answers for both.
+  const taskId = by.taskId(asked);
+  if (taskId && ops.closedTaskHasNoBlocks) {
     const absent = await ops.closedTaskHasNoBlocks(taskId);
     session.assertCurrent();
     if (absent) return null;
@@ -1349,37 +1514,42 @@ function executionSessionHandler(ops: DurableWriteServerOps) {
       );
     }
 
-    const resolved = ops.resolveExecutionSessionIds?.(payload);
-    const taskId =
-      payload.persisted_task_id ?? resolved?.persistedTaskId ?? null;
+    const row = write as PendingWrite<ExecutionSessionWritePayload>;
+    const taskId = await taskIdFor(
+      row,
+      ops,
+      (asked) => ops.resolveExecutionSessionIds?.(asked).persistedTaskId,
+    );
 
     if (!taskId) {
       // A session must reference the task it was spent on
       // (`record_execution_session` looks the task up to derive user and
       // area). Inventing one would file the work against the wrong area, so
       // this waits for the mapping instead.
-      throw new Error(
+      throw notLinked(
+        write,
+        "persisted_task_id",
         "Cannot send this session yet: its account task is not known on this device.",
       );
     }
 
     const session = guardDeviceAccount();
-    let blockId =
-      payload.persisted_block_id ?? resolved?.persistedBlockId ?? null;
-    if (payload.workflow_block_id !== null && blockId === null) {
-      const recovered = await recoverMissingBlock(
-        ops,
-        payload.workflow_block_id,
-        payload.placement_write_id,
-        taskId,
-        payload.persisted_proposal_id,
-      );
+    let blockId = payload.persisted_block_id || null;
+    if (payload.workflow_block_id !== null && !blockId) {
+      const found = await blockIdFor(row, ops, {
+        proposalId: payload.persisted_proposal_id,
+        taskId: () => taskId,
+        lookUp: (asked) =>
+          ops.resolveExecutionSessionIds?.(asked).persistedBlockId,
+      });
       session.assertCurrent();
-      if (recovered === undefined)
-        throw new Error(
+      if (found === undefined)
+        throw notLinked(
+          write,
+          "persisted_block_id",
           "Cannot send this session yet: its account block is not known on this device.",
         );
-      blockId = recovered;
+      blockId = found;
     }
 
     const request = {
@@ -1425,15 +1595,20 @@ function planPlacementHandler(ops: DurableWriteServerOps) {
       );
     }
 
-    const resolved = ops.resolvePlanPlacementIds?.(payload);
-    const taskId =
-      payload.persisted_task_id ?? resolved?.persistedTaskId ?? null;
+    const row = write as PendingWrite<PlanPlacementWritePayload>;
+    const taskId = await taskIdFor(
+      row,
+      ops,
+      (asked) => ops.resolvePlanPlacementIds?.(asked).persistedTaskId,
+    );
 
     if (!taskId) {
       // A block must reference the task it holds time for. Inventing one would
       // put the user's hour against the wrong work, so this waits for the
       // mapping instead.
-      throw new Error(
+      throw notLinked(
+        write,
+        "persisted_task_id",
         "Cannot send this plan yet: its account task is not known on this device.",
       );
     }
@@ -1444,8 +1619,12 @@ function planPlacementHandler(ops: DurableWriteServerOps) {
     // to this device yet, would be a reason to wait; that case resolves to a
     // value here or stays null and the server mints a fresh row, which is
     // still exactly one block.
-    const proposalId =
-      payload.persisted_proposal_id ?? resolved?.persistedProposalId ?? null;
+    const proposalId = await accountIdFor(
+      row,
+      "persisted_proposal_id",
+      ops.findAcceptedProposalId,
+      (asked) => ops.resolvePlanPlacementIds?.(asked).persistedProposalId,
+    );
 
     const result = await sync({
       client_write_id: write.client_write_id,
@@ -1466,11 +1645,18 @@ function planPlacementHandler(ops: DurableWriteServerOps) {
       };
     }
     ops.recordPlanPlacementIds?.(payload, result);
+    return {
+      delivered: {
+        userId: result.userId,
+        blockId: result.persistedBlockId,
+        proposalId: result.persistedProposalId,
+      },
+    };
   };
 }
 
 function taskDraftAcceptHandler(ops: DurableWriteServerOps) {
-  return async (write: PendingWrite): Promise<void> => {
+  return async (write: PendingWrite) => {
     const payload = write.payload as TaskDraftAcceptWritePayload;
     const sync = ops.syncTaskDraftAccept;
     if (!sync) {
@@ -1479,9 +1665,13 @@ function taskDraftAcceptHandler(ops: DurableWriteServerOps) {
       );
     }
 
-    const resolved = ops.resolveTaskDraftAcceptIds?.(payload);
+    const row = write as PendingWrite<TaskDraftAcceptWritePayload>;
     const areaId =
-      payload.persisted_area_id ?? resolved?.persistedAreaId ?? null;
+      payload.persisted_area_id ??
+      ops.resolveTaskDraftAcceptIds?.(
+        withoutNumbers<TaskDraftAcceptWritePayload>(row),
+      ).persistedAreaId ??
+      null;
 
     if (!areaId) {
       // Every task is area-scoped, and an area is the unit the whole product
@@ -1495,8 +1685,23 @@ function taskDraftAcceptHandler(ops: DurableWriteServerOps) {
     // A null capture id is legitimate: the capture may never have reached the
     // account (a pre-existing gap #771 recorded). The task still lands; only
     // its provenance link is absent.
-    const captureId =
-      payload.persisted_capture_id ?? resolved?.persistedCaptureId ?? null;
+    const captureId = await accountIdFor(
+      row,
+      "persisted_capture_id",
+      ops.findCaptureId,
+      (asked) => ops.resolveTaskDraftAcceptIds?.(asked).persistedCaptureId,
+    );
+    if (
+      captureId === null &&
+      write.owner_user_id === undefined &&
+      parentKeyOf(write, "persisted_capture_id") !== null
+    ) {
+      // Made signed out, about a thought that has left this device. Another
+      // account may hold it, and then the decision is that account's too.
+      throw new Error(
+        "Cannot send this triage decision yet: its thought is not in this account.",
+      );
+    }
 
     const result = await sync({
       client_write_id: write.client_write_id,
@@ -1527,6 +1732,22 @@ function taskDraftAcceptHandler(ops: DurableWriteServerOps) {
     });
     requireAccountWrite(result);
     ops.recordTaskDraftAcceptIds?.(payload, result);
+    // Before this row leaves the queue: a page that then finds the queue
+    // empty must also find the clock under its account task.
+    if (result.persistedTaskId)
+      moveClockToAccountTask(
+        write,
+        result.persistedTaskId,
+        result.userId ?? undefined,
+      );
+    return {
+      delivered: {
+        userId: result.userId,
+        taskId: result.persistedTaskId,
+        areaId,
+        proposalId: result.persistedProposalId,
+      },
+    };
   };
 }
 
@@ -1664,27 +1885,28 @@ function planUnplacementHandler(ops: DurableWriteServerOps) {
     }
 
     const session = guardDeviceAccount();
-    let blockId =
-      payload.persisted_block_id ??
-      (await ops.resolvePlanUnplacementBlockId?.(payload)) ??
-      null;
-    session.assertCurrent();
+    let blockId = payload.persisted_block_id;
     if (!blockId) {
-      const recovered = await recoverMissingBlock(
+      const found = await blockIdFor(
+        write as PendingWrite<PlanUnplacementWritePayload>,
         ops,
-        payload.workflow_block_id,
-        payload.supersedes_client_write_id,
-        payload.persisted_task_id ??
-          ops.resolvePlacementTaskId?.(payload.workflow_block_id),
-        payload.persisted_proposal_id,
+        {
+          proposalId: payload.persisted_proposal_id,
+          taskId: (asked) =>
+            payload.persisted_task_id ??
+            ops.resolvePlacementTaskId?.(asked.workflow_block_id),
+          lookUp: (asked) => ops.resolvePlanUnplacementBlockId?.(asked),
+        },
       );
       session.assertCurrent();
-      if (recovered === null) return;
-      if (!recovered)
-        throw new Error(
+      if (found === null) return;
+      if (!found)
+        throw notLinked(
+          write,
+          "persisted_block_id",
           "Cannot send this plan change yet: its account block is not known on this device.",
         );
-      blockId = recovered;
+      blockId = found;
     }
 
     let result;
@@ -1711,7 +1933,6 @@ function planUnplacementHandler(ops: DurableWriteServerOps) {
 /** Same two jobs as the unplan handler, for a dropped task. */
 function taskDropHandler(ops: DurableWriteServerOps) {
   return async (write: PendingWrite): Promise<void> => {
-    const payload = write.payload as TaskDropWritePayload;
     const sync = ops.syncTaskDrop;
     if (!sync) {
       throw new Error(
@@ -1719,13 +1940,16 @@ function taskDropHandler(ops: DurableWriteServerOps) {
       );
     }
 
-    const taskId =
-      payload.persisted_task_id ??
-      (await ops.resolveTaskDropTaskId?.(payload)) ??
-      null;
+    const taskId = await taskIdFor(
+      write as PendingWrite<TaskDropWritePayload>,
+      ops,
+      ops.resolveTaskDropTaskId,
+    );
 
     if (!taskId) {
-      throw new Error(
+      throw notLinked(
+        write,
+        "persisted_task_id",
         "Cannot send this change yet: its account task is not known on this device.",
       );
     }
@@ -1778,12 +2002,15 @@ function taskReviewHandler(ops: DurableWriteServerOps) {
       );
     }
 
-    const taskId =
-      payload.persisted_task_id ??
-      (await ops.resolveTaskReviewTaskId?.(payload)) ??
-      null;
+    const taskId = await taskIdFor(
+      write as PendingWrite<TaskReviewWritePayload>,
+      ops,
+      ops.resolveTaskReviewTaskId,
+    );
     if (!taskId) {
-      throw new Error(
+      throw notLinked(
+        write,
+        "persisted_task_id",
         "Cannot send this change yet: its account task is not known on this device.",
       );
     }
@@ -1810,7 +2037,7 @@ function taskReviewHandler(ops: DurableWriteServerOps) {
  * "no area, on purpose" apart from "an area, not synced yet".
  */
 function captureHandler(ops: DurableWriteServerOps) {
-  return async (write: PendingWrite): Promise<void> => {
+  return async (write: PendingWrite) => {
     const payload = write.payload as CaptureWritePayload;
     if (ops.syncCaptureWrite) {
       const account = guardDeviceAccount();
@@ -1818,7 +2045,7 @@ function captureHandler(ops: DurableWriteServerOps) {
       account.assertCurrent();
       requireAccountWrite(result);
       ops.recordCaptureId?.(payload, result);
-      return;
+      return { delivered: { captureId: result.captureId } };
     }
     const sync = ops.syncCapture;
     if (!sync) {
@@ -1844,6 +2071,7 @@ function captureHandler(ops: DurableWriteServerOps) {
     });
     requireAccountWrite(result);
     ops.recordCaptureId?.(payload, result);
+    return { delivered: { captureId: result.captureId } };
   };
 }
 

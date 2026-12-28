@@ -2984,7 +2984,7 @@ describe("workflow data provider", () => {
     expect(blockProposalEq).toHaveBeenCalledWith("proposal_id", proposalId);
   });
 
-  it("returns no placed block when the owner's client write id has no proposal", async () => {
+  it("cannot tell about a block when the owner's client write id has no proposal", async () => {
     const maybeSingle = vi.fn().mockResolvedValue({ data: null, error: null });
     const clientWriteEq = vi.fn().mockReturnValue({ maybeSingle });
     const userEq = vi.fn().mockReturnValue({ eq: clientWriteEq });
@@ -2996,9 +2996,45 @@ describe("workflow data provider", () => {
       "journal-place-missing",
     );
 
-    expect(result).toBeNull();
+    expect(result).toBeUndefined();
     expect(from).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ["its block", { proposal: true, block: true }, "block"],
+    ["no block", { proposal: true, block: false }, null],
+    ["nothing it can tell", { proposal: false, block: false }, undefined],
+  ])(
+    "asks about the original proposal when the key misses: %s",
+    async (_name, has, expected) => {
+      const from = vi.fn((table: string) => {
+        const by: Record<string, string> = {};
+        const query = {
+          select: () => query,
+          eq: (column: string, value: string) => {
+            by[column] = value;
+            return query;
+          },
+          maybeSingle: async () => {
+            expect(by.user_id).toBe(userId);
+            const row =
+              table === "time_block_proposals"
+                ? by.id === "original" && has.proposal && { id: "original" }
+                : by.proposal_id === "original" && has.block && { id: "block" };
+            return { data: row || null, error: null };
+          },
+        };
+        return query;
+      });
+      expect(
+        await findPlacedCalendarBlockIdByClientWriteId(
+          authenticatedClient(from as unknown as MinimalSupabaseClient["from"]),
+          "missed",
+          "original",
+        ),
+      ).toBe(expected);
+    },
+  );
 
   it("preserves typed failure on syncJournaledRollup errors", async () => {
     const upsert = vi.fn().mockResolvedValue({

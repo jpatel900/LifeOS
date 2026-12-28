@@ -23,6 +23,11 @@ function proseInputKey(draft: RollupDraftVM, periodType: "week" | "month") {
   ]);
 }
 
+interface ProseAuth {
+  accessToken: string | null;
+  userId: string | undefined;
+}
+
 /** Keep one request per area while effects observe the matching draft. */
 export function useRollupProseSummaries(
   drafts: readonly RollupDraftVM[],
@@ -38,6 +43,7 @@ export function useRollupProseSummaries(
     >(),
   );
   const requestTail = useRef<Promise<void>>(Promise.resolve());
+  const unfinished = useRef(0);
   const currentInputs = useRef<Map<string, string> | null>(null);
   const [resolved, setResolved] = useState<
     Record<
@@ -63,7 +69,15 @@ export function useRollupProseSummaries(
     const client = createSupabaseBrowserClient();
     if (!client) return;
     let active = true;
-    let batchAuth: Promise<{ accessToken: string | null } | null> | undefined;
+    const readAuth = (): Promise<ProseAuth | null> =>
+      client.auth.getSession().then(
+        ({ data }) => ({
+          accessToken: data.session?.access_token ?? null,
+          userId: data.session?.user?.id,
+        }),
+        () => null,
+      );
+    let batchAuth: Promise<ProseAuth | null> | undefined;
     for (const draft of drafts) {
       const inputKey = proseInputKey(draft, periodType);
       let request = requests.current.get(draft.areaId);
@@ -72,15 +86,12 @@ export function useRollupProseSummaries(
       // another request in this mounted session.
       if (request && request.inputKey !== inputKey) continue;
       if (!request) {
-        // Capture this batch's token when queued, not when a preceding
+        // Capture this batch's session when queued, not when a preceding
         // provider call finishes under a potentially different account.
         // Handle lookup failure now, even while the request waits its turn.
-        const queuedAuth = (batchAuth ??= client.auth
-          .getSession()
-          .then(({ data }) => ({
-            accessToken: data.session?.access_token ?? null,
-          }))
-          .catch(() => null));
+        const queuedAuth = (batchAuth ??= readAuth());
+        const waited = unfinished.current > 0;
+        unfinished.current += 1;
         const promise = requestTail.current
           .then(async () => {
             // A fresh effect can keep the same input alive. Removed/changed
@@ -88,8 +99,22 @@ export function useRollupProseSummaries(
             const stillCurrent = () =>
               currentInputs.current?.get(draft.areaId) === inputKey;
             if (!stillCurrent()) return null;
-            const auth = await queuedAuth;
-            if (!auth || !stillCurrent()) return null;
+            const queued = await queuedAuth;
+            if (!queued?.accessToken?.trim() || !stillCurrent()) return null;
+            let accessToken = queued.accessToken;
+            if (waited) {
+              // The wait can outlast the session. This text belongs to the
+              // person who queued it: it leaves only while they are still
+              // signed in, with the token they hold now.
+              const now = await readAuth();
+              if (
+                !now?.accessToken?.trim() ||
+                now.userId !== queued.userId ||
+                !stillCurrent()
+              )
+                return null;
+              if (now.userId) accessToken = now.accessToken;
+            }
             return requestRollupProse(
               {
                 areaLabel: draft.areaLabel,
@@ -97,10 +122,13 @@ export function useRollupProseSummaries(
                 periodLabel: draft.periodLabel,
                 draft: draft.summary,
               },
-              auth,
+              { accessToken },
             );
           })
-          .catch(() => null);
+          .catch(() => null)
+          .finally(() => {
+            unfinished.current -= 1;
+          });
         request = { inputKey, promise };
         requests.current.set(draft.areaId, request);
         requestTail.current = promise.then(() => undefined);

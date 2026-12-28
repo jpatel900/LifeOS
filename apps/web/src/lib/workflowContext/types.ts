@@ -12,6 +12,7 @@ import type {
   Task,
 } from "@lifeos/schemas";
 import type { WorkflowState } from "../workflow";
+import type { ClockTaskVerdict } from "../execute/clockTask";
 import type { SnapshotCursor, SnapshotReceipt } from "./snapshotOwnership";
 // Issue #984: a direct submodule import, not an addition to the frozen
 // `workflow.ts` barrel — see that file's own comment.
@@ -277,6 +278,16 @@ export interface WorkflowContextValue {
   releaseOrphanedSession: (expectedId: string) => boolean;
   sessionReadComplete: boolean;
   resolveSessionTaskId: (taskId: string) => string | null;
+  /** Goes up once per finished account read. */
+  sessionReadCount: number;
+  /**
+   * Ask the device queue and the account again whether a running clock's task
+   * is really gone. Anything but "missing" means: keep the clock.
+   */
+  checkSessionTask: (
+    sessionId: string,
+    taskId: string,
+  ) => Promise<ClockTaskVerdict>;
   /**
    * #572 (state truth, execute/review contract): resolves only once the
    * outcome is persisted (or truthfully falls back to local-only). Local
@@ -536,6 +547,13 @@ export interface WorkflowSyncStatus {
   // status, missing mappings, auth, or readback failures. This is not a full
   // permanence/transience split: only the LATEST attempt per row is known.
   pendingSaveFailureKind?: PersistenceFailureKind;
+  // At least one of those failed rows is `"unlinked"`: nothing on this device
+  // can say which task it belongs to. Kept apart from the aggregate, so a mix
+  // with other failures still offers that work a way out.
+  pendingUnlinkedWork?: boolean;
+  // At least one of those failed rows was made signed out and names something
+  // that is not on this device. A retry may still help, so may a copy.
+  pendingUnfoundWork?: boolean;
 }
 
 export const initialSyncStatus: WorkflowSyncStatus = {

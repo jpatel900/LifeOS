@@ -1,9 +1,13 @@
+import { guardDeviceAccount, visibleToAccount } from "./deviceAccount";
 import { listPendingWrites } from "./pendingWriteJournal";
 
 /**
  * Copy the journal as it exists when asked. This is only a local recovery copy
  * of pending changes, not an account export or a complete device backup. Reading
  * and downloading never replay, remove, reset, or otherwise change the originals.
+ *
+ * It holds the work of the account that is signed in, and work without an
+ * owner. Another account's work on this browser is never in it.
  */
 export async function downloadPendingWriteRecoveryCopy(): Promise<
   "download-started" | "empty"
@@ -13,7 +17,12 @@ export async function downloadPendingWriteRecoveryCopy(): Promise<
   if (typeof indexedDB === "undefined") {
     throw new Error("Device storage is unavailable for a recovery copy.");
   }
-  const pendingWrites = await listPendingWrites();
+  const session = guardDeviceAccount();
+  const pendingWrites = visibleToAccount(
+    await listPendingWrites(),
+    session.account,
+  );
+  session.assertCurrent();
   if (pendingWrites.length === 0) return "empty";
 
   const exportedAt = new Date().toISOString();

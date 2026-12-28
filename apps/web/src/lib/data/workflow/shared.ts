@@ -500,6 +500,7 @@ export function toPersistenceWriteError(error: unknown): PersistenceWriteError {
   return new PersistenceWriteError(
     getSupabaseMessage(error),
     classifyPersistenceFailure(error),
+    error,
   );
 }
 

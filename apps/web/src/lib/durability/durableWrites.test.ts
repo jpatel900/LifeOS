@@ -656,6 +656,79 @@ describe("createDurableWriteHandlers", () => {
 // `reviewHandler`'s area guard: `workflow_area_id !== null` is what tells
 // "no area, on purpose" apart from "an area, not synced yet".
 describe("journalCaptureWrite / capture replay", () => {
+  it("does not accept a draft ahead of its own undelivered capture", async () => {
+    const { journalTaskDraftAcceptWrite } = await import("./durableWrites");
+    await journalCaptureWrite({
+      workflowCaptureId: "capture-310",
+      workflowAreaId: "area-local-1",
+      persistedAreaId: PERSISTED_AREA,
+      rawText: "Prepare the agenda",
+      returnHook: null,
+      clientCaptureId: "client-capture-310",
+    });
+    await journalTaskDraftAcceptWrite({
+      workflowDraftId: "draft-local-in-flight",
+      workflowTaskId: "task-310",
+      workflowAreaId: "area-local-1",
+      persistedAreaId: PERSISTED_AREA,
+      workflowCaptureId: "capture-310",
+      persistedCaptureId: null,
+      captureWriteId: "client-capture-310",
+      title: "Prepare the agenda",
+      description: null,
+      confidence: 0.9,
+      taskType: "task",
+      isReversible: null,
+      dueAt: null,
+      estimatedMinutesLow: 20,
+      estimatedMinutesHigh: 30,
+      firstTinyStep: "List the decisions",
+      isCommitment: false,
+      personMentions: [],
+      taskStatus: "active",
+      acceptedAt: "2026-05-08T13:00:00.000Z",
+      workflowProposalId: null,
+      proposedStart: null,
+      proposedEnd: null,
+      rationale: null,
+    });
+    const syncTaskDraftAccept = vi.fn().mockResolvedValue({
+      provider: "supabase",
+      persistedTaskId: "77777777-7777-4777-8777-777777777777",
+      persistedProposalId: null,
+    });
+    const syncCapture = vi.fn().mockRejectedValue(new Error("offline"));
+    const result = await replayDurableWrites(
+      serverOps({ syncCapture, syncTaskDraftAccept }),
+    );
+    expect(syncCapture).toHaveBeenCalledOnce();
+    expect(await listPendingWrites("capture")).toHaveLength(1);
+    expect(syncTaskDraftAccept).not.toHaveBeenCalled();
+    expect(await listPendingWrites("task_draft_accept")).toHaveLength(1);
+    expect(result).toEqual({ synced: 0, failed: 1, skipped: 1 });
+    const id = "77777777-7777-4777-8777-777777777778";
+    let linked: string | null = null;
+    syncCapture.mockResolvedValue({ provider: "supabase", captureId: id });
+    await replayDurableWrites(
+      serverOps({
+        syncCapture,
+        syncTaskDraftAccept,
+        recordCaptureId: (_, response) => {
+          linked = response.captureId;
+        },
+        resolveTaskDraftAcceptIds: () => ({
+          persistedAreaId: PERSISTED_AREA,
+          persistedCaptureId: linked,
+        }),
+      }),
+    );
+    expect(syncTaskDraftAccept).toHaveBeenCalledOnce();
+    expect(syncTaskDraftAccept).toHaveBeenCalledWith(
+      expect.objectContaining({ source_capture_item_id: id }),
+    );
+    expect(await pendingWriteCount()).toBe(0);
+  });
+
   it("journals the capture before any network call", async () => {
     await journalCaptureWrite({
       workflowCaptureId: "capture-local-1",

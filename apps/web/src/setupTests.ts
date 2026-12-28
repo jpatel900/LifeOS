@@ -1,4 +1,10 @@
 import "@testing-library/jest-dom/vitest";
+import { vi } from "vitest";
+
+// Keep legacy fixtures deterministic. tabIdentity.test exercises real tab seeds.
+vi.mock("./lib/workflow/idSequence", () => ({
+  startAfter: (floor: number) => floor,
+}));
 
 // #687 demo-seed (owner 2026-08-30): the unconfigured-Supabase fallback now
 // seeds its initial workflow state with sample data (`lib/flags.ts`'s
