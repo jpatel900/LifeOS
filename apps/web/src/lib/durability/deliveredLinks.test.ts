@@ -518,6 +518,31 @@ describe("delivered account ids survive a closed tab (finding 3)", () => {
 });
 
 describe("a refused thought cannot block the work behind it (finding 5)", () => {
+  it("releases a later decision after reload without exposing the refused thought to another account", async () => {
+    const tab = await openTab(USER_A);
+    await capture(tab, "original");
+    await tab.replayDurableWrites(
+      ops({ syncCapture: vi.fn().mockRejectedValue(await refusal("23514")) }),
+    );
+    const peer = await openTab(USER_B);
+    expect(await peer.listVisiblePendingWrites()).toEqual([]);
+    const owner = await openTab(USER_A);
+    await accept(owner, { captureWriteId: "original" });
+    const syncTaskDraftAccept = sentAccept();
+    const syncCapture = sentCapture();
+    await owner.replayDurableWrites(ops({ syncTaskDraftAccept, syncCapture }));
+    expect(syncCapture).not.toHaveBeenCalled();
+    expect(syncTaskDraftAccept).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ source_capture_item_id: null }),
+    );
+    expect(await owner.listVisiblePendingWrites()).toMatchObject([
+      {
+        client_write_id: "original",
+        last_attempt_failure_kind: "invalid-write",
+      },
+    ]);
+  });
+
   it.each(["22021", "23514", "23502"])(
     "releases the decision and its minutes after the account refuses the text (%s)",
     async (code) => {
@@ -543,6 +568,13 @@ describe("a refused thought cannot block the work behind it (finding 5)", () => 
       // The thought itself is never dropped.
       expect(await tab.pendingWriteCount("capture")).toBe(1);
       expect(await tab.pendingWriteCount()).toBe(1);
+      const saved = await byEntity(tab, "capture");
+      expect(saved.last_attempt_failure_kind).toBe("invalid-write");
+      const reopened = await openTab();
+      const resend = sentCapture();
+      await reopened.replayDurableWrites(ops({ syncCapture: resend }));
+      expect(resend).not.toHaveBeenCalled();
+      expect(await byEntity(reopened, "capture")).toEqual(saved);
     },
   );
 

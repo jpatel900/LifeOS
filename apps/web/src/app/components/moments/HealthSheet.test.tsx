@@ -819,7 +819,7 @@ describe("HealthSheet — a local recovery copy for invalid writes (#967)", () =
     pendingSaveFailureKind: "invalid-write",
   };
   const REPAIR_NOTICE =
-    "Some saved work needs a repair before LifeOS can send it to your account. Keep a copy in Health.";
+    "Your account cannot save some changes as written. They stay on this device. Download a copy in Health.";
   const ORIGINAL_WRITES: PendingWrite[] = [
     {
       seq: 1,
@@ -865,9 +865,9 @@ describe("HealthSheet — a local recovery copy for invalid writes (#967)", () =
     vi.unstubAllGlobals();
   });
 
-  function renderRecoverySheet() {
+  function renderRecoverySheet(status = INVALID_WRITE_STATUS) {
     const retry = vi.fn().mockResolvedValue(undefined);
-    spySyncStatus(INVALID_WRITE_STATUS, retry);
+    spySyncStatus(status, retry);
     // The provider is already represented by the hook seam. Rendering the
     // sheet alone keeps journal reads attributable to the recovery action.
     render(
@@ -875,6 +875,22 @@ describe("HealthSheet — a local recovery copy for invalid writes (#967)", () =
     );
     return retry;
   }
+
+  it("keeps a copy available beside retry for a separate temporary failure", async () => {
+    renderRecoverySheet({
+      ...INVALID_WRITE_STATUS,
+      pendingSaveFailureKind: "unknown",
+      pendingInvalidWork: true,
+      pendingUnlinkedWork: true,
+    });
+    expect(
+      await screen.findByTestId("health-sheet-download-copy"),
+    ).toBeEnabled();
+    expect(screen.getByTestId("health-sheet-retry-save")).toBeEnabled();
+    expect(screen.getByTestId("health-sheet-group-work")).toHaveTextContent(
+      REPAIR_NOTICE,
+    );
+  });
 
   async function readDownload(index: number) {
     const blob = createObjectURL.mock.calls[index][0];

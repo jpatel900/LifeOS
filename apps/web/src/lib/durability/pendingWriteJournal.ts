@@ -738,6 +738,17 @@ async function replayPendingWritesUnlocked(
       continue;
     }
 
+    // A refused parent still releases its children after a reload. Keep the
+    // original for recovery, without resending the same invalid content.
+    if (
+      row.last_attempt_failed &&
+      row.last_attempt_failure_kind === "invalid-write"
+    ) {
+      refusedForGood.add(row.seq);
+      summary.skipped += 1;
+      continue;
+    }
+
     // Work made signed out belongs with the work it names, so it also waits
     // while that is held for another account.
     //
@@ -803,7 +814,9 @@ async function replayPendingWritesUnlocked(
       // a genuine, allowlisted classification off a `PersistenceWriteError`
       // — it never inspects raw provider detail, and this call site never
       // stores anything beyond its return value.
-      const kind = getPersistenceFailureKind(error);
+      const kind = isRefusedForGood(error)
+        ? "invalid-write"
+        : getPersistenceFailureKind(error);
       // While the write it needs is still on the device, it may yet be linked.
       const failureKind =
         kind === "unlinked" && waiting.length > 0 ? "unknown" : kind;

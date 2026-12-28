@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
 import { useWorkflow } from "@/lib/WorkflowContext";
 import { buildCockpitViewModel } from "@/lib/cockpit/viewModel";
 import {
+  ACCOUNT_SAVED_WORK_NEEDS_REPAIR,
   resolveDeviceSaveNotice,
   resolvePendingWriteRecoveryAction,
   resolveUnfoundWorkNotice,
@@ -327,6 +328,17 @@ function OpenHealthSheet({
       details: saveNotice.message,
       recoveryAction: resolvePendingWriteRecoveryAction(syncStatus),
     });
+  if (
+    syncStatus.pendingInvalidWork &&
+    syncStatus.storage !== "blocked" &&
+    (!saveNotice || saveNotice.message !== ACCOUNT_SAVED_WORK_NEEDS_REPAIR)
+  )
+    localConcerns.push({
+      id: "health-invalid-concern",
+      label: "Changes kept on this device",
+      details: ACCOUNT_SAVED_WORK_NEEDS_REPAIR,
+      recoveryAction: "download",
+    });
   if (unlinkedNotice)
     localConcerns.push({
       id: "health-unlinked-concern",
@@ -522,7 +534,12 @@ function OpenHealthSheet({
                           : "Try saving again"}
                       </button>
                     ) : null}
-                    {concern.recoveryAction === "download" ? (
+                    {/* The copy includes all visible queued work. Offer it once. */}
+                    {concern.recoveryAction === "download" &&
+                    concern ===
+                      group.concerns.find(
+                        (item) => item.recoveryAction === "download",
+                      ) ? (
                       <>
                         <p
                           id="health-save-copy-details"
