@@ -518,6 +518,28 @@ describe("delivered account ids survive a closed tab (finding 3)", () => {
 });
 
 describe("a refused thought cannot block the work behind it (finding 5)", () => {
+  it("delivers the original once after reload when a 23514 rule is widened", async () => {
+    const tab = await openTab(USER_A);
+    await capture(tab, "same-key");
+    await tab.replayDurableWrites(
+      ops({ syncCapture: vi.fn().mockRejectedValue(await refusal("23514")) }),
+    );
+    expect((await byEntity(tab, "capture")).last_attempt_failure_kind).toBe(
+      "invalid-write",
+    );
+    const reopened = await openTab(USER_A);
+    const syncCapture = sentCapture();
+    await reopened.replayDurableWrites(ops({ syncCapture }));
+    await reopened.replayDurableWrites(ops({ syncCapture }));
+    expect(syncCapture).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        client_capture_id: "same-key",
+        raw_text: "Thought same-key",
+      }),
+    );
+    expect(await reopened.pendingWriteCount()).toBe(0);
+  });
+
   it("releases a later decision after reload without exposing the refused thought to another account", async () => {
     const tab = await openTab(USER_A);
     await capture(tab, "original");
@@ -529,9 +551,9 @@ describe("a refused thought cannot block the work behind it (finding 5)", () => 
     const owner = await openTab(USER_A);
     await accept(owner, { captureWriteId: "original" });
     const syncTaskDraftAccept = sentAccept();
-    const syncCapture = sentCapture();
+    const syncCapture = vi.fn().mockRejectedValue(await refusal("23514"));
     await owner.replayDurableWrites(ops({ syncTaskDraftAccept, syncCapture }));
-    expect(syncCapture).not.toHaveBeenCalled();
+    expect(syncCapture).toHaveBeenCalledTimes(1);
     expect(syncTaskDraftAccept).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ source_capture_item_id: null }),
     );
@@ -548,7 +570,9 @@ describe("a refused thought cannot block the work behind it (finding 5)", () => 
     async (code) => {
       const tab = await openTab();
       await capture(tab, "refused");
-      const { client_write_id: acceptWriteId } = await accept(tab);
+      const { client_write_id: acceptWriteId } = await accept(tab, {
+        captureWriteId: "refused",
+      });
       await focusMinutes(tab, { acceptWriteId });
       const syncTaskDraftAccept = sentAccept();
       const syncExecutionSession = sent();
@@ -571,10 +595,25 @@ describe("a refused thought cannot block the work behind it (finding 5)", () => 
       const saved = await byEntity(tab, "capture");
       expect(saved.last_attempt_failure_kind).toBe("invalid-write");
       const reopened = await openTab();
+      const disconnected = vi.fn(offline);
+      await reopened.replayDurableWrites(ops({ syncCapture: disconnected }));
+      expect(disconnected).toHaveBeenCalledTimes(1);
+      expect(await byEntity(reopened, "capture")).toMatchObject({
+        payload: saved.payload,
+        last_attempt_failure_kind: "invalid-write",
+      });
       const resend = sentCapture();
-      await reopened.replayDurableWrites(ops({ syncCapture: resend }));
-      expect(resend).not.toHaveBeenCalled();
-      expect(await byEntity(reopened, "capture")).toEqual(saved);
+      await reopened.replayDurableWrites(
+        ops({ syncCapture: resend, syncTaskDraftAccept, syncExecutionSession }),
+      );
+      expect(resend).toHaveBeenCalledTimes(1);
+      expect(syncTaskDraftAccept).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ source_capture_item_id: null }),
+      );
+      expect(syncExecutionSession).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ task_id: TASK }),
+      );
+      expect(await reopened.pendingWriteCount()).toBe(0);
     },
   );
 

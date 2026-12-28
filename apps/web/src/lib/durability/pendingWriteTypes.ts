@@ -111,11 +111,9 @@ export interface PendingWrite<
   last_attempt_failed_at?: string;
   /**
    * #967 typed failure category: the safe classification of the MOST
-   * RECENT failed attempt, from `getPersistenceFailureKind` — never a raw
-   * thrown object, code, message, id, or stack. Absent until a handler has
-   * thrown at least once; every later failed attempt overwrites this with
-   * ITS OWN kind (an `"unknown"` attempt replaces an earlier known one —
-   * this field describes the LATEST attempt, not the best one ever seen).
+   * RECENT failed attempt, except that an unknown failure preserves a prior
+   * invalid-write for recovery until a definitive result or payload change.
+   * Never a raw thrown object, code, message, id, or stack.
    * Any value that is not a recognized `PersistenceFailureKind` (absent,
    * legacy, or otherwise invalid) reads as `"unknown"` to every consumer.
    */

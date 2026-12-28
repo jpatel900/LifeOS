@@ -2674,9 +2674,9 @@ describe("#960 defects 1+2: a session arriving without a remount drains the jour
       const latest = await listPendingWrites();
       expect(latest).toHaveLength(1);
       expect(latest[0]?.payload).toEqual(original.payload);
-      // Retry sent only the temporary failure. The refused review stays local.
+      // A network error on retry cannot disprove the earlier refusal.
       expect(latest[0]?.last_attempt_failure_kind).toBe("invalid-write");
-      expect(mockSyncJournaledReviewEntry).toHaveBeenCalledTimes(1);
+      expect(mockSyncJournaledReviewEntry).toHaveBeenCalledTimes(4);
     });
 
     it("excludes unfailed rows from an invalid-write aggregate", async () => {
