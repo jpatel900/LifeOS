@@ -29,6 +29,6 @@
     "node": ">=22 <23"
   },
   "dependencies": {
-    "@playwright/test": "^1.60.0"
+    "@playwright/test": "^1.64.1"
   }
 }
