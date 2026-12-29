@@ -126,4 +126,3 @@ export default defineConfig({
         ],
       }),
 });
-// TEMPORARY: a change under apps/web makes CI run the browser suite.
