@@ -114,6 +114,7 @@ export function useMomentKeyboard(handlers: MomentKeyboardHandlers): void {
       if (
         matchesMomentKeyBinding(event, momentKeyBindingById("open-capture"))
       ) {
+        event.preventDefault();
         onCapture();
         return;
       }

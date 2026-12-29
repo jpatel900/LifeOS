@@ -443,12 +443,23 @@ test.describe("#737 C1 card 1 — session truth", () => {
     page,
   }) => {
     await openHome(page, { scheduled: true, blockless: false });
+    // Keep the elapsed time identical across navigation, even on a slow run.
+    // Then advance two real ticks on the same session.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 60_000));
 
     await page.getByTestId("first-move-start").click();
     await expect(page.getByTestId("current-block-hero")).toBeVisible();
     const startedClock = await page
       .getByTestId("current-block-hero-time")
       .innerText();
+    expect(startedClock).toBe("60:00");
+    const sessionId = () =>
+      page.evaluate(
+        (key) => JSON.parse(localStorage.getItem(key) ?? "null")?.session_id,
+        RUNNING_SESSION_KEY,
+      );
+    const startedId = await sessionId();
+    expect(startedId).toBeTruthy();
 
     // Nothing has been recorded yet: the user has not chosen anything.
     expect(await sessionWrites(page)).toHaveLength(0);
@@ -471,6 +482,11 @@ test.describe("#737 C1 card 1 — session truth", () => {
     expect(await page.getByTestId("current-block-hero-time").innerText()).toBe(
       startedClock,
     );
+    await page.clock.runFor(2_000);
+    await expect(page.getByTestId("current-block-hero-time")).toHaveText(
+      "59:58",
+    );
+    expect(await sessionId()).toBe(startedId);
     expect(await sessionWrites(page)).toHaveLength(0);
   });
 
@@ -592,13 +608,27 @@ test.describe("#737 C1 card 1 — session truth", () => {
       RUNNING_SESSION_KEY,
     );
     expect(persisted).toBeTruthy();
+    const sessionId = JSON.parse(persisted!).session_id;
+    expect(sessionId).toBeTruthy();
 
-    await page.reload({ waitUntil: "domcontentloaded" });
+    // The server can render the empty Flow shell at DOMContentLoaded.
+    // As on the first visit, load the client scripts before checking the
+    // session restored from browser storage.
+    await page.reload();
     await expect(page.getByTestId("today-moments")).toBeVisible();
 
     // The reload lands back on Flow (the moment preference is remembered), so
     // the session itself is what proves it survived...
     await expect(page.getByTestId("current-block-hero")).toBeVisible();
+    await expect(page.getByTestId("current-block-hero")).toContainText(
+      "Draft the quarterly filing",
+    );
+    expect(
+      await page.evaluate(
+        (key) => JSON.parse(localStorage.getItem(key) ?? "null")?.session_id,
+        RUNNING_SESSION_KEY,
+      ),
+    ).toBe(sessionId);
 
     // ...and stepping away still offers the way back.
     await page.getByTestId("moment-switcher-start").click();
@@ -723,7 +753,8 @@ for (const viewport of [
       await startSessionAndOpenEndForm(page);
       await page.getByTestId("end-session-note").fill("unsaved draft");
 
-      await page.reload({ waitUntil: "domcontentloaded" });
+      // The sheet can only reopen after the client reads the running clock.
+      await page.reload();
 
       await expect(page.getByTestId("today-moments")).toBeVisible();
       await expect(page.getByTestId("end-session-sheet")).toBeVisible();

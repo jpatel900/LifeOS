@@ -1,3 +1,4 @@
+import { createEmptyWorkflowState } from "../workflow/shared";
 import type { AccountIdAliasFamily, WorkflowState } from "../workflow/shared";
 import {
   areas as initialAreas,
@@ -153,6 +154,13 @@ export function bindSnapshotAccount(
   userId: string,
 ): WorkflowState {
   if (state.snapshotOwnership?.userId === userId) return state;
+  // The provider parks pending work under the outgoing account first.
+  // A genuine switch is not the initial sign-in of a device-only workflow.
+  if (state.snapshotOwnership?.userId) {
+    const next = resetSnapshotOwnership(state, createEmptyWorkflowState());
+    next.snapshotOwnership!.userId = userId;
+    return next;
+  }
   const metadata = copy(state);
   const previousUserId = metadata.userId;
   metadata.userId = userId;
@@ -414,6 +422,55 @@ function canonical(
   const collection = relations[field];
   return collection ? accountId(state, collection, value) : value;
 }
+// Keep local rows and the references they need, not unrelated account history.
+export function recoveryRows(state: WorkflowState): WorkflowState {
+  const required = new Set<string>();
+  const retain = (row: Row) => {
+    required.add(row.id);
+    for (const [field, value] of Object.entries(row))
+      if (
+        field.endsWith("_id") &&
+        field !== "user_id" &&
+        typeof value === "string"
+      )
+        required.add(value);
+  };
+  for (const collection of collections) {
+    const group = state.snapshotOwnership?.rows[collection] ?? {};
+    for (const row of rows(state, collection)) {
+      const owner = group[ownerId(state, collection, row.id)];
+      if (
+        !(collection in accountFields) ||
+        owner?.creation?.pending ||
+        owner?.creation?.deviceOnly ||
+        owner?.transfers?.length ||
+        Object.values(owner?.fields ?? {}).some(
+          (field) => field.pending || field.deviceOnly,
+        )
+      )
+        retain(row);
+    }
+  }
+  let size;
+  do {
+    size = required.size;
+    for (const collection of collections)
+      for (const row of rows(state, collection))
+        if (
+          required.has(row.id) ||
+          required.has(accountId(state, collection, row.id))
+        )
+          retain(row);
+  } while (size !== required.size);
+  const result = { ...state, reviewLog: [], wipRefusal: null };
+  for (const collection of collections)
+    (result as unknown as Record<SnapshotCollection, Row[]>)[collection] = rows(
+      state,
+      collection,
+    ).filter((row) => required.has(row.id));
+  return result;
+}
+
 /** Work still owed to the ACCOUNT. Device-only collections (drafts, projects)
  * and device-only fields are protected from reads but never owed. */
 export function hasSnapshotWork(state: WorkflowState): boolean {
@@ -671,9 +728,8 @@ export function reconcileSnapshotRead(
     stamp.acknowledgedAt = metadata.revision + 1;
     acknowledged = true;
   };
-  // A different account's rows: ownership of the previous account's rows no
-  // longer applies (review finding 6). Only never-delivered local creations,
-  // which belong to no account yet, keep their debt.
+  // Only the actual read rows can cross into a fresh account, never local
+  // rows preserved by a merge against the prior snapshot.
   const readUser =
     readUserId ??
     collectionsRead
@@ -683,19 +739,13 @@ export function reconcileSnapshotRead(
       .map((row) => row.user_id)
       .find((value): value is string => typeof value === "string");
   if (readUser && metadata.userId && metadata.userId !== readUser) {
-    for (const collection of Object.keys(
-      accountFields,
-    ) as SnapshotCollection[]) {
-      const group = metadata.rows[collection] ?? {};
-      for (const [id, owner] of Object.entries(group))
-        if (
-          !owner.creation?.pending ||
-          accountId(before, collection, id) !== id
-        )
-          delete group[id];
-      if (!Object.keys(group).length) delete metadata.rows[collection];
+    const clean = bindSnapshotAccount(before, readUser);
+    for (const collection of collectionsRead) {
+      const incoming = (readRows[collection] ?? []) as unknown as Row[];
+      (clean as unknown as Record<SnapshotCollection, Row[]>)[collection] =
+        incoming.filter((row) => row.user_id === readUser);
     }
-    delete metadata.prunedThrough;
+    return clean;
   }
   if (readUser) metadata.userId = readUser;
   for (const collection of collectionsRead) {
@@ -1004,10 +1054,12 @@ export function restoreSnapshotOwnership(state: WorkflowState): WorkflowState {
           if (stamp.pending) stamp.restored = true;
     return { ...state, snapshotOwnership: marked };
   }
-  // Rejected bookkeeping must not influence either access or inferred identity.
+  // Keep the owner fence independently of damaged delivery receipts.
   // The user rows and independently validated account aliases remain intact.
   const recovered = { ...state, snapshotOwnership: undefined };
   const metadata = fresh();
+  const owner = state.snapshotOwnership?.userId;
+  if (typeof owner === "string" && owner.trim()) metadata.userId = owner;
   metadata.revision = 1;
   for (const collection of collections) {
     for (const row of rows(recovered, collection)) {

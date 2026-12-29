@@ -53,7 +53,7 @@ const proposal = {
   rationale: "r",
 } as unknown as Phase2TimeBlockProposal;
 
-function sync(onReplay?: () => void) {
+function sync(onReplay?: () => void, paused = false) {
   let onPage = true;
   const wrong = () => ({
     current: new Map([
@@ -62,6 +62,8 @@ function sync(onReplay?: () => void) {
     ]),
   });
   const markLocalOnly = vi.fn();
+  const markPersistedLoadFailure = vi.fn();
+  const syncPersistedWorkflowRows = vi.fn().mockResolvedValue(undefined);
   const ops = createPersistenceSync({
     persistedAreasRef: { current: [{ id: AREA, name: "a" } as Area] },
     persistedCaptureIdByLocalIdRef: wrong(),
@@ -75,11 +77,18 @@ function sync(onReplay?: () => void) {
     recordAccountAlias: vi.fn(),
     markLocalOnly,
     markDeviceStorageBlocked: vi.fn(),
-    markPersistedLoadFailure: vi.fn(),
+    markPersistedLoadFailure,
+    captureDeliveryPaused: () => paused,
     replayJournaledWrites: vi.fn(async () => onReplay?.()),
-    syncPersistedWorkflowRows: vi.fn().mockResolvedValue(undefined),
+    syncPersistedWorkflowRows,
   });
-  return { ops, markLocalOnly, refresh: () => void (onPage = false) };
+  return {
+    ops,
+    markLocalOnly,
+    markPersistedLoadFailure,
+    syncPersistedWorkflowRows,
+    refresh: () => void (onPage = false),
+  };
 }
 type Ops = ReturnType<typeof sync>["ops"];
 
@@ -88,6 +97,7 @@ beforeEach(async () => {
   await clearReceipts();
   vi.clearAllMocks();
   calls.create.mockResolvedValue({ provider: "mock" });
+  calls.reject.mockResolvedValue({ provider: "supabase" });
   calls.task.mockResolvedValue({ status: "conflict" });
 });
 
@@ -174,4 +184,75 @@ it("drops the task it named when a refresh takes it off the page meanwhile", asy
   page.refresh();
   await dropped;
   expect(calls.review.mock.calls[0]?.slice(1)).toEqual([TASK, "dropped"]);
+});
+
+it.each(["edit", "reject"])(
+  "does not carry a known proposal's %s into the next session",
+  async (action) => {
+    const { getDeviceAccount, setDeviceAccount } =
+      await import("../durability/deviceAccount");
+    const original = getDeviceAccount();
+    try {
+      setDeviceAccount("owner-a");
+      const { ops, markLocalOnly } = sync();
+      const known = { ...proposal, id: PROPOSAL, user_id: "owner-a" };
+      const sending =
+        action === "edit"
+          ? ops.persistEditedLocalProposal(known)
+          : ops.persistRejectedLocalProposal(known);
+      setDeviceAccount("owner-b");
+      const result = await sending;
+      if (action === "reject") expect(result).toBe(false);
+      expect(calls.reject).not.toHaveBeenCalled();
+      expect(calls.edit).not.toHaveBeenCalled();
+      expect(await listPendingWrites()).toEqual([]);
+      expect(markLocalOnly).not.toHaveBeenCalled();
+    } finally {
+      setDeviceAccount(original);
+    }
+  },
+);
+
+it("confirms an account rejection only after it was sent", async () => {
+  calls.findProposal.mockResolvedValue(PROPOSAL);
+  const paused = sync(undefined, true);
+  await expect(paused.ops.persistRejectedLocalProposal(proposal)).resolves.toBe(
+    false,
+  );
+  expect(calls.findProposal).not.toHaveBeenCalled();
+  expect(calls.reject).not.toHaveBeenCalled();
+  const { ops } = sync();
+  await expect(ops.persistRejectedLocalProposal(proposal)).resolves.toBe(true);
+  expect(calls.reject).toHaveBeenCalledWith(expect.anything(), PROPOSAL);
+});
+
+it("allows a local dismissal while signed out", async () => {
+  const { ops } = sync(undefined, true);
+  await expect(
+    ops.persistRejectedLocalProposal({ ...proposal, id: "only-on-device" }),
+  ).resolves.toBe(true);
+  expect(calls.findProposal).not.toHaveBeenCalled();
+  expect(calls.reject).not.toHaveBeenCalled();
+});
+
+it("reports a failed refresh without undoing a saved rejection", async () => {
+  calls.findProposal.mockResolvedValue(PROPOSAL);
+  const page = sync();
+  const readError = new Error("offline");
+  page.syncPersistedWorkflowRows.mockRejectedValueOnce(readError);
+  await expect(page.ops.persistRejectedLocalProposal(proposal)).resolves.toBe(
+    true,
+  );
+  expect(calls.reject).toHaveBeenCalledOnce();
+  expect(page.markPersistedLoadFailure).toHaveBeenCalledWith(readError);
+});
+
+it("keeps an account proposal open when the key lookup fails", async () => {
+  calls.findProposal.mockRejectedValue(new Error("offline"));
+  const { ops, markLocalOnly } = sync();
+  await expect(ops.persistRejectedLocalProposal(proposal)).resolves.toBe(false);
+  expect(markLocalOnly).toHaveBeenCalledWith(
+    "Rejection not sent. Confirm your account and try again.",
+  );
+  expect(calls.reject).not.toHaveBeenCalled();
 });

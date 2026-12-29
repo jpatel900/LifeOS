@@ -62,7 +62,9 @@ test("capture stays raw, then the triage Sort action turns it into a draft", asy
   const capturesList = page.getByTestId("triage-sheet-captures");
   await expect(capturesList).toBeVisible({ timeout: 15_000 });
   await expect(capturesList).toContainText(CAPTURE_TEXT);
-  await expect(capturesList).toContainText("Saved as you wrote it");
+  await expect(capturesList).toContainText(
+    "Captured as you wrote it. Sort to make a task.",
+  );
 
   // No draft exists yet — sorting has not happened.
   await expect(page.getByTestId("triage-sheet-list")).toHaveCount(0);

@@ -215,7 +215,17 @@ describe("TodayMoments — SP-10 live timestamp refresh", () => {
     // the new 60s now-refresh timeout share one controllable clock), driving
     // the async parse-capture fetch resolution via vi.waitFor (timer-system
     // aware) rather than mixing in real-timer waitFor.
-    vi.useFakeTimers();
+    // Accepting a draft now waits for the device store, and fake-indexeddb
+    // needs a real `setImmediate`. Fake only the timers this test uses.
+    vi.useFakeTimers({
+      toFake: [
+        "Date",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+      ],
+    });
     vi.setSystemTime(new Date("2026-07-05T09:00:00.000Z"));
     const restoreFetch = stubParseCaptureFetch();
 

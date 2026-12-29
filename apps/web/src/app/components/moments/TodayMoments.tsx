@@ -9,6 +9,7 @@ import { useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import { Settings as SettingsIcon } from "lucide-react";
 import { useWorkflow } from "@/lib/WorkflowContext";
+import type { OfflineCaptureCopy } from "@/lib/workflowContext/types";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 import { workflowStateHasDemoSeed } from "@/lib/workflow";
 import { resolveRawCaptureAreaId } from "@/lib/workflow/capture";
@@ -118,7 +119,6 @@ import { writeMomentsPrefsCookieClient } from "@/lib/momentsPreferencesCookie";
  */
 
 const PREFERENCES_KEY = "lifeos.moments.preferences";
-const CAPTURE_DRAFT_KEY = "lifeos.moments.captureDraft";
 // FR-047 slice 2 (#686): the local day (YYYY-MM-DD) a purpose-gauge check-in
 // was last taken, so the optional Close offer doesn't re-appear after it was
 // answered that day. A decline never writes this — it stays re-offerable,
@@ -149,6 +149,8 @@ const TOAST_WITH_ACTION_DURATION_MS = 6000;
 
 /** SP-6: the toast slot's action — a real, focusable (never auto-focused) Undo button. */
 export type { ToastAction };
+
+const SAVING_CAPTURE = "Saving your capture. Keep this tab open.";
 
 interface ToastState {
   message: string;
@@ -197,24 +199,47 @@ function writeStoredPreferences(prefs: StoredPreferences): void {
 // ritual must never clear it. Mirrors the try/catch-guarded idiom used by
 // readStoredPreferences/writeStoredPreferences and the reentry suppression
 // helpers in useReEntryRitual.ts.
-function readStoredCaptureDraft(): string {
+function readStoredCaptureDraft(key: string | null): string | null {
+  if (!key) return "";
   try {
-    return window.sessionStorage.getItem(CAPTURE_DRAFT_KEY) ?? "";
+    return window.sessionStorage.getItem(key) ?? "";
   } catch {
-    return "";
+    return null;
   }
 }
 
-function writeStoredCaptureDraft(text: string): void {
+function writeStoredCaptureDraft(key: string | null, text: string): boolean {
+  if (!key) return false;
   try {
     if (text) {
-      window.sessionStorage.setItem(CAPTURE_DRAFT_KEY, text);
+      window.sessionStorage.setItem(key, text);
     } else {
-      window.sessionStorage.removeItem(CAPTURE_DRAFT_KEY);
+      window.sessionStorage.removeItem(key);
     }
+    return true;
   } catch {
-    // Blocked storage (private mode, quota, etc.) — draft just won't persist.
+    return false;
   }
+}
+
+// Each share can repeat the same title, selection and URL. Deduplicate
+// within a share only. Preserve the order of separate arrivals.
+function sharedText() {
+  if (typeof window === "undefined") return "";
+  const values = new URLSearchParams(window.location.search).getAll(
+    "shared_text",
+  );
+  return [...new Set(values.map((value) => value.trim()).filter(Boolean))].join(
+    "\n",
+  );
+}
+
+function replaceShareWithCapture() {
+  const params = new URLSearchParams(window.location.search);
+  params.delete("shared_text");
+  params.set("capture", "1");
+  const query = params.toString();
+  historyReplaceState(`${window.location.pathname}${query ? `?${query}` : ""}`);
 }
 
 function heuristicMoment(now: Date, hasCurrentBlock: boolean): MomentValue {
@@ -314,7 +339,19 @@ export function TodayMoments(props: TodayMomentsProps) {
   // `/welcome`'s own hook instance — the one that actually renders — ever
   // got a chance to see it, silently swallowing a rerun reached via a path
   // through `/`. See useOnboardingRitual.ts's own file-header comment.
+  // Explicit capture takes precedence for this visit only. Do not consume
+  // a pending setup request or send the shared text to the welcome page.
+  const [captureVisit] = useState(
+    () =>
+      !!sharedText() ||
+      props.deepLink?.overlay === "capture" ||
+      (typeof window !== "undefined" &&
+        parseOverlayParam(
+          new URLSearchParams(window.location.search).get("capture"),
+        )),
+  );
   const onboarding = useOnboardingRitual({
+    enabled: !captureVisit,
     state,
     consumeRerunOnActivate: false,
   });
@@ -342,16 +379,23 @@ export function TodayMoments(props: TodayMomentsProps) {
     props.initialMoment ??
     (hasStagedOnboardingOutcomeToast() ? "start" : undefined);
 
-  return <TodayMomentsContent {...props} initialMoment={initialMoment} />;
+  return (
+    <TodayMomentsContent
+      {...props}
+      captureVisit={captureVisit}
+      initialMoment={initialMoment}
+    />
+  );
 }
 
 function TodayMomentsContent({
   initialMoment,
   now: nowProp,
+  captureVisit,
   deepLink,
   cookieMoment,
   cookieAreaId,
-}: TodayMomentsProps) {
+}: TodayMomentsProps & { captureVisit: boolean }) {
   // SP-10: relative/aging labels (schedule "in Xm"/"Xm left" rows, waiting-on
   // day counts) and the mount-time-of-day moment heuristic all derive from
   // `now`. Left frozen at mount, `now` goes stale in a long-lived tab. When
@@ -405,6 +449,7 @@ function TodayMomentsContent({
 
   const {
     state,
+    captureDraftKey,
     selectedAreaId: contextSelectedAreaId,
     setSelectedAreaId,
     syncStatus,
@@ -595,7 +640,7 @@ function TodayMomentsContent({
   // `status` to "active" briefly painted ordinary Today content — see
   // useOnboardingRitual's own `pending` doc comment) — folding it in here
   // means that tick now hands off too, instead of flashing a stale greeting.
-  const onboarding = useOnboardingRitual({ state });
+  const onboarding = useOnboardingRitual({ state, enabled: !captureVisit });
   const onboardingActive = onboarding.active;
   const onboardingOwnsScreen = onboardingActive || onboarding.pending;
 
@@ -626,63 +671,89 @@ function TodayMomentsContent({
   // showing at all, as opposed to one of the two rituals standing in for it.
   // Now also excludes `onboarding.pending` (see the comment above) so the
   // hand-off tick renders nothing instead of a stale Today greeting.
-  // Bug hunt #4: the capture conclusion's `onResolved` closure is captured
-  // when the save starts, but the offline queue's verdict lands a moment
-  // later. Read the LATEST status when the toast is written.
+  // The conclusion and the device transaction can finish in either order.
+  // Neither a network change nor a different note's receipt settles this one.
   const syncStatusRef = useRef(syncStatus);
   syncStatusRef.current = syncStatus;
+  const draftOwner = useRef(captureDraftKey);
+  draftOwner.current = captureDraftKey;
+  const draftRevision = useRef(0);
+  const dismissReceipt = useRef<(() => void) | null>(null);
+  const [writingNotes, setWritingNotes] = useState<(string | null)[]>([]);
+  const savingCapture =
+    captureDraftKey && writingNotes.includes(captureDraftKey);
+  useEffect(
+    () => () => {
+      dismissReceipt.current = null;
+    },
+    [],
+  );
 
-  function announceCaptureSaved() {
-    // #556: the success toast only fires once the capture truly
-    // entered the pipeline — never ahead of that truth.
-    // #689: the toast names WHERE the thought went and offers the
-    // one-tap path there. Every capture is visible in the triage
-    // sheet as an unsorted-capture row, except the offline queue: a
-    // capture saved while offline stays on the device until reconnect
-    // (FR-027), so the message says that instead of promising a
-    // triage row that isn't there yet.
-    // #703: capture is now a single raw-save path (the parse moved to
-    // triage's Sort action), so there is no longer a "parsed" outcome
-    // to branch on here — the offline case is simply "offline".
-    const offline =
-      typeof navigator !== "undefined" && navigator.onLine === false;
-    // #737 C1 S5 — WAS " Saved on this device — sign in to keep it
-    // everywhere.", and that was false. A signed-out capture made while
-    // ONLINE never reaches a device store: `submitCaptureText` only
-    // routes to the durable queue when `navigator.onLine === false`, so
-    // this one is staged in the reducer and mirrored to per-TAB
-    // sessionStorage. It survives a reload and dies with the tab.
-    //
-    // The words now say the narrower true thing. Widening them back is
-    // earned by making the capture durable (Target Card 3), not by
-    // rephrasing — see the AGENT-TODO on this slice's PR.
-    const signedOutNote = syncStatus.signedOut
-      ? " Sign in to keep it — until then it's only in this tab."
-      : "";
-    if (offline && syncStatusRef.current.storage === "blocked") {
-      // The device queue refused the thought, so it was kept in this
-      // tab's triage pile instead (bug hunt #4).
-      showToast(
-        "Captured, but this browser won't keep it on this device. It's only in this tab for now — keep the tab open until you're back online.",
-        {
-          label: "Open triage",
-          run: () => openSheet("triage"),
-        },
-      );
-    } else if (offline) {
-      showToast(
-        "Captured — saved on this device. It joins your triage pile when you're back online.",
-      );
-    } else {
-      showToast(`Captured — it's in your triage pile.${signedOutNote}`, {
-        label: "Open triage",
-        run: () => openSheet("triage"),
-      });
+  function submitNote(text: string, returnHook: string | null) {
+    const revision = draftRevision.current;
+    const write = submitCaptureText(text, captureAreaId, returnHook);
+    let result: OfflineCaptureCopy | "triage" | undefined = write
+      ? undefined
+      : "triage";
+    let dismissed = false;
+    const dismiss = () => {
+      dismissed = true;
+      if (
+        !result ||
+        dismissReceipt.current !== dismiss ||
+        draftOwner.current !== captureDraftKey
+      )
+        return;
+      dismissReceipt.current = null;
+      const unchanged = draftRevision.current === revision;
+      if (result === "unavailable") {
+        if (unchanged) setNote({ ...draft, key: captureDraftKey });
+        showToast(
+          "Couldn’t keep this capture. Reopen Capture and copy your text.",
+        );
+        return;
+      }
+      // Even retyping the same text creates a new draft. Never erase it.
+      if (unchanged) setCaptureDraft("");
+      const action = { label: "Open triage", run: () => openSheet("triage") };
+      if (result === "device") {
+        showToast("Captured — saved on this device.");
+      } else if (result === "tab") {
+        showToast(
+          "Captured — it’s only in this tab. Keep this tab open and copy your text.",
+          action,
+        );
+      } else {
+        const signedOutNote = syncStatusRef.current.signedOut
+          ? " Sign in to keep it — until then it's only in this tab."
+          : "";
+        showToast(
+          `Captured — it's in your triage pile.${signedOutNote}`,
+          action,
+        );
+      }
+    };
+    dismissReceipt.current = dismiss;
+    // A share during the conclusion starts a fresh thought. The sent
+    // draft and its return line stay in session storage until confirmed.
+    setNote({
+      key: captureDraftKey,
+      text: "",
+      context: "",
+      blocked: false,
+      unreadable,
+    });
+    if (write) {
+      setWritingNotes((keys) => [...keys, captureDraftKey]);
+      const settle = (copy: OfflineCaptureCopy) => {
+        result = copy;
+        setWritingNotes((keys) =>
+          keys.filter((_, index) => index !== keys.indexOf(captureDraftKey)),
+        );
+        if (dismissed) dismiss();
+      };
+      void write.completion.then(settle, () => settle("unavailable"));
     }
-    // Clear the draft only after a successful save — Esc/close must
-    // preserve it, so this write happens nowhere else.
-    setCaptureDraft("");
-    writeStoredCaptureDraft("");
   }
 
   const showingMastheadAndMoments =
@@ -1069,8 +1140,45 @@ function TodayMomentsContent({
     closeOverlay: closeCapture,
     adoptOverlayFromUrl: adoptCaptureFromUrl,
   } = useOverlayUrlState("capture", resolvedInitialCaptureOpen);
-  const [captureDraft, setCaptureDraft] = useState<string>(() =>
-    readStoredCaptureDraft(),
+  const [note, setNote] = useState<{
+    key: string | null;
+    text: string;
+    context: string;
+    blocked: boolean;
+    unreadable: boolean;
+  } | null>(null);
+  const contextKey = captureDraftKey && captureDraftKey + ".return";
+  const draft = useMemo(() => {
+    if (note && note.key === captureDraftKey) return note;
+    const text = readStoredCaptureDraft(captureDraftKey);
+    const context = readStoredCaptureDraft(contextKey);
+    const unreadable = text === null || context === null;
+    return {
+      text: text ?? "",
+      context: context ?? "",
+      blocked: unreadable,
+      unreadable,
+    };
+  }, [note, captureDraftKey, contextKey]);
+  const { unreadable } = draft;
+  const setCaptureDraft = useCallback(
+    (text: string, context = "") => {
+      if (!captureDraftKey) return;
+      draftRevision.current++;
+      // A denied read can hide another draft. Leave it untouched.
+      const textStored =
+        !unreadable && writeStoredCaptureDraft(captureDraftKey, text);
+      const contextStored =
+        !unreadable && writeStoredCaptureDraft(contextKey, context);
+      setNote({
+        key: captureDraftKey,
+        text,
+        context,
+        unreadable,
+        blocked: !textStored || !contextStored,
+      });
+    },
+    [captureDraftKey, contextKey, unreadable],
   );
   const [captureAreaChoice, setCaptureAreaChoice] = useState<
     string | null | undefined
@@ -1241,9 +1349,14 @@ function TodayMomentsContent({
     if (onboardingActive || onboarding.pending) return;
     if (typeof window === "undefined") return;
 
-    const target = isRemount
-      ? deepLinkTargetFromSearch(new URLSearchParams(window.location.search))
-      : deepLink;
+    // A cached home shell has no server props for the offline capture URL.
+    const params = new URLSearchParams(window.location.search);
+    const target: DeepLinkTarget = isRemount
+      ? deepLinkTargetFromSearch(params)
+      : (deepLink ??
+        (parseOverlayParam(params.get("capture"))
+          ? ({ overlay: "capture" } as const)
+          : null));
     if (!target) return;
 
     deepLinkAppliedRef.current = true;
@@ -1278,46 +1391,51 @@ function TodayMomentsContent({
   // point. `adoptCaptureFromUrl` (not `openCapture`) matches: the URL is
   // being set directly here, so there is nothing for the overlay hook's own
   // push to do.
-  const sharedTextAppliedRef = useRef(false);
+  // The URL can be normalized before the tab finishes checking its owner.
+  const [incomingShare, setIncomingShare] = useState(sharedText);
   useEffect(() => {
-    if (sharedTextAppliedRef.current) return;
-    if (ritualActive || ritual.pending) return;
-    if (onboardingActive || onboarding.pending) return;
-    if (typeof window === "undefined") return;
-
-    const params = new URLSearchParams(window.location.search);
-    // Bug hunt #13: the manifest maps the shared title, text AND url all to
-    // `shared_text`, so an Android share arrives as several values (usually
-    // the page title and its link). Keep every distinct one, in order.
-    const sharedParts: string[] = [];
-    for (const value of params.getAll("shared_text")) {
-      const trimmed = value.trim();
-      if (trimmed && !sharedParts.includes(trimmed)) sharedParts.push(trimmed);
+    // History can deliver another link without remounting Today. Take a
+    // copy during the event, before a second arrival replaces the URL.
+    function receive() {
+      const part = sharedText();
+      if (!part) return;
+      setIncomingShare((earlier) => (earlier ? earlier + "\n\n" + part : part));
+      // Two pushes can happen before React commits. Consume each history
+      // entry so Back cannot append the first one a second time.
+      if (captureDraftKey) replaceShareWithCapture();
     }
-    if (sharedParts.length === 0) return;
-    const shared = sharedParts.join("\n");
+    window.addEventListener("popstate", receive);
+    return () => window.removeEventListener("popstate", receive);
+  }, [captureDraftKey]);
+  useEffect(() => {
+    if (!incomingShare || !captureDraftKey) return;
+    if (
+      ritualActive ||
+      ritual.pending ||
+      onboardingActive ||
+      onboarding.pending
+    )
+      return;
 
-    sharedTextAppliedRef.current = true;
-    // An unsaved draft is kept: the shared text is added after it, never
-    // written over it.
-    const existingDraft = readStoredCaptureDraft().trim();
-    const nextDraft = existingDraft ? `${existingDraft}\n\n${shared}` : shared;
-    setCaptureDraft(nextDraft);
-    writeStoredCaptureDraft(nextDraft);
+    // The latest local edit can be newer than storage if a write failed.
+    const next = draft.text
+      ? draft.text + "\n\n" + incomingShare
+      : incomingShare;
+    setCaptureDraft(next, draft.context);
+    setIncomingShare("");
     adoptCaptureFromUrl(true);
 
-    params.delete("shared_text");
-    params.set("capture", "1");
-    const query = params.toString();
-    historyReplaceState(
-      `${window.location.pathname}${query ? `?${query}` : ""}`,
-    );
+    replaceShareWithCapture();
   }, [
     ritualActive,
     ritual.pending,
     onboardingActive,
     onboarding.pending,
     adoptCaptureFromUrl,
+    captureDraftKey,
+    incomingShare,
+    draft,
+    setCaptureDraft,
   ]);
 
   // C2-S7 (#687 finding 3, URL hygiene): an invalid `?sheet=`, `?capture=`
@@ -1370,7 +1488,15 @@ function TodayMomentsContent({
     // key (e.g. `?MOMENT=flow` alongside the `moment` this app actually
     // reads) — the sibling lane built this as a pure function without a live
     // wiring site in its own manifest (TodayMoments.tsx is this lane's).
-    if (dropUnknownParams(params)) changed = true;
+    // An owner check can remount the sheet before it consumes a share.
+    // Keep the title and link together across that remount. The share
+    // effect removes both when it has a destination for the text.
+    const waitingShare = params.getAll("shared_text");
+    if (waitingShare.some((part) => part.trim())) {
+      params.delete("shared_text");
+      if (dropUnknownParams(params)) changed = true;
+      for (const part of waitingShare) params.append("shared_text", part);
+    } else if (dropUnknownParams(params)) changed = true;
 
     const sheetParam = params.get("sheet");
     const sheetValid = sheetParam !== null && isSheetValue(sheetParam);
@@ -1476,7 +1602,7 @@ function TodayMomentsContent({
   // completes on `/welcome` and hands off to Today via `router.replace("/")`
   // — a plain navigation carries no message. `/welcome`'s page.tsx stashes
   // the outcome in a one-shot sessionStorage record (mirrors the existing
-  // `CAPTURE_DRAFT_KEY` idiom above) right before that replace; this reads
+  // Capture draft storage above) right before that replace; this reads
   // and clears it exactly once, on mount, so a reload of Today afterward
   // never repeats a toast for a hand-off that already happened.
   const onboardingOutcomeConsumedRef = useRef(false);
@@ -1495,6 +1621,7 @@ function TodayMomentsContent({
   // to `useFlowFocusSession` (see its doc comment for the full contract).
   const {
     session,
+    sessionHydrated,
     progressionNodes,
     focusedTask,
     taskMapDraftForSection,
@@ -1546,9 +1673,8 @@ function TodayMomentsContent({
   // Name the work, never a generic label — arriving at "Focus time is still
   // running · Untitled" tells the user nothing about whether to go back.
   const runningSessionTitle = useMemo(() => {
-    const task = session.activeTaskId
-      ? state.tasks.find((item) => item.id === session.activeTaskId)
-      : null;
+    if (session.activeTaskId === null) return "Your focus session";
+    const task = state.tasks.find((item) => item.id === session.activeTaskId);
     return task?.title ?? flowVM.currentBlock?.title ?? "Your focus session";
   }, [session.activeTaskId, state.tasks, flowVM.currentBlock]);
 
@@ -1739,7 +1865,7 @@ function TodayMomentsContent({
       return;
     }
     if (moment === "flow") {
-      if (session.activeTaskId !== null || session.total > 0) {
+      if (hasActiveSession) {
         finishFocus();
       }
       return;
@@ -1749,8 +1875,7 @@ function TodayMomentsContent({
     moment,
     startVM.firstMove,
     handleStartMove,
-    session.activeTaskId,
-    session.total,
+    hasActiveSession,
     finishFocus,
     handleCloseDay,
   ]);
@@ -1889,6 +2014,7 @@ function TodayMomentsContent({
       if (
         matchesMomentKeyBinding(event, momentKeyBindingById("open-capture"))
       ) {
+        event.preventDefault();
         openCapture();
       }
     }
@@ -1991,12 +2117,14 @@ function TodayMomentsContent({
         closesPalette: false,
       });
     }
-    if (session.activeTaskId !== null || session.total > 0) {
-      actions.push({
-        id: "focus-done",
-        label: "Done — log it",
-        hint: momentKeyLabel("primary-action"),
-      });
+    if (hasActiveSession) {
+      if (session.activeTaskId !== null) {
+        actions.push({
+          id: "focus-done",
+          label: "Done — log it",
+          hint: momentKeyLabel("primary-action"),
+        });
+      }
       actions.push({
         id: "focus-pause",
         label: session.running ? "Pause focus" : "Resume focus",
@@ -2026,7 +2154,7 @@ function TodayMomentsContent({
     closeVM.dayClose,
     startVM.firstMove,
     session.activeTaskId,
-    session.total,
+    hasActiveSession,
     session.running,
     timeDisplay,
     syncStatus.signedOut,
@@ -2385,6 +2513,7 @@ function TodayMomentsContent({
               <FlowMoment
                 vm={flowVM}
                 session={session}
+                checkingSession={!sessionHydrated}
                 timeDisplay={timeDisplay}
                 onDone={finishFocus}
                 onPause={pauseFocus}
@@ -2514,11 +2643,15 @@ function TodayMomentsContent({
           <TriageSheet
             open={activeSheet === "triage" && showingMastheadAndMoments}
             selectedAreaId={selectedAreaId}
+            onCapture={() => openCapture()}
             onClose={() => closeSheet()}
           />
 
+          {/* A deep-linked Plan needs the browser's local hour to label and
+            enable its slots. The server can be on a different day. */}
           <PlanSheet
             open={activeSheet === "plan" && showingMastheadAndMoments}
+            clockReady={!!nowProp || accentThemeMounted}
             onClose={() => closeSheet()}
             selectedAreaId={selectedAreaId}
             blocks={startVM.blocks}
@@ -2594,28 +2727,24 @@ function TodayMomentsContent({
           the full mechanism and the product decision (genuine composition,
           not mutual exclusion). */}
         <CaptureOverlay
+          key={captureDraftKey}
           open={captureOpen && showingMastheadAndMoments}
+          waitingForDraft={!captureDraftKey || !!incomingShare}
           areas={captureAreas}
           selectedAreaId={captureAreaId}
           onAreaChange={setCaptureAreaChoice}
-          initialText={captureDraft}
-          onDraftChange={(text) => {
-            setCaptureDraft(text);
-            writeStoredCaptureDraft(text);
-          }}
-          onSave={(text, returnHook) =>
-            submitCaptureText(text, captureAreaId, returnHook)
-          }
+          initialText={draft.text}
+          initialContext={draft.context}
+          draftBlocked={draft.blocked}
+          onDraftChange={(text) => setCaptureDraft(text, draft.context)}
+          onContextChange={(context) => setCaptureDraft(draft.text, context)}
+          savingMessage={savingCapture ? SAVING_CAPTURE : undefined}
+          onSave={submitNote}
           onResolved={() => {
-            announceCaptureSaved();
+            dismissReceipt.current?.();
             closeCapture();
           }}
-          onSavedThenDismissed={() => {
-            // Bug hunt #7: Back closed the overlay mid-conclusion. The
-            // thought is saved, so confirm it and clear the draft; the
-            // overlay is already closed.
-            announceCaptureSaved();
-          }}
+          onSavedThenDismissed={() => dismissReceipt.current?.()}
           onClose={() => closeCapture()}
         />
 
@@ -2627,7 +2756,11 @@ function TodayMomentsContent({
           className="pointer-events-none fixed inset-x-4 bottom-32 z-50 flex justify-center min-[384px]:bottom-20"
           data-testid="today-moments-toast"
         >
-          {toast ? (
+          {savingCapture && !captureOpen ? (
+            <p className="rounded-full border bg-card px-4 py-2 text-sm shadow-lg">
+              {SAVING_CAPTURE}
+            </p>
+          ) : toast ? (
             <div
               className={
                 "flex max-w-xl items-center gap-3 rounded-full border border-border bg-card px-4 py-2 text-sm shadow-lg motion-reduce:transition-none motion-reduce:duration-0" +

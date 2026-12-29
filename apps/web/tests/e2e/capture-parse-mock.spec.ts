@@ -79,8 +79,11 @@ test("cockpit capture saves raw, then triage Sort round-trips through /api/parse
   ).toBeVisible({ timeout: 30_000 });
   await expect(page.getByRole("button", { name: "Do today" })).toBeVisible();
 
-  // The UI states plainly that the mock parser produced these drafts.
-  await expect(page.getByTestId("capture-parse-notice")).toContainText(
-    /mock parser/i,
+  // The response identifies the mock parser above. The notice explains
+  // the same fallback in the words used on the sorting controls.
+  const notice = page.getByTestId("capture-parse-notice");
+  await expect(notice).toHaveText(
+    "AI sorting is turned off, so LifeOS used basic sorting.",
   );
+  await expect(notice).not.toContainText(/mock parser/i);
 });

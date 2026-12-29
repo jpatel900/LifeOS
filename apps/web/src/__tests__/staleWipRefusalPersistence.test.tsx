@@ -195,3 +195,53 @@ describe("bug hunt #2: an old 'today is full' refusal does not block later saves
     );
   });
 });
+
+it("keeps the selected task and the waiting edit when a second tab starts a clock", async () => {
+  let state = workflowSeed();
+  for (const text of [
+    "Prepare notes",
+    "Sort samples",
+    "Read the outline",
+    "Check the labels",
+  ]) {
+    state = acceptLatestDraft(captureWorkflow(state, text));
+  }
+  const holder = state.wipRefusal!.slot_holders[0]!;
+  const waiting = state.wipRefusal!.refused_task_id;
+  window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  const result = vi.fn();
+  function SwapBridge() {
+    const { state, swapWipSlot } = useWorkflow();
+    return (
+      <button type="button" onClick={() => result(swapWipSlot(holder.task_id))}>
+        {state.tasks.find((t) => t.id === holder.task_id)?.status}{" "}
+        {state.taskDrafts.find((d) => d.id === waiting)?.status}
+      </button>
+    );
+  }
+  render(
+    <WorkflowProvider>
+      <SwapBridge />
+    </WorkflowProvider>,
+  );
+  const button = await screen.findByRole("button", { name: "active pending" });
+  const clock = {
+    task_id: holder.task_id,
+    total: 900,
+    remaining: 600,
+    running: true,
+    saved_at_ms: Date.now(),
+    started_at_ms: Date.now() - 300000,
+  };
+  window.localStorage.setItem("lifeos.running-session", JSON.stringify(clock));
+  try {
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(button).toHaveTextContent("active pending");
+    expect(result).toHaveBeenCalledWith("clock-busy");
+    expect(mockApplyTaskReviewTransition).not.toHaveBeenCalled();
+  } finally {
+    window.localStorage.removeItem("lifeos.running-session");
+  }
+});

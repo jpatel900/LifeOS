@@ -327,7 +327,7 @@ describe("#853 guard: a tap right after a sync's commit acts on what is on scree
         inWindow,
       );
 
-      expect(toasts).toContain("Block drafted");
+      await waitFor(() => expect(toasts).toContain("Block drafted"));
       await waitFor(() =>
         expect(
           screen

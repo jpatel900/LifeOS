@@ -124,6 +124,7 @@ export interface PersistenceSyncDeps {
   markPersistedLoadFailure: (error: unknown) => void;
   /** #737-A slice 2: drain the win/review journal to the account. */
   replayJournaledWrites: () => Promise<unknown>;
+  captureDeliveryPaused?: () => boolean;
   syncPersistedWorkflowRows: (
     client: MinimalSupabaseClient | null,
   ) => Promise<void>;
@@ -261,12 +262,17 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
   const askAccountProposalId = (
     client: MinimalSupabaseClient,
     { id, task_id }: Phase2TimeBlockProposal,
+    session: ReturnType<typeof guardDeviceAccount>,
   ) =>
     askAccount(
       accountProposalId(id, task_id),
       proposalAcceptKey(id, task_id),
       (key) => findJournaledProposalIdByAccept(client, key),
-    );
+    ).catch((error) => {
+      // The caller checks the initiating session before using even a known id.
+      if (session.isCurrent()) throw error;
+      return null;
+    });
 
   /**
    * #960 defect 3: the raw capture reaches the DEVICE journal before the
@@ -338,7 +344,10 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
       // durable one. A failed account call still reaches the caller's
       // `markPersistedSaveFailure`, without losing the separate fact that
       // the device refused to keep a recovery copy.
-      if (!localCapture.area_id || persistedAreaId) {
+      if (
+        (!localCapture.area_id || persistedAreaId) &&
+        !deps.captureDeliveryPaused?.()
+      ) {
         let result;
         try {
           result = await createCaptureItem(client, {
@@ -372,6 +381,11 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
       return;
     }
 
+    // Keep the journal row intact until a verified account read.
+    if (deps.captureDeliveryPaused?.()) {
+      markLocalOnly(savedOnThisDeviceBanner("Your capture"));
+      return;
+    }
     try {
       await replayJournaledWrites();
     } catch {
@@ -627,11 +641,18 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
       );
     }
 
+    // Resolving the task may have yielded to an account pass. This version
+    // has no durable proposal creation to replay if that pass paused sends.
+    if (client && deps.captureDeliveryPaused?.()) {
+      markLocalOnly(
+        "New proposal not sent. Confirm your account and try again.",
+      );
+      return "paused" as const;
+    }
     if (!client || !persistedTaskId) {
       markLocalOnly(savedOnThisDeviceBanner("Your new proposal"));
       return;
     }
-
     const proposalResult = await createTimeBlockProposal(client, {
       task_id: persistedTaskId,
       proposed_start: localProposal.proposed_start,
@@ -654,9 +675,11 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
   async function persistEditedLocalProposal(
     localProposal: Phase2TimeBlockProposal,
   ) {
+    const session = guardDeviceAccount();
     const client = createSupabaseBrowserClient();
     const persistedProposalId =
-      client && (await askAccountProposalId(client, localProposal));
+      client && (await askAccountProposalId(client, localProposal, session));
+    if (!session.isCurrent()) return;
 
     if (!client || !persistedProposalId) {
       markLocalOnly(savedOnThisDeviceBanner("Your proposal edit"));
@@ -676,23 +699,34 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
         proposedEnd: localProposal.proposed_end,
       });
     } catch {
+      if (!session.isCurrent()) return;
       // The device cannot hold it: send directly, as before.
       markDeviceStorageBlocked({ preservePendingLocalChanges: true });
+      if (deps.captureDeliveryPaused?.()) {
+        markLocalOnly(
+          "Proposal edit not saved. Confirm your account and try again.",
+        );
+        return;
+      }
       await editTimeBlockProposal(client, persistedProposalId, {
         proposed_start: localProposal.proposed_start,
         proposed_end: localProposal.proposed_end,
       });
-      await syncPersistedWorkflowRows(client);
+      if (session.isCurrent()) await syncPersistedWorkflowRows(client);
       return;
     }
 
+    if (!session.isCurrent()) return;
     try {
       await replayJournaledWrites();
     } catch {
       // Best-effort: the edit stays journalled and the next replay retries.
     }
 
-    if (await hasPendingWrite(journalled.client_write_id)) {
+    if (!session.isCurrent()) return;
+    const pending = await hasPendingWrite(journalled.client_write_id);
+    if (!session.isCurrent()) return;
+    if (pending) {
       markLocalOnly(savedOnThisDeviceAndSendingBanner("Your proposal edit"));
       return;
     }
@@ -702,18 +736,35 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
 
   async function persistRejectedLocalProposal(
     localProposal: Phase2TimeBlockProposal,
-  ) {
-    const client = createSupabaseBrowserClient();
-    const persistedProposalId =
-      client && (await askAccountProposalId(client, localProposal));
-
-    if (!client || !persistedProposalId) {
+  ): Promise<boolean> {
+    const session = guardDeviceAccount();
+    // A genuinely local proposal can be dismissed even while signed out.
+    // A failed account lookup, however, must never count as a dismissal.
+    const { id, task_id } = localProposal;
+    if (!proposalAcceptKey(id, task_id) && !accountProposalId(id, task_id)) {
       markLocalOnly(savedOnThisDeviceBanner("Your rejected proposal"));
-      return;
+      return true;
     }
 
-    await rejectTimeBlockProposal(client, persistedProposalId);
-    await syncPersistedWorkflowRows(client);
+    const client = deps.captureDeliveryPaused?.()
+      ? null
+      : createSupabaseBrowserClient();
+    const persistedProposalId =
+      client && (await askAccountProposalId(client, localProposal, session));
+    if (!session.isCurrent()) return false;
+    if (!client || !persistedProposalId || deps.captureDeliveryPaused?.()) {
+      markLocalOnly("Rejection not sent. Confirm your account and try again.");
+      return false;
+    }
+    const result = await rejectTimeBlockProposal(client, persistedProposalId);
+    if (!session.isCurrent() || result.provider !== "supabase") return false;
+    // A failed refresh must not undo a rejection the account already saved.
+    try {
+      await syncPersistedWorkflowRows(client);
+    } catch (error) {
+      if (session.isCurrent()) markPersistedLoadFailure(error);
+    }
+    return session.isCurrent();
   }
 
   /**
@@ -925,6 +976,10 @@ export function createPersistenceSync(deps: PersistenceSyncDeps) {
       accountTaskId: string,
     ): Promise<TaskReviewPersistenceResult> => {
       try {
+        if (deps.captureDeliveryPaused?.())
+          throw new Error(
+            "Change not sent. Confirm your account and try again.",
+          );
         await applyTaskReviewTransition(client, accountTaskId, targetStatus);
       } catch (error) {
         if (!options?.settle) throw error;

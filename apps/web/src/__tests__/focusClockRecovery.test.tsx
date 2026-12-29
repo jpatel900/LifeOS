@@ -15,6 +15,10 @@ import { journalTaskDraftAcceptWrite } from "@/lib/durability/durableWrites";
 import { setDeviceAccount } from "@/lib/durability/deviceAccount";
 import { moveClockToAccountTask } from "@/lib/execute/clockTask";
 import { STORAGE_KEY } from "@/lib/workflowContext/reducerCore";
+import {
+  bindSnapshotAccount,
+  trackSnapshotChanges,
+} from "@/lib/workflowContext/snapshotOwnership";
 import { captureWorkflow, workflowSeed } from "./helpers/workflowReachability";
 import {
   RUNNING_SESSION_KEY,
@@ -480,11 +484,16 @@ it("remembers which account started a clock", async () => {
  * not told: its own memory still has only the device number.
  */
 async function acceptHereDeliverElsewhere() {
-  window.sessionStorage.setItem(
-    STORAGE_KEY,
-    JSON.stringify(captureWorkflow(workflowSeed(), "Prepare the agenda")),
+  // Model an actual offline capture. An empty account read legitimately
+  // retires untracked demo rows before Flow can accept their draft.
+  const seed = bindSnapshotAccount(workflowSeed(), USER_A);
+  const captured = trackSnapshotChanges(
+    seed,
+    captureWorkflow(seed, "Prepare the agenda"),
   );
+  window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(captured));
   const view = await openFlowAfterRead();
+  expect(workflow.state.taskDrafts[0]?.id).toBe(captured.taskDrafts[0]!.id);
   let taskId: string | null = null;
   await act(async () => {
     taskId = workflow.acceptTaskDraft(workflow.state.taskDrafts[0]!.id);
@@ -606,4 +615,63 @@ it("follows a named clock only to the task of its own decision", async () => {
     activeTaskId: TASK,
     ownerUserId: USER_A,
   });
+});
+
+it("never attaches a restored taskless clock to today's suggested task", async () => {
+  writeRunningSession({
+    sessionId: CLOCK,
+    activeTaskId: null,
+    running: true,
+    total: 1500,
+    remaining: 1300,
+    startedAtMs: Date.now(),
+  });
+  const before = startVM.firstMove;
+  const url = window.location.href;
+  try {
+    window.history.replaceState(null, "", "/?moment=flow&end=1");
+    Object.assign(startVM, { firstMove: { taskId: LOCAL_TASK } });
+    render(page(true));
+    await waitFor(() => expect(flow.session.total).toBe(1500));
+    expect(flow.endSessionOpen).toBe(false);
+    expect(new URLSearchParams(window.location.search).has("end")).toBe(false);
+    expect(flow.railTaskId).toBeNull();
+    expect(flow.focusedTask).toBeNull();
+    expect(flow.hasActiveSession).toBe(true);
+    act(() => flow.finishFocus());
+    expect(flow.endSessionOpen).toBe(false);
+    expect(savedClock()?.sessionId).toBe(CLOCK);
+    act(() => flow.finishFocus("stop-taskless"));
+    expect(flow.hasActiveSession).toBe(false);
+    expect(savedClock()).toBeNull();
+    expect(mocks.syncSession).not.toHaveBeenCalled();
+  } finally {
+    Object.assign(startVM, { firstMove: before });
+    window.history.replaceState(null, "", url);
+  }
+});
+
+it("keeps a held timer out of Return and the end link during an upgrade", async () => {
+  const url = window.location.href;
+  try {
+    window.history.replaceState(null, "", "/?moment=flow&end=1");
+    clock(TASK, { ownerUserId: USER_A });
+    mocks.user = USER_B;
+    mocks.tasks = [accountTask(USER_B)];
+    render(page(true));
+    await settle();
+    await waitFor(() => expect(flow.session.sessionId).toBe(CLOCK));
+    expect(flow.hasActiveSession).toBe(false);
+    expect(flow.endSessionOpen).toBe(false);
+    expect(new URLSearchParams(window.location.search).has("end")).toBe(false);
+    act(() => flow.finishFocus());
+    expect(flow.endSessionOpen).toBe(false);
+    await act(async () => {
+      await flow.handleEndSessionSave("partial", 25, null);
+    });
+    expect(savedClock()?.ownerUserId).toBe(USER_A);
+    expect(mocks.syncSession).not.toHaveBeenCalled();
+  } finally {
+    window.history.replaceState(null, "", url);
+  }
 });

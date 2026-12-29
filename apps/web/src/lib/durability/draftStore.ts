@@ -70,12 +70,34 @@
  */
 
 import type { Phase2TaskDraft } from "@lifeos/schemas";
+import { getDeviceAccount, guardDeviceAccount } from "./deviceAccount";
+import { listReceipts } from "./deliveryReceipts";
+import { preferStoredDraft } from "./draftRevision";
 
 /**
  * A draft with the key under which its thought was queued. A tab that restores
  * the draft may not hold the thought, and its number alone proves nothing.
  */
 export type DeviceTaskDraft = Phase2TaskDraft & { capture_write_id?: string };
+
+/** Compare only the shared identity and editable fields, not linkage metadata. */
+export function samePendingDraft(
+  saved: Phase2TaskDraft,
+  draft: Phase2TaskDraft,
+) {
+  return (
+    saved.status === "pending" &&
+    draft.status === "pending" &&
+    saved.id === draft.id &&
+    saved.user_id === draft.user_id &&
+    saved.capture_item_id === draft.capture_item_id &&
+    saved.created_at === draft.created_at &&
+    saved.title === draft.title &&
+    saved.first_tiny_step === draft.first_tiny_step &&
+    saved.area_id === draft.area_id &&
+    saved.description === draft.description
+  );
+}
 
 /** The drafts as the device keeps them, each naming its thought if known. */
 export function withCaptureKeys(
@@ -98,8 +120,10 @@ const STORE_NAME = "drafts";
  * on it, because nothing replays this store.
  */
 export interface StoredTaskDraft {
-  id: string;
-  draft: Phase2TaskDraft;
+  // Legacy string keys have no trustworthy owner. Keep them untouched.
+  id: string | [number, string, string];
+  owner_user_id?: string | null;
+  draft: DeviceTaskDraft;
   saved_at: string;
 }
 
@@ -144,13 +168,111 @@ function transactionDone(transaction: IDBTransaction): Promise<void> {
   });
 }
 
+type CaptureEvidence = {
+  id: string;
+  user_id: string;
+  client_capture_id?: string | null;
+};
+
+const accountId = (id: string) =>
+  /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id);
+
 /**
- * Every draft this device is holding. Order is unspecified and no caller may
+ * The prior store keyed drafts by a string, without an owner. Only a
+ * matching account capture or its exact delivery receipt can recover one.
+ * Local numbers can repeat, and a signed-out row is never a legacy row.
+ * Keep the source intact. The normal draft mirror saves the recovered
+ * copy under the account, and that copy wins on all subsequent reads.
+ */
+async function recoverLegacyDrafts(
+  records: StoredTaskDraft[],
+  owner: string,
+  captures: readonly CaptureEvidence[],
+) {
+  const legacy = records.filter(
+    (row) =>
+      row?.draft &&
+      typeof row.id === "string" &&
+      row.id === row.draft.id &&
+      row.owner_user_id === undefined,
+  );
+  if (!legacy.length) return [];
+  const owned = new Set(
+    records
+      .filter((row) => row?.draft && row.owner_user_id === owner)
+      .map((row) => row.draft.id),
+  );
+  const byId = new Map<string, string | null | undefined>();
+  const byKey = new Map<string, string | null>();
+  function index(id: string, key: string | null | undefined, matches: boolean) {
+    if (!accountId(id)) return;
+    const prior = byId.get(id);
+    if (!matches || prior === null || (prior && key && prior !== key)) {
+      byId.set(id, null);
+    } else {
+      byId.set(id, prior || key || undefined);
+    }
+    if (key) {
+      byKey.set(
+        key,
+        matches && (!byKey.has(key) || byKey.get(key) === id) ? id : null,
+      );
+    }
+  }
+  // A recovered copy has a known owner even if the delivery receipt is
+  // gone. Another account can use the same client key for a different
+  // capture. Keep the original record, but do not recover its text twice.
+  for (const row of records) {
+    if (!row?.draft || !row.owner_user_id || row.owner_user_id === owner)
+      continue;
+    const { capture_item_id: id, capture_write_id: key } = row.draft;
+    if (accountId(id)) byId.set(id, null);
+    if (key) byKey.set(key, null);
+  }
+  for (const row of captures) {
+    index(row.id, row.client_capture_id, row.user_id === owner);
+  }
+  for (const receipt of await listReceipts()) {
+    if (receipt.parent === "capture" && receipt.ids.captureId) {
+      index(
+        receipt.ids.captureId,
+        receipt.key,
+        receipt.owner === owner &&
+          (!receipt.ids.userId || receipt.ids.userId === owner),
+      );
+    }
+  }
+  const restored: DeviceTaskDraft[] = [];
+  for (const { draft } of legacy) {
+    if (owned.has(draft.id)) continue;
+    const key = draft.capture_write_id;
+    const id = accountId(draft.capture_item_id)
+      ? draft.capture_item_id
+      : key && byKey.get(key);
+    if (!id || !byId.has(id) || byId.get(id) === null) continue;
+    if (key && byKey.get(key) !== id) continue;
+    restored.push({ ...draft, capture_item_id: id });
+  }
+  return restored;
+}
+
+/**
+ * Only this owner's drafts. Order is unspecified and no caller may
  * depend on it: the reducer keys drafts by id, and there is no replay to
  * sequence.
  */
-export async function listStoredTaskDrafts(): Promise<Phase2TaskDraft[]> {
+export async function listStoredTaskDrafts(
+  onWaiting?: (
+    count: number,
+    ids: ReadonlySet<string>,
+    excluded: ReadonlySet<string>,
+  ) => void,
+  captures: readonly CaptureEvidence[] = [],
+): Promise<Phase2TaskDraft[]> {
+  const session = guardDeviceAccount();
+  const owner = session.account ?? null;
   if (!hasIndexedDb()) {
+    onWaiting?.(0, new Set(), new Set());
     return [];
   }
 
@@ -163,30 +285,46 @@ export async function listStoredTaskDrafts(): Promise<Phase2TaskDraft[]> {
       >,
     );
     await transactionDone(transaction);
+    const recovered = owner
+      ? await recoverLegacyDrafts(records, owner, captures)
+      : [];
+    try {
+      session.assertCurrent();
+    } catch {
+      return [];
+    }
+    if (onWaiting) {
+      const waiting = new Set<string>(),
+        excluded = new Set(recovered.map((draft) => draft.id));
+      for (const row of records) {
+        if (!row?.draft) continue;
+        const { id, status } = row.draft;
+        if (row.owner_user_id === owner) excluded.add(id);
+        else if (row.owner_user_id == null) {
+          if (status === "pending") waiting.add(id);
+          else excluded.add(id);
+        }
+      }
+      for (const id of excluded) waiting.delete(id);
+      onWaiting(waiting.size, waiting, excluded);
+    }
     return records
-      .filter((record) => record?.draft && typeof record.id === "string")
-      .map((record) => record.draft);
+      .filter(
+        (record) =>
+          record?.draft &&
+          record.owner_user_id === owner &&
+          Array.isArray(record.id) &&
+          record.id[2] === record.draft.id,
+      )
+      .map((record) => record.draft)
+      .concat(recovered);
   } finally {
     db.close();
   }
 }
 
 export async function storedTaskDraftCount(): Promise<number> {
-  if (!hasIndexedDb()) {
-    return 0;
-  }
-
-  const db = await openDatabase();
-  try {
-    const transaction = db.transaction(STORE_NAME, "readonly");
-    const count = await requestToPromise(
-      transaction.objectStore(STORE_NAME).count(),
-    );
-    await transactionDone(transaction);
-    return count;
-  } finally {
-    db.close();
-  }
+  return (await listStoredTaskDrafts()).length;
 }
 
 /**
@@ -215,6 +353,7 @@ export async function storedTaskDraftCount(): Promise<number> {
  */
 export async function reconcileStoredTaskDrafts(
   drafts: readonly Phase2TaskDraft[],
+  owner: string | null = getDeviceAccount() ?? null,
 ): Promise<void> {
   if (!hasIndexedDb()) {
     throw new Error(
@@ -236,18 +375,64 @@ export async function reconcileStoredTaskDrafts(
     const existing = await requestToPromise(
       store.getAll() as IDBRequest<StoredTaskDraft[]>,
     );
-    const decided = new Set(
+    const owned = new Map(
       existing
-        .filter((record) => record?.draft && record.draft.status !== "pending")
-        .map((record) => record.id),
+        .filter((record) => record?.draft && record.owner_user_id === owner)
+        .map((record) => [record.draft.id, record.draft]),
     );
 
     for (const draft of drafts) {
-      if (draft.status === "pending" && decided.has(draft.id)) continue;
-      store.put({ id: draft.id, draft, saved_at: savedAt } as StoredTaskDraft);
+      if (preferStoredDraft(owned.get(draft.id), draft)) continue;
+      store.put({
+        id: [owner === null ? 0 : 1, owner ?? "", draft.id],
+        owner_user_id: owner,
+        draft,
+        saved_at: savedAt,
+      } satisfies StoredTaskDraft);
     }
 
     await transactionDone(transaction);
+  } finally {
+    db.close();
+  }
+}
+
+// A decision belongs to the row the person reviewed. Checking before
+// opening the write transaction lets another tab edit in between.
+export async function decideStoredTaskDraft(
+  draft: DeviceTaskDraft,
+  status: "accepted" | "rejected",
+  owner: string | null,
+  stillCurrent: () => boolean,
+): Promise<DeviceTaskDraft | null> {
+  const account = guardDeviceAccount();
+  const db = await openDatabase();
+  try {
+    const transaction = db.transaction(STORE_NAME, "readwrite");
+    const store = transaction.objectStore(STORE_NAME);
+    const id: [number, string, string] = [
+      owner === null ? 0 : 1,
+      owner ?? "",
+      draft.id,
+    ];
+    const record = await requestToPromise(
+      store.get(id) as IDBRequest<StoredTaskDraft | undefined>,
+    );
+    const stored = record?.draft;
+    const changed =
+      stored &&
+      (!samePendingDraft(stored, draft) || preferStoredDraft(stored, draft));
+    if (!changed && account.isCurrent() && stillCurrent()) {
+      store.put({
+        id,
+        owner_user_id: owner,
+        saved_at: new Date().toISOString(),
+        draft: { ...stored, ...draft, status },
+      } satisfies StoredTaskDraft);
+    }
+    await transactionDone(transaction);
+    account.assertCurrent();
+    return changed ? stored : null;
   } finally {
     db.close();
   }

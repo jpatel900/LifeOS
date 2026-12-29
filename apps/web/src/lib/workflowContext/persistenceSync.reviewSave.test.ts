@@ -12,10 +12,11 @@ vi.mock("../data/workflow", async (importOriginal) => ({
 
 const TASK_ID = "22222222-2222-4222-8222-222222222222";
 
-function makeSync() {
+function makeSync(paused = false) {
   const refresh = vi.fn().mockResolvedValue(undefined);
   const markLocalOnly = vi.fn();
   const ops = createPersistenceSync({
+    captureDeliveryPaused: () => paused,
     persistedAreasRef: { current: [] },
     persistedCaptureIdByLocalIdRef: { current: new Map() },
     persistedTaskIdByLocalIdRef: {
@@ -36,6 +37,18 @@ function makeSync() {
 }
 
 describe("task review persistence receipts", () => {
+  it("refuses a direct review change while account delivery is paused", async () => {
+    const { ops, refresh } = makeSync(true);
+    const result = await ops.persistTaskReviewTransition(
+      "local-task",
+      "active",
+      { settle: true },
+    );
+    expect(result.status).toBe("failed");
+    expect(mocks.transition).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
   beforeEach(() => {
     vi.resetAllMocks();
     mocks.client.mockReturnValue({});

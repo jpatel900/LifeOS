@@ -338,6 +338,8 @@ describe("Google Calendar event insert helper", () => {
       200,
       existingEvent({ start: { dateTime: "2026-05-10T19:00:00.000Z" } }),
     ],
+    ["a different event", 200, existingEvent({ id: "other-event" })],
+    ["missing its event ID", 200, existingEvent({ id: undefined })],
     ["cancelled", 200, existingEvent({ status: "cancelled" })],
     [
       "another proposal's",
@@ -353,6 +355,27 @@ describe("Google Calendar event insert helper", () => {
       await expect(
         insertGoogleCalendarEventForConnection(conflictInsert),
       ).rejects.toBeInstanceOf(GoogleCalendarExistingEventMismatchError);
+    },
+  );
+
+  it.each(["2025-02-29T00:00:00Z", "2025-02-28T24:00:00Z"])(
+    "never treats a rolled-over Google time as approved midnight (%s)",
+    async (dateTime) => {
+      conflictThenRead(
+        200,
+        existingEvent({
+          start: { dateTime },
+          end: { dateTime: "2025-03-01T01:00:00Z" },
+        }),
+      );
+      await expect(
+        insertGoogleCalendarEventForConnection({
+          ...conflictInsert,
+          proposedStart: "2025-03-01T00:00:00Z",
+          proposedEnd: "2025-03-01T01:00:00Z",
+        }),
+      ).rejects.toBeInstanceOf(GoogleCalendarExistingEventMismatchError);
+      expect(fetch).toHaveBeenCalledTimes(2);
     },
   );
 

@@ -127,7 +127,10 @@ describe("auth-timeout response reaches both Sort notices", () => {
       ).toHaveTextContent("Synthetic saved thought");
       expect(
         screen.getByTestId("triage-sheet-capture-synthetic-capture"),
-      ).toHaveTextContent("Saved as you wrote it");
+      ).toHaveTextContent("Captured as you wrote it. Sort to make a task.");
+      expect(
+        screen.getByTestId("triage-sheet-capture-synthetic-capture"),
+      ).not.toHaveTextContent("Saved as you wrote it");
     },
   );
 });

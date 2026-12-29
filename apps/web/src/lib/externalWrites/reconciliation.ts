@@ -1,7 +1,11 @@
 import type { ExternalWriteEvent } from "@lifeos/schemas";
 import { ExternalWriteEventSchema } from "@lifeos/schemas";
 import { getGoogleCalendarStoredConnectionForAccessToken } from "@/lib/googleCalendar/server";
-import { getGoogleCalendarEventForConnection } from "@/lib/googleCalendar/events";
+import {
+  getGoogleCalendarEventForConnection,
+  isSameCalendarInstant,
+  matchesApprovedGoogleEvent,
+} from "@/lib/googleCalendar/events";
 import {
   getTimeBlockProposalForAccessToken,
   recordGoogleCalendarPlacementForAccessToken,
@@ -134,6 +138,40 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
         remote.status !== "cancelled" &&
         remote.lifeosProposalId === proposal.id
       ) {
+        // Legacy rows can lack the original claim entirely. Always check
+        // Google's interval against the proposal, and require both endpoints
+        // from the audit if it recorded a claim or either endpoint.
+        const request = audit.request_summary_json;
+        const hasIntervalOrClaim =
+          request &&
+          typeof request === "object" &&
+          ("claim_connection_id" in request ||
+            "claim_connected_at" in request ||
+            "proposed_start" in request ||
+            "proposed_end" in request);
+        if (
+          (hasIntervalOrClaim &&
+            (!("proposed_start" in request) ||
+              !("proposed_end" in request) ||
+              !isSameCalendarInstant(
+                request.proposed_start,
+                proposal.proposed_start,
+              ) ||
+              !isSameCalendarInstant(
+                request.proposed_end,
+                proposal.proposed_end,
+              ))) ||
+          remote.googleEventId !== expectedEventId ||
+          !matchesApprovedGoogleEvent(
+            remote.eventSnapshot,
+            proposalId,
+            proposal.proposed_start,
+            proposal.proposed_end,
+          )
+        ) {
+          result.leftPending += 1;
+          continue;
+        }
         // Calendar hunt #1: heal with the same one-transaction placement the
         // create-event route uses, so the task is scheduled as well.
         const placement = await recordGoogleCalendarPlacementForAccessToken(
@@ -174,9 +212,10 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
           !("claim_connected_at" in claim) ||
           claim.calendar_id !== connection.calendar_id ||
           claim.claim_connection_id !== connection.id ||
-          typeof claim.claim_connected_at !== "string" ||
-          Date.parse(claim.claim_connected_at) !==
-            Date.parse(connection.connected_at)
+          !isSameCalendarInstant(
+            claim.claim_connected_at,
+            connection.connected_at,
+          )
         ) {
           result.leftPending += 1;
           continue;

@@ -60,9 +60,11 @@ const proposalInput = { proposed_start: start, proposed_end: end };
 function accountClient(result: { data: unknown; error: unknown }) {
   const upsert = vi.fn().mockResolvedValue(result);
   const single = vi.fn().mockResolvedValue(result);
-  const select = vi.fn().mockReturnValue({ single });
-  const eq = vi.fn().mockReturnValue({ select });
-  const update = vi.fn().mockReturnValue({ eq });
+  const select = vi.fn().mockReturnValue({ single, maybeSingle: single });
+  const eq = vi.fn().mockReturnThis();
+  const update = vi
+    .fn()
+    .mockReturnValue({ eq, in: vi.fn().mockReturnThis(), select });
   const from = vi.fn().mockReturnValue({ upsert, update });
   const rpc = vi.fn().mockResolvedValue(result);
   const getUser = vi.fn().mockResolvedValue({

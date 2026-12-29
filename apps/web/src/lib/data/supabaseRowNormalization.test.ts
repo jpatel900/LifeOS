@@ -5,10 +5,29 @@ import {
 } from "./supabaseRowNormalization";
 
 function normalized(value: unknown) {
-  return (normalizeSupabaseRow({ value }) as { value: unknown }).value;
+  return (
+    normalizeSupabaseRow({ updated_at: value }) as { updated_at: unknown }
+  ).updated_at;
 }
 
 describe("normalizeSupabaseRow timestamps", () => {
+  it("limits conversion to time columns even when the same string is also text", () => {
+    const value = "2026-09-13T04:10:17.417675-04:00";
+    const utc = "2026-09-13T08:10:17.417675Z";
+    expect(
+      normalizeSupabaseRow({
+        value,
+        title: value,
+        proposed_start: value,
+        waiting_on_since: value,
+      }),
+    ).toEqual({
+      value,
+      title: value,
+      proposed_start: utc,
+      waiting_on_since: utc,
+    });
+  });
   // The shape a real `timestamptz` read returns: offset plus microseconds.
   it("converts a six-digit offset timestamp to the same UTC instant without losing any fraction digits", () => {
     expect(normalized("2026-09-13T04:10:17.417675-04:00")).toBe(

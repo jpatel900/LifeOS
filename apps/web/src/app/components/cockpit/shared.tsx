@@ -28,13 +28,40 @@ export function Panel({
   );
 }
 
-export function formatHour(hour: number) {
-  if (hour === 12) return "12p";
-  return hour > 12 ? `${hour - 12}p` : `${hour}a`;
+export function formatHour(hour: number, minute = 0) {
+  const minutes = minute ? `:${String(minute).padStart(2, "0")}` : "";
+  return `${hour % 12 || 12}${minutes}${hour >= 12 ? "p" : "a"}`;
 }
 
 export function estimate(task: { estimated_minutes_high: number | null }) {
   return task.estimated_minutes_high ?? 45;
+}
+
+// A restored proposal can still be visible after midnight. Distinguish its
+// day from today's slots before someone places or approves it.
+export function proposalDayPrefix(iso: string, now = new Date()) {
+  const date = new Date(iso);
+  if (date.toDateString() === now.toDateString()) return "";
+  const day = date.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+  return `${day} · `;
+}
+
+// Shift both instants by elapsed minutes. Local clock arithmetic can move
+// one end by an extra hour when the clock goes back.
+export function halfHourLater(proposal: {
+  proposed_start: string;
+  proposed_end: string;
+}) {
+  const shift = (iso: string) =>
+    new Date(Date.parse(iso) + 30 * 60_000).toISOString();
+  return {
+    proposed_start: shift(proposal.proposed_start),
+    proposed_end: shift(proposal.proposed_end),
+  };
 }
 
 // The scheduled length of a proposal in whole minutes (E1: apply-on-accept

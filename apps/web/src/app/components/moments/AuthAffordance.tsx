@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { LogIn, LogOut } from "lucide-react";
@@ -45,11 +46,21 @@ export function AuthAffordance() {
   const pathname = usePathname();
   const { presence, markSignedOut } = useAuthPresence();
 
+  const [failed, setFailed] = useState(false);
   async function handleSignOut() {
     const client = createSupabaseBrowserClient();
     if (!client?.auth) return;
-    await client.auth.signOut();
-    markSignedOut();
+    setFailed(false);
+    try {
+      const result = await client.auth.signOut();
+      if (result?.error) {
+        setFailed(true);
+        return;
+      }
+      markSignedOut();
+    } catch {
+      setFailed(true);
+    }
   }
 
   if (presence.status === "loading" || presence.status === "unconfigured") {
@@ -81,6 +92,9 @@ export function AuthAffordance() {
       >
         {presence.label}
       </span>
+      {failed && (
+        <span role="alert">Sign-out failed. Try again when connected.</span>
+      )}
       <button
         type="button"
         onClick={() => void handleSignOut()}

@@ -49,6 +49,15 @@ const ZERO_WORKFLOW_STATE = {
   wipRefusal: null,
 };
 
+test.beforeAll(async ({ request }) => {
+  // Next can evict this route after the runner's startup warmup. Check it
+  // in a separate request context. The browser still starts only at / and
+  // has the original five seconds to make its own client-side handoff.
+  const welcome = await request.get("/welcome", { maxRedirects: 0 });
+  expect(welcome.status()).toBe(200);
+  await welcome.dispose();
+});
+
 test.describe("onboarding ritual on a zero-state session (#581)", () => {
   test.beforeEach(async ({ page }) => {
     // HIGH-1 (#670): /api/parse-capture requires a verified bearer token and

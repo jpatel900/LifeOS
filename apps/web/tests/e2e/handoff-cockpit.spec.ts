@@ -2,33 +2,28 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 
-// #687: this suite drives the DEMOTED cockpit stage surfaces through routes
-// (/capture, /triage, /execute, /today) that are now flag-gated redirect
-// shims into the moments home under the shipping config. The cockpit flows it
-// covers remain live ONLY under the #590 rollback
-// (NEXT_PUBLIC_MOMENTS_HOME=false, set for BOTH the dev server and this
-// runner). AGENT-TODO(#687): migrate the still-relevant flow coverage to the
-// moments surfaces, then retire this suite with the legacy code.
-test.skip(
-  process.env.NEXT_PUBLIC_MOMENTS_HOME !== "false",
-  "#687: cockpit stage routes redirect to the moments home under the shipping config; run with NEXT_PUBLIC_MOMENTS_HOME=false to exercise the legacy cockpit flows",
-);
-
+import { seedNoSampleWorkflowState } from "./helpers/pinnedSurfaces";
 import { stubParseCaptureRoute } from "./helpers/mockParseCapture";
 import { cockpitCaptureAndSort } from "./helpers/cockpitCaptureSort";
 
 // HIGH-1 (#670): /api/parse-capture requires a verified bearer token and the
 // E2E dev server has no Supabase env, so every capture flow in this file runs
 // against the deterministic mock-parser stub (task-map lifecycle precedent).
+const cockpitMode = process.env.NEXT_PUBLIC_MOMENTS_HOME === "false";
+
+function requireCockpit() {
+  test.skip(!cockpitMode, "This action requires the seven-stage cockpit.");
+}
+
 test.beforeEach(async ({ page }) => {
   await stubParseCaptureRoute(page);
+  if (!cockpitMode) await seedNoSampleWorkflowState(page);
 });
 
 const evidenceDir = path.join(process.cwd(), "test-results", "handoff-cockpit");
 
-// Moments pass P7b: `/` is the moments home; the seven-stage routes stay live
-// as demoted surfaces. The overflow sweep checks the moments home at `/` and
-// the cockpit chrome at each demoted stage route.
+// The home and the stage URLs switch together. Check overflow in both
+// configurations, including the sheets reached through redirects.
 const stageRoutes = [
   ["capture", "/capture"],
   ["triage", "/triage"],
@@ -73,7 +68,8 @@ async function expectCockpit(page: Page) {
   await expect(page.getByRole("button", { name: "Main Job" })).toBeVisible();
 }
 
-async function expectMomentsHome(page: Page) {
+async function expectCurrentShell(page: Page) {
+  if (cockpitMode) return expectCockpit(page);
   await expect(page.getByTestId("today-moments")).toBeVisible();
 }
 
@@ -83,13 +79,13 @@ test("desktop home + every workflow route render with no overflow", async ({
   await page.setViewportSize({ width: 1440, height: 1000 });
 
   await page.goto("/");
-  await expectMomentsHome(page);
+  await expectCurrentShell(page);
   await expectNoHorizontalOverflow(page);
   await captureEvidence(page, `desktop-today.png`);
 
   for (const [stage, route] of stageRoutes) {
     await page.goto(route);
-    await expectCockpit(page);
+    await expectCurrentShell(page);
     await expectNoHorizontalOverflow(page);
     await captureEvidence(page, `desktop-${stage}.png`);
   }
@@ -101,13 +97,13 @@ test("mobile home + every workflow route render with no overflow", async ({
   await page.setViewportSize({ width: 390, height: 844 });
 
   await page.goto("/");
-  await expectMomentsHome(page);
+  await expectCurrentShell(page);
   await expectNoHorizontalOverflow(page);
   await captureEvidence(page, `mobile-today.png`);
 
   for (const [stage, route] of stageRoutes) {
     await page.goto(route);
-    await expectCockpit(page);
+    await expectCurrentShell(page);
     await expectNoHorizontalOverflow(page);
     await captureEvidence(page, `mobile-${stage}.png`);
   }
@@ -116,6 +112,7 @@ test("mobile home + every workflow route render with no overflow", async ({
 test("theme toggle uses data-theme light on the cockpit root", async ({
   page,
 }) => {
+  requireCockpit();
   await page.goto("/capture");
 
   const cockpit = page.getByTestId("lifeos-cockpit");
@@ -134,6 +131,7 @@ test("theme toggle uses data-theme light on the cockpit root", async ({
 test("capture saves raw thought and the triage Sort action turns it into a draft", async ({
   page,
 }) => {
+  requireCockpit();
   await cockpitCaptureAndSort(page, "Browser handoff proof capture item");
 
   await expect(page).toHaveURL(/\/triage$/);
@@ -145,6 +143,7 @@ test("capture saves raw thought and the triage Sort action turns it into a draft
 test("triage someday and do-today choices feed the plan screen", async ({
   page,
 }) => {
+  requireCockpit();
   await cockpitCaptureAndSort(page, "Someday proof item");
   await page.getByRole("button", { name: "Someday" }).click();
 
@@ -174,6 +173,7 @@ test("triage someday and do-today choices feed the plan screen", async ({
 test("plan hour rail creates local blocks and keeps Google writes secondary", async ({
   page,
 }) => {
+  requireCockpit();
   await cockpitCaptureAndSort(page, "Plan rail proof item");
   await page.getByRole("button", { name: "Do today" }).click();
 
@@ -195,6 +195,7 @@ test("plan hour rail creates local blocks and keeps Google writes secondary", as
 test("execute, review, health, and all areas keep the handoff hierarchy", async ({
   page,
 }) => {
+  requireCockpit();
   await page.goto("/execute");
   await expect(
     page.getByRole("heading", { name: "Focus queue" }),

@@ -47,6 +47,8 @@ export interface CaptureCoreProps {
   mode: CaptureCoreMode;
   compact?: boolean;
   initialText?: string;
+  initialContext?: string;
+  onContextChange?(value: string): void;
   placeholder?: string;
   autoFocus?: boolean;
   showReturnHook?: boolean;
@@ -104,6 +106,8 @@ export function CaptureCore({
   mode,
   compact = false,
   initialText,
+  initialContext,
+  onContextChange,
   placeholder = "What's on your mind?",
   autoFocus = true,
   showReturnHook = mode === "full" && !compact,
@@ -132,7 +136,7 @@ export function CaptureCore({
   saveButtonClassName,
 }: CaptureCoreProps) {
   const [text, setText] = useState(initialText ?? "");
-  const [returnHook, setReturnHook] = useState("");
+  const [returnHook, setReturnHook] = useState(initialContext ?? "");
   const [phase, setPhase] = useState<CorePhase>({ kind: "idle" });
   // SP-5: a non-empty initialText means a draft was restored from
   // sessionStorage (TodayMoments owns the read) — computed once at mount so
@@ -145,37 +149,8 @@ export function CaptureCore({
     null,
   );
 
-  // #687 (cheap residual, C2-S7 — investigated, NOT a one-liner, reverted):
-  // fast typing right after opening capture can swallow its own leading
-  // keystrokes. Root cause: this effect defers the actual `el.focus()` call
-  // to the NEXT animation frame via `requestAnimationFrame`, so nothing
-  // owns focus for that ~16ms+ gap and a keydown fired in it lands wherever
-  // focus was before the overlay opened.
-  //
-  // Tried the obvious fix — swap this for a synchronous `useLayoutEffect`
-  // — and it broke a DIFFERENT, real, already-tested guarantee:
-  // `useReturnFocus.ts`'s own header comment states its capture "must
-  // happen in a synchronous effect (not requestAnimationFrame) ... before
-  // any autofocus-on-open effect ... has a chance to move focus into the
-  // dialog." React flushes ALL layout effects across a commit, child before
-  // parent, strictly before ANY passive effect runs — so a `useLayoutEffect`
-  // here (CaptureCore, the CHILD) would grab focus before
-  // `useReturnFocus`'s plain `useEffect` (CaptureOverlay, the PARENT) ever
-  // runs, and the parent would capture the TEXTAREA as "what had focus
-  // before opening" instead of the real opener. Caught by
-  // `CaptureOverlay.test.tsx`'s "SP-1 focus discipline > returns focus to
-  // the opener once closed" going red — reverted rather than shipped
-  // broken, per this lane's own guard-sacred rule.
-  //
-  // The rAF defer is what keeps this effect OUTSIDE this commit's effect
-  // flush entirely (regardless of tree position), which is why it was
-  // there. A real fix needs to either narrow the defer to something still
-  // provably later than useReturnFocus's capture (a queued microtask was
-  // not verified safe against React's own effect-flush timing in the time
-  // budget this lane had) or restructure where the "what had focus before
-  // opening" capture happens so it no longer depends on effect ordering
-  // at all. Left AS-IS (unmodified from origin/main); see the AGENT-TODO
-  // in this PR's body.
+  // Standalone surfaces request focus here. The modal handles focus
+  // itself so it can first record the control to return to on Escape.
   useEffect(() => {
     if (!autoFocus) return undefined;
     const id = requestAnimationFrame(() => {
@@ -269,6 +244,11 @@ export function CaptureCore({
   }
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    // Enter and Escape can belong to the keyboard's candidate window.
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+      event.stopPropagation();
+      return;
+    }
     const isSubmitCombo =
       event.key === "Enter" &&
       (submitShortcut === "enter"
@@ -330,7 +310,10 @@ export function CaptureCore({
           (optional)
           <input
             value={returnHook}
-            onChange={(event) => setReturnHook(event.target.value)}
+            onChange={(event) => {
+              setReturnHook(event.target.value);
+              onContextChange?.(event.target.value);
+            }}
             readOnly={locked}
             placeholder="e.g. writing the report"
             className={cn(

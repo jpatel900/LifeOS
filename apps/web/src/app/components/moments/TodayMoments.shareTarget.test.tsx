@@ -37,6 +37,26 @@ describe("TodayMoments — share target keeps everything shared (bug hunt #13)",
     window.history.replaceState(null, "", "/");
   });
 
+  it("keeps a shared title and link when the URL already opens Capture", async () => {
+    window.sessionStorage.setItem(
+      "lifeos.moments.captureDraft",
+      "Count the blue boxes",
+    );
+    window.history.replaceState(
+      null,
+      "",
+      "/?capture=1&shared_text=Inventory&shared_text=https%3A%2F%2Fexample.org%2Flist",
+    );
+    renderToday({ deepLink: { overlay: "capture" } });
+    const text = "Count the blue boxes\n\nInventory\nhttps://example.org/list";
+    const box = await screen.findByTestId("capture-overlay-textarea");
+    expect(window.location.search).not.toContain("shared_text");
+    expect(window.sessionStorage.getItem("lifeos.moments.captureDraft")).toBe(
+      text,
+    );
+    expect(box).toHaveValue(text);
+  });
+
   it("keeps the title and the link", async () => {
     window.history.replaceState(
       null,

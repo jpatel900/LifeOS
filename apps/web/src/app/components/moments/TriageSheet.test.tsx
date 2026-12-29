@@ -1,3 +1,5 @@
+import { IDBFactory } from "fake-indexeddb";
+import { STORAGE_KEY } from "@/lib/workflowContext/reducerCore";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -743,6 +745,48 @@ describe("TriageSheet", () => {
       restoreFetch();
     });
 
+    it("preserves the failed sort and asks for a copy when storage is unavailable", async () => {
+      const set = Storage.prototype.setItem;
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+        this: Storage,
+        key,
+        value,
+      ) {
+        if (key === STORAGE_KEY)
+          throw new DOMException("Full", "QuotaExceededError");
+        set.call(this, key, value);
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => ({
+          ok: false,
+          json: async () => ({
+            ok: false,
+            status: "ai_unavailable",
+            can_retry_with_mock: true,
+            error: "Parsing is unavailable right now.",
+          }),
+        })),
+      );
+      try {
+        renderRawSheet();
+        fireEvent.click(screen.getByTestId("raw-capture"));
+        fireEvent.click(await screen.findByTestId(/^triage-sheet-sort-/));
+        const row = await screen.findByTestId(/^triage-sheet-sort-failed-/);
+        expect(row).toHaveTextContent("AI sorting is unavailable");
+        expect(row).toHaveTextContent("Parsing is unavailable right now.");
+        expect(row).toHaveTextContent(
+          "Copy your text before closing this tab.",
+        );
+        const list = screen.getByTestId("triage-sheet-captures");
+        expect(list).toHaveTextContent("Draft the proposal");
+        expect(list).not.toHaveTextContent(/saved/i);
+        expect(sessionStorage.getItem(STORAGE_KEY)).toBeNull();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
     it("when the AI can't be reached it says so plainly and the capture stays listed and safe", async () => {
       // #740: `ai_unavailable` — the AI could not be reached at all. The
       // route-level `error` text is deliberately different from the glance
@@ -764,9 +808,14 @@ describe("TriageSheet", () => {
         ),
       );
 
+      // These receipts require a working device store and a written snapshot.
+      vi.stubGlobal("indexedDB", new IDBFactory());
       renderRawSheet();
       fireEvent.click(screen.getByTestId("raw-capture"));
       const sortButton = await screen.findByTestId(/^triage-sheet-sort-/);
+      expect(sessionStorage.getItem(STORAGE_KEY)).toContain(
+        "Draft the proposal",
+      );
       fireEvent.click(sortButton);
 
       const failure = await screen.findByTestId(/^triage-sheet-sort-failed-/);
@@ -814,9 +863,14 @@ describe("TriageSheet", () => {
         ),
       );
 
+      // These receipts require a working device store and a written snapshot.
+      vi.stubGlobal("indexedDB", new IDBFactory());
       renderRawSheet();
       fireEvent.click(screen.getByTestId("raw-capture"));
       const sortButton = await screen.findByTestId(/^triage-sheet-sort-/);
+      expect(sessionStorage.getItem(STORAGE_KEY)).toContain(
+        "Draft the proposal",
+      );
       fireEvent.click(sortButton);
 
       const failure = await screen.findByTestId(/^triage-sheet-sort-failed-/);

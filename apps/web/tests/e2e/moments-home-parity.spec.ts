@@ -365,7 +365,9 @@ test.describe("moments home parity (/)", () => {
     const capturesList = page.getByTestId("triage-sheet-captures");
     await expect(capturesList).toBeVisible({ timeout: 15_000 });
     await expect(capturesList).toContainText("Mock mode parse proof capture");
-    await expect(capturesList).toContainText("Saved as you wrote it");
+    await expect(capturesList).toContainText(
+      "Captured as you wrote it. Sort to make a task.",
+    );
     await expect(page.getByTestId("triage-sheet-list")).toHaveCount(0);
 
     // --- Sort: the parity claim, on the action that now owns the parse ----

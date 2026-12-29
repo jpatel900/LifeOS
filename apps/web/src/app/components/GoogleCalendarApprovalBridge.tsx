@@ -12,6 +12,7 @@ import type { Phase2MockCalendarBlock, Phase2MockTask } from "@/lib/types";
 import { useWorkflow } from "@/lib/WorkflowContext";
 import { useCalendarCancellationWarning } from "./useCalendarCancellationWarning";
 import { cn } from "@/lib/utils";
+import { proposalDayPrefix } from "./cockpit/shared";
 
 interface GoogleCalendarApprovalBridgeProps {
   /** null is the Plan sheet's All areas view. */
@@ -247,6 +248,7 @@ export function GoogleCalendarApprovalBridge({
         >
           <p className="font-bold">{title}</p>
           <p className="mono mt-1 text-sm text-[var(--fnt)]">
+            {proposalDayPrefix(startAt)}
             {formatBlockTime(startAt)} · {label}
           </p>
           {pendingWarning?.proposalId === proposalId ? (

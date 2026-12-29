@@ -110,7 +110,11 @@ export function legacyRedirectTarget(
   // Scrub AFTER merging: own params are always known keys (`sheet`/
   // `moment`/`capture`) by construction and are never touched by this, so
   // running it last only ever removes something from the incoming half.
+  // The installed app sends title, text and URL as repeated values.
+  // Preserve those values only for a Capture handoff.
+  const share = ownParams.capture === "1" ? params.getAll("shared_text") : [];
   dropUnknownParams(params);
+  for (const part of share) params.append("shared_text", part);
 
   const query = params.toString();
   return `/${query ? `?${query}` : ""}`;

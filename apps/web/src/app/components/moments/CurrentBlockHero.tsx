@@ -30,6 +30,7 @@ export interface CurrentBlockHeroProps {
   /** Total seconds budgeted for the current block/session. */
   total: number;
   running: boolean;
+  taskless?: boolean;
   timeDisplay: "countdown" | "clock";
   onDone(): void;
   onPause(): void;
@@ -55,6 +56,7 @@ export function CurrentBlockHero({
   remaining,
   total,
   running,
+  taskless = false,
   timeDisplay,
   onDone,
   onPause,
@@ -74,7 +76,7 @@ export function CurrentBlockHero({
           {block.title}
         </h2>
         <p className="m-0 text-xs text-muted-foreground">
-          deep work · {block.areaLabel}
+          deep work{block.areaLabel ? ` · ${block.areaLabel}` : ""}
         </p>
 
         <div className="mt-1 flex flex-wrap items-end gap-2">
@@ -133,10 +135,16 @@ export function CurrentBlockHero({
             className="min-h-[44px] touch-manipulation gap-2"
             data-testid="current-block-hero-done"
           >
-            Done — log it
-            <kbd className="rounded border border-border/60 bg-black/10 px-1.5 py-0.5 text-[0.7rem] font-semibold">
-              ↵
-            </kbd>
+            {taskless ? (
+              "Stop without logging"
+            ) : (
+              <>
+                Done — log it
+                <kbd className="rounded border border-border/60 bg-black/10 px-1.5 py-0.5 text-[0.7rem] font-semibold">
+                  ↵
+                </kbd>
+              </>
+            )}
           </Button>
           <Button
             type="button"

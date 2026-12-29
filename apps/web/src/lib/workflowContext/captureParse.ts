@@ -45,7 +45,7 @@ import {
 } from "../workflow/captureStatus";
 import { persistedAreaIdForWorkflowId } from "./reducerCore";
 import type { ApplyWorkflowState } from "./applyWorkflowState";
-import type { CaptureParseState } from "./types";
+import type { CaptureParseState, OfflineCaptureCopy } from "./types";
 
 export interface CaptureParseDeps {
   activeParseCaptureIdRef: MutableRefObject<string | null>;
@@ -60,6 +60,7 @@ export interface CaptureParseDeps {
   markDeviceStorageBlocked: () => void;
   markPersistedSaveFailure: (error: unknown) => void;
   refreshUnsyncedCount: () => Promise<void>;
+  canStageFallback?: () => boolean;
 }
 
 export function createCaptureParseOps(deps: CaptureParseDeps) {
@@ -369,26 +370,24 @@ export function createCaptureParseOps(deps: CaptureParseDeps) {
     }
   }
 
-  // FR-027: offline → save the raw capture to the durable device queue with NO
-  // parse wait and end synchronously as saved; it syncs to the spine on reconnect
-  // (parse happens later at triage). We deliberately do NOT stage it into local
-  // captureItems — it would double-appear once the reconnect sync loads the
-  // server row. Offline scope is raw capture only (no offline triage).
-  function enqueueOfflineCapture(
+  // The queue resolves only after the IndexedDB transaction commits.
+  // Refreshing its count is independent of the receipt for this note.
+  async function enqueueOfflineCapture(
     rawText: string,
     areaId: string | null,
     returnHook?: string | null,
-  ) {
-    void enqueueCapture({ rawText, areaId, returnHook: returnHook ?? null })
-      .then(() => refreshUnsyncedCount())
-      .catch(() => {
-        // Bug hunt #4: the device queue refused the thought (full quota,
-        // blocked site data). A raw capture must never be lost, so keep it in
-        // this tab's triage pile through the normal capture path, and say in
-        // the alarm tone that this browser is not keeping it on the device.
-        stageAndPersistRawCapture(rawText, areaId, returnHook);
-        markDeviceStorageBlocked();
-      });
+  ): Promise<OfflineCaptureCopy> {
+    try {
+      await enqueueCapture({ rawText, areaId, returnHook: returnHook ?? null });
+    } catch {
+      // Never stage a late refusal in a different account's tab state.
+      if (deps.canStageFallback?.() === false) return "unavailable";
+      const copy = stageAndPersistRawCapture(rawText, areaId, returnHook);
+      markDeviceStorageBlocked();
+      return copy ? "tab" : "unavailable";
+    }
+    void refreshUnsyncedCount();
+    return "device";
   }
 
   // Stage + persist the raw capture item WITHOUT parsing it. Since #703 this
@@ -439,8 +438,7 @@ export function createCaptureParseOps(deps: CaptureParseDeps) {
     returnHook?: string | null,
   ) {
     if (typeof navigator !== "undefined" && navigator.onLine === false) {
-      enqueueOfflineCapture(rawText, areaId, returnHook);
-      return;
+      return { completion: enqueueOfflineCapture(rawText, areaId, returnHook) };
     }
 
     stageAndPersistRawCapture(rawText, areaId, returnHook);

@@ -4,6 +4,73 @@ import { describe, expect, it, vi } from "vitest";
 import { CaptureOverlay } from "./CaptureOverlay";
 
 describe("CaptureOverlay", () => {
+  it("shows the dialog without drafts or destinations until the owner is known", () => {
+    const actions = { onSave: vi.fn(), onClose: vi.fn() };
+    const { rerender, container } = render(
+      <CaptureOverlay
+        open
+        waitingForDraft
+        initialText="Other notebook"
+        areas={[{ id: "old", name: "Earlier area" }]}
+        selectedAreaId="old"
+        onAreaChange={vi.fn()}
+        {...actions}
+      />,
+    );
+    expect(
+      screen.getByRole("dialog", { name: "Capture a thought" }),
+    ).toBeVisible();
+    expect(container.querySelector("textarea, input, select")).toBeNull();
+    expect(container.textContent).not.toContain("Other notebook");
+    expect(container.textContent).not.toContain("Earlier area");
+    expect(screen.queryByTestId("capture-save-destination")).toBeNull();
+
+    rerender(<CaptureOverlay open initialText="My note" {...actions} />);
+    expect(screen.getByTestId("capture-overlay-textarea")).toHaveValue(
+      "My note",
+    );
+    expect(actions.onSave).not.toHaveBeenCalled();
+  });
+
+  it("keeps focus inside Capture while the draft owner is unknown", async () => {
+    render(<button type="button">Open Capture</button>);
+    const opener = screen.getByRole("button", { name: "Open Capture" });
+    opener.focus();
+    const { unmount, rerender } = render(
+      <CaptureOverlay
+        open
+        waitingForDraft
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const close = screen.getByTestId("capture-overlay-close");
+    expect(close).toHaveFocus();
+    fireEvent.keyDown(close, { key: "Tab" });
+    expect(close).toHaveFocus();
+    rerender(
+      <CaptureOverlay key="ready" open onSave={vi.fn()} onClose={vi.fn()} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("capture-overlay-textarea")).toHaveFocus();
+    });
+    unmount();
+    expect(opener).toHaveFocus();
+  });
+
+  it("lets Escape close a waiting Capture without saving", () => {
+    const onClose = vi.fn();
+    const onSave = vi.fn();
+    render(
+      <CaptureOverlay open waitingForDraft onSave={onSave} onClose={onClose} />,
+    );
+    const close = screen.getByTestId("capture-overlay-close");
+    close.focus();
+    fireEvent.keyDown(close, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it("renders nothing when closed", () => {
     const { container } = render(
       <CaptureOverlay open={false} onSave={vi.fn()} onClose={vi.fn()} />,

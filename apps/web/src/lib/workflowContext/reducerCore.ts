@@ -6,6 +6,7 @@
 // pure reducer, persisted/local row merge helpers, and the policy-decision
 // key helpers. None of this closes over WorkflowProvider's hooks/refs, so it
 // is safe to import from anywhere.
+import { preferStoredDraft } from "../durability/draftRevision";
 import { executionSessionStatuses } from "../types";
 import {
   Phase2AmbiguityAssessmentResponseSchema,
@@ -962,7 +963,9 @@ function normalizeStoredAccountIdAliases(value: unknown): AccountIdAliases {
 
 // The previous reader accepts both outcomes but rejects their new statuses.
 // Only the wire copy uses "stopped". The actual verdict remains in outcome.
-export function serializeTabSnapshot(state: WorkflowState): string {
+export function serializeTabSnapshot<T extends WorkflowState>(
+  state: T,
+): string {
   return JSON.stringify({
     ...state,
     executionSessions: state.executionSessions.map((row) =>
@@ -1232,27 +1235,23 @@ function reduceWorkflowState(
     /**
      * #737 C1 re-score GAP 3 — restore the device's pending triage drafts.
      *
-     * UNION BY ID, and the reducer's own copy always wins. Two reasons, both
-     * load-bearing:
-     *
-     *  - A same-tab reload has already restored the draft from
-     *    `sessionStorage`, and that copy is the newest. Overwriting it with
-     *    the store's would undo an edit made between the last store write and
-     *    the reload.
-     *  - A draft the user has already decided about is no longer `pending`,
-     *    and it must not be resurrected as undecided — audit P0#3's exact
-     *    failure. Skipping ids the state already holds keeps that impossible.
+     * Keep local decisions. Replace a pending copy only when the device
+     * has a newer edit or a decision from another tab.
      */
     case "restoreDeviceDrafts": {
       const known = new Set(state.taskDrafts.map((draft) => draft.id));
       const missing = action.drafts.filter((draft) => !known.has(draft.id));
-      if (missing.length === 0) {
+      const device = new Map(action.drafts.map((draft) => [draft.id, draft]));
+      const restored = state.taskDrafts.map((draft) => {
+        const stored = device.get(draft.id);
+        return preferStoredDraft(stored, draft) ? stored : draft;
+      });
+      if (
+        !missing.length &&
+        restored.every((d, i) => d === state.taskDrafts[i])
+      )
         return state;
-      }
-      return {
-        ...state,
-        taskDrafts: [...state.taskDrafts, ...missing],
-      };
+      return { ...state, taskDrafts: [...restored, ...missing] };
     }
     case "addArea":
       return addWorkflowArea(state, { name: action.name, color: action.color });
@@ -1334,7 +1333,7 @@ function reduceWorkflowState(
   }
 }
 
-export function loadStoredStateFromSession(): {
+export function loadStoredStateFromSession(storageKey = STORAGE_KEY): {
   state: WorkflowState | null;
   storageBlocked: boolean;
 } {
@@ -1343,10 +1342,11 @@ export function loadStoredStateFromSession(): {
   }
 
   try {
-    const stored = window.sessionStorage.getItem(STORAGE_KEY);
+    const stored = window.sessionStorage.getItem(storageKey);
     if (!stored) {
       return {
-        state: createSyncedBrowserInitialState(),
+        state:
+          storageKey === STORAGE_KEY ? createSyncedBrowserInitialState() : null,
         storageBlocked: false,
       };
     }
@@ -1356,13 +1356,17 @@ export function loadStoredStateFromSession(): {
       return { state: null, storageBlocked: false };
     }
 
-    syncWorkflowIdCounterFromState(parsed);
+    if (storageKey === STORAGE_KEY) syncWorkflowIdCounterFromState(parsed);
     return { state: restoreSnapshotOwnership(parsed), storageBlocked: false };
   } catch {
     // Keep the existing demo fallback when storage cannot be read, while
     // preserving the warning. An existing corrupt snapshot still blocks
     // reseeding through createInitialWorkflowState's presence check.
-    return { state: createSyncedBrowserInitialState(), storageBlocked: true };
+    return {
+      state:
+        storageKey === STORAGE_KEY ? createSyncedBrowserInitialState() : null,
+      storageBlocked: true,
+    };
   }
 }
 

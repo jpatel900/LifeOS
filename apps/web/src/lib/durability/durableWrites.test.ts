@@ -1,4 +1,5 @@
 import "fake-indexeddb/auto";
+import { ProposalAlreadyDecidedError } from "../workflow/droppedProposal";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   journalCaptureWrite,
@@ -1658,6 +1659,54 @@ describe("journalTaskReviewWrite / task review replay (calendar hunt #3)", () =>
 // failed (offline, a dropped connection) it was lost, and the account kept
 // the older time.
 describe("journalProposalEditWrite / proposal edit replay (calendar hunt #4)", () => {
+  const lateEdit = {
+    workflowProposalId: "local-proposal",
+    persistedProposalId: "550e8400-e29b-41d4-a716-446655440502",
+    proposedStart: "2026-05-08T10:00:00.000Z",
+    proposedEnd: "2026-05-08T11:00:00.000Z",
+  };
+
+  it("keeps a late edit when a different session receives the refusal", async () => {
+    setDeviceAccount("A");
+    try {
+      await journalProposalEditWrite(lateEdit);
+      const onProposalDecided = vi.fn();
+      const syncProposalEdit = vi.fn(async () => {
+        setDeviceAccount("B");
+        setDeviceAccount("A");
+        throw new ProposalAlreadyDecidedError();
+      });
+      const ops = serverOps({ onProposalDecided, syncProposalEdit });
+      await replayDurableWrites(ops);
+      expect(syncProposalEdit).toHaveBeenCalledOnce();
+      expect(onProposalDecided).not.toHaveBeenCalled();
+      expect(await pendingWriteCount()).toBe(1);
+    } finally {
+      setDeviceAccount(undefined);
+    }
+  });
+
+  it("retires a late edit once and reports the other tab's placement", async () => {
+    await journalProposalEditWrite(lateEdit);
+    const onProposalDecided = vi.fn();
+    const syncProposalEdit = vi
+      .fn()
+      .mockRejectedValue(new ProposalAlreadyDecidedError());
+    const ops = serverOps({ onProposalDecided, syncProposalEdit });
+    await replayDurableWrites(ops);
+    await replayDurableWrites(ops);
+    expect(onProposalDecided).toHaveBeenCalledOnce();
+    expect(onProposalDecided).toHaveBeenCalledWith({
+      id: lateEdit.persistedProposalId,
+      edit: {
+        proposed_start: lateEdit.proposedStart,
+        proposed_end: lateEdit.proposedEnd,
+      },
+    });
+    expect(syncProposalEdit).toHaveBeenCalledOnce();
+    expect(await pendingWriteCount()).toBe(0);
+  });
+
   it("sends the edited time when the account is reachable, and keeps it queued until then", async () => {
     await journalProposalEditWrite({
       workflowProposalId: "proposal-local-2",

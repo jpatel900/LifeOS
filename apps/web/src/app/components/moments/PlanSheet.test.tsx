@@ -87,7 +87,7 @@ const PLAN_MORNING = new Date("2026-08-03T09:30:00");
  * device-storage hydration path it already uses at mount. Nothing here
  * hand-writes a row the app could not have produced.
  */
-function seedState() {
+function seedState(): ReturnType<typeof workflowSeed> {
   let state = workflowSeed();
   state = captureWorkflow(state, "Review the open tickets before standup");
   state = acceptLatestDraft(state);
@@ -112,12 +112,13 @@ const BACKLOG_TASK = SEED.tasks.find((task) => task.status === "backlog")!;
 
 /** Mirrors state back out so assertions read the store, not just the DOM. */
 function StateProbe() {
-  const { state } = useWorkflow();
+  const { state, syncStatus } = useWorkflow();
   const openBlocks = state.calendarBlocks.filter((block) =>
     ["scheduled", "running"].includes(block.status),
   );
   return (
     <div>
+      <span data-testid="probe-signed-out">{String(syncStatus.signedOut)}</span>
       <span data-testid="probe-open-blocks">{openBlocks.length}</span>
       <span data-testid="probe-proposals">
         {
@@ -324,6 +325,124 @@ describe("PlanSheet — the ported Plan surface", () => {
   });
 
   describe("drafted blocks", () => {
+    it.each([true, false])(
+      "reports only real draft and drop changes while signed out (account rows %s)",
+      async (accountRows) => {
+        const onToast = vi.fn();
+        const id = accountRows
+          ? "12345678-1234-4123-8123-123456789012"
+          : TODAY_TASK.id;
+        const seed = {
+          ...SEED,
+          tasks: SEED.tasks.map((t) =>
+            t.id === TODAY_TASK.id
+              ? { ...t, id, first_tiny_step: "Open notes" }
+              : t,
+          ),
+        };
+        const client = {
+          auth: {
+            getUser: async () => ({ data: { user: null }, error: null }),
+          },
+        };
+        mockCreateSupabaseBrowserClient.mockReturnValue(client);
+        try {
+          const proposalId = "23456789-1234-4123-8123-123456789012";
+          const rows: typeof SEED.timeBlockProposals = accountRows
+            ? [
+                {
+                  id: proposalId,
+                  task_id: id,
+                  user_id: TODAY_TASK.user_id,
+                  area_id: TODAY_TASK.area_id ?? AREA,
+                  status: "proposed",
+                  proposed_start: new Date(
+                    +PLAN_MORNING + 3600000,
+                  ).toISOString(),
+                  proposed_end: new Date(+PLAN_MORNING + 7200000).toISOString(),
+                  rationale: "Synthetic",
+                  conflict_flag: false,
+                  created_at: PLAN_MORNING.toISOString(),
+                },
+              ]
+            : [];
+          renderSheet(true, { onToast }, { ...seed, timeBlockProposals: rows });
+          await waitFor(() =>
+            expect(screen.getByTestId("probe-signed-out")).toHaveTextContent(
+              "true",
+            ),
+          );
+          const button = screen.getByTestId("plan-sheet-draft-block");
+          expect(button).toBeEnabled();
+          fireEvent.click(button);
+          await waitFor(() => expect(probe("probe-proposals")).toBe(1));
+          if (!accountRows)
+            await waitFor(() =>
+              expect(onToast).toHaveBeenCalledWith("Block drafted"),
+            );
+          const drop = document.querySelector<HTMLButtonElement>(
+            '[data-testid^="plan-sheet-proposal-reject-"]',
+          )!;
+          expect(drop).toBeEnabled();
+          fireEvent.click(drop);
+          if (accountRows) {
+            expect(probe("probe-proposals")).toBe(1);
+            expect(onToast).not.toHaveBeenCalledWith("Draft dropped");
+            expect(onToast).not.toHaveBeenCalledWith("Block drafted");
+          } else {
+            await waitFor(() =>
+              expect(onToast).toHaveBeenCalledWith("Draft dropped"),
+            );
+            expect(probe("probe-proposals")).toBe(0);
+          }
+        } finally {
+          mockCreateSupabaseBrowserClient.mockReturnValue(null);
+        }
+      },
+    );
+
+    it("moves both endpoints by 30 minutes across the repeated hour", async () => {
+      const seed = acceptLatestDraft(
+        captureWorkflow(workflowSeed(), "Prepare a practice outline"),
+      );
+      // Toronto sees 01:45 twice here. These endpoints are an hour apart.
+      seed.timeBlockProposals = seed.timeBlockProposals.map((proposal) => ({
+        ...proposal,
+        proposed_start: "2026-11-01T05:45:00.000Z",
+        proposed_end: "2026-11-01T06:45:00.000Z",
+      }));
+      const view = renderSheet(true, {}, seed);
+      fireEvent.click(await screen.findByTestId(/^plan-sheet-proposal-later-/));
+      const snapshot = JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!);
+      expect(snapshot.timeBlockProposals[0]).toMatchObject({
+        proposed_start: "2026-11-01T06:15:00.000Z",
+        proposed_end: "2026-11-01T07:15:00.000Z",
+      });
+      view.unmount();
+    });
+
+    it("names an earlier local day on a restored proposal and its approval", async () => {
+      const seed = acceptLatestDraft(
+        captureWorkflow(workflowSeed(), "Review the practice timetable"),
+      );
+      const start = new Date("2026-08-02T23:59:00");
+      const day = start.toLocaleDateString(undefined, {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      });
+      seed.timeBlockProposals = seed.timeBlockProposals.map((proposal) => ({
+        ...proposal,
+        proposed_start: start.toISOString(),
+        proposed_end: new Date(+start + 3600000).toISOString(),
+      }));
+      const view = renderSheet(true, {}, seed);
+      const when = await screen.findByTestId(/^plan-sheet-proposal-when-/);
+      expect.soft(when).toHaveTextContent(day);
+      expect.soft(screen.getByText(/· local proposal/)).toHaveTextContent(day);
+      view.unmount();
+    });
+
     it("cannot draft a block for a task with no first move", () => {
       renderSheet();
       expect(screen.getByTestId("plan-sheet-draft-block")).toBeDisabled();

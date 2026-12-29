@@ -95,18 +95,21 @@ export interface TriageSheetProps {
   open: boolean;
   selectedAreaId: string | null;
   onClose(): void;
+  onCapture?(): void;
 }
 
 export function TriageSheet({
   open,
   selectedAreaId,
   onClose,
+  onCapture,
 }: TriageSheetProps) {
   const {
     state,
     syncStatus,
     captureParse,
     acceptTaskDraft,
+    draftDecisionNotice,
     backlogTaskDraft,
     rejectTaskDraft,
     taskMapDraft,
@@ -216,7 +219,12 @@ export function TriageSheet({
 
   return (
     <MomentSheet open={open} title="Triage" onClose={onClose}>
-      {mapOffer ? (
+      {draftDecisionNotice && (
+        <p role="status" aria-label="Draft decision" className="text-sm">
+          {draftDecisionNotice}
+        </p>
+      )}
+      {mapOffer && state.tasks.some((task) => task.id === mapOffer.taskId) ? (
         <div
           className="workflow-compact-item moments-row grid gap-2 p-3"
           data-testid="triage-map-offer"
@@ -294,6 +302,19 @@ export function TriageSheet({
             Nothing waiting in triage — tap Capture below to add the first
             thing.
           </p>
+          {onCapture && (
+            <Button
+              type="button"
+              onClick={onCapture}
+              className={cn(
+                HIT_TARGET_MIN,
+                "mt-3 touch-manipulation sm:hidden",
+              )}
+              data-testid="triage-sheet-open-capture"
+            >
+              Capture
+            </Button>
+          )}
           <p className="hidden sm:block">
             Nothing waiting in triage — press{" "}
             <kbd className="rounded border border-border/60 bg-black/5 px-1 text-[0.7rem] font-semibold">

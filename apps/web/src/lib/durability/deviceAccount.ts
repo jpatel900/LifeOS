@@ -48,11 +48,13 @@ export function getDeviceAccount(): DeviceAccount {
 /** Keep an async operation bound to this session, including A -> B -> A. */
 export function guardDeviceAccount(): {
   account: DeviceAccount;
+  isCurrent: () => boolean;
   assertCurrent: () => void;
 } {
   const revision = accountRevision;
   return {
     account: currentAccount,
+    isCurrent: () => accountRevision === revision,
     assertCurrent: () => {
       if (accountRevision !== revision) {
         throw new Error("Your account changed. Try again.");

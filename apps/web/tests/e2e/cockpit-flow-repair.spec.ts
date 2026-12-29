@@ -23,6 +23,14 @@ test.beforeEach(async ({ page }) => {
   await stubParseCaptureRoute(page);
 });
 
+async function setPlanTime(page: Page, hour: number) {
+  const time = await page.evaluate(
+    (h) => new Date(2026, 11, 24, h, 15).getTime(),
+    hour,
+  );
+  await page.clock.setFixedTime(time);
+}
+
 async function goToStage(page: Page, stage: RegExp) {
   await page
     .getByRole("navigation", { name: "Workflow stages" })
@@ -35,6 +43,25 @@ async function goToStage(page: Page, stage: RegExp) {
 // capture -> cross to triage -> Sort journey (shared helper).
 async function captureTask(page: Page, title: string) {
   await cockpitCaptureAndSort(page, title);
+}
+
+async function carryForwardAndOpenPlan(page: Page, title: string) {
+  await page.getByRole("button", { name: "Carry forward" }).click();
+  // The decision belongs to the current review. Save and the other cards
+  // stay reachable until the person chooses to leave.
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          JSON.parse(sessionStorage.getItem("lifeos.phase2.workflow") ?? "{}")
+            .reviewLog,
+      ),
+    )
+    .toContain(`Carried forward: ${title}`);
+  await expect(page).toHaveURL(/\/review$/);
+  await expect(page.getByRole("button", { name: "Save review" })).toBeVisible();
+  await goToStage(page, /Plan/);
+  await expect(page).toHaveURL(/\/calendar$/);
 }
 
 async function planTaskAtEight(page: Page, title: string) {
@@ -133,8 +160,7 @@ test("stuck execution is recoverable from review", async ({ page }) => {
   await expect(page).toHaveURL(/\/review$/);
   await expect(page.getByText("Stuck execution repair item")).toBeVisible();
 
-  await page.getByRole("button", { name: "Carry forward" }).click();
-  await expect(page).toHaveURL(/\/calendar$/);
+  await carryForwardAndOpenPlan(page, "Stuck execution repair item");
   await expect(
     page.getByRole("button", { name: /^Stuck execution repair item/ }),
   ).toBeVisible();
@@ -157,8 +183,7 @@ test("skipped execution is recoverable from review", async ({ page }) => {
   await expect(page).toHaveURL(/\/review$/);
   await expect(page.getByText("Skipped execution repair item")).toBeVisible();
 
-  await page.getByRole("button", { name: "Carry forward" }).click();
-  await expect(page).toHaveURL(/\/calendar$/);
+  await carryForwardAndOpenPlan(page, "Skipped execution repair item");
   await expect(
     page.getByRole("button", { name: /^Skipped execution repair item/ }),
   ).toBeVisible();
@@ -293,6 +318,10 @@ test("placing a task supersedes its parse-created proposal — one block, zero a
 test("plan exposes local proposal edit, reject, and accept controls", async ({
   page,
 }) => {
+  // An afternoon retry must skip closed hours and preserve the minutes.
+  await page.clock.setFixedTime(
+    await page.evaluate(() => new Date(2026, 8, 16, 16, 55).getTime()),
+  );
   await captureTask(page, "Proposal parity repair item");
   await page.getByRole("button", { name: "Do today" }).click();
   await goToStage(page, /Plan/);
@@ -312,9 +341,95 @@ test("plan exposes local proposal edit, reject, and accept controls", async ({
     .click();
   await page.getByRole("button", { name: "Draft block" }).click();
   await expect(page.getByText("Proposal drafted locally")).toBeVisible();
-  await page.getByRole("button", { name: "Accept" }).first().click();
+  await expect(page.getByTestId("proposal-duration")).toContainText("4:55p");
+  await page.getByRole("button", { name: "Accept local", exact: true }).click();
 
   await expect(
     page.getByRole("button", { name: "Start focusing" }),
   ).toBeVisible();
+});
+
+test("a later title in a second tab survives both tabs reloading", async ({
+  page,
+  context,
+}) => {
+  const original = "Draft a practice schedule";
+  await captureTask(page, original);
+  // Begin with the same tab snapshot, as when duplicating a tab. The two
+  // pages have independent session storage and the same device draft store.
+  const key = "lifeos.phase2.workflow";
+  const initial = await page.evaluate(
+    (key) => sessionStorage.getItem(key),
+    key,
+  );
+  expect(initial).toBeTruthy();
+  const other = await context.newPage();
+  await stubParseCaptureRoute(other);
+  await other.addInitScript(
+    ([key, snapshot]) => {
+      if (!sessionStorage.getItem(key)) sessionStorage.setItem(key, snapshot);
+    },
+    [key, initial!] as const,
+  );
+  await other.goto("/triage");
+  const title = (p: Page, name: string) =>
+    p.getByRole("heading", { name, exact: true });
+  await expect(title(other, original)).toBeVisible();
+
+  async function edit(p: Page, value: string) {
+    const adjust = p.locator("details").filter({ hasText: "Adjust draft" });
+    if (!(await adjust.getByLabel("Title").isVisible())) {
+      await adjust.getByText("Adjust draft").click();
+    }
+    await adjust.getByLabel("Title").fill(value);
+    await p.getByRole("button", { name: "Save edits" }).click();
+    await expect(title(p, value)).toBeVisible();
+  }
+
+  await edit(page, "Outline the schedule");
+  await edit(page, "Prepare a draft schedule");
+  const last = "Check the updated schedule";
+  await edit(other, last);
+  await other.reload();
+  await expect(title(other, last)).toBeVisible();
+  await page.reload();
+  await expect(title(page, last)).toBeVisible();
+});
+
+test("an evening draft explains when no open hours remain", async ({
+  page,
+}) => {
+  await setPlanTime(page, 14);
+  await captureTask(page, "Evening paper folding");
+  await page.getByRole("button", { name: "Do today" }).click();
+  await goToStage(page, /Plan/);
+  await page.getByRole("button", { name: "Reject" }).first().click();
+  await setPlanTime(page, 19);
+  await page.getByRole("button", { name: "Evening paper folding" }).click();
+  await expect(
+    page.getByRole("button", { name: "Draft block" }),
+  ).toBeDisabled();
+  await expect(page.getByText("No open hours left today.")).toBeVisible();
+  await expect(page.getByTestId("proposal-duration")).toHaveCount(0);
+});
+
+test("expired proposals stay unplaced and explain the refusal", async ({
+  page,
+}) => {
+  await setPlanTime(page, 14);
+  await captureTask(page, "Evening paper folding");
+  await page.getByRole("button", { name: "Do today" }).click();
+  await goToStage(page, /Plan/);
+  await expect(page.getByTestId("proposal-duration")).toBeVisible();
+
+  await setPlanTime(page, 19);
+  await page.getByRole("button", { name: "Accept local" }).click();
+  await expect(
+    page.getByText("That time has passed. Pick an open hour instead."),
+  ).toBeVisible();
+  await expect(page.getByText("Placed on the hour rail")).toHaveCount(0);
+  await expect(page.getByTestId("proposal-duration")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Start focusing" }),
+  ).toHaveCount(0);
 });

@@ -45,12 +45,20 @@ import {
   ACCOUNT_NEEDS_APP_UPDATE,
   ACCOUNT_SAVE_FAILED,
   SIGNED_OUT_SAVING_ON_THIS_DEVICE,
+  savedOnThisDeviceBanner,
 } from "@/lib/statusVocabulary";
 import { STORAGE_KEY } from "@/lib/workflowContext/reducerCore";
-import { setDeviceAccount } from "@/lib/durability/deviceAccount";
+import {
+  getDeviceAccount,
+  setDeviceAccount,
+} from "@/lib/durability/deviceAccount";
 import { resolveDeviceSaveNotice } from "@/lib/deviceSaveNotice";
 import { PersistenceWriteError } from "@/lib/persistenceFailureKind";
-import { snapshotCursor } from "@/lib/workflowContext/snapshotOwnership";
+import {
+  bindSnapshotAccount,
+  trackSnapshotChanges,
+  snapshotCursor,
+} from "@/lib/workflowContext/snapshotOwnership";
 import {
   acceptLatestDraft,
   captureWorkflow,
@@ -162,6 +170,7 @@ const {
   mockListOverrideRecords,
   mockListDurationProfiles,
   mockListSuggestionRecords,
+  mockSyncQueuedCapture,
   mockSyncJournaledCapture,
   mockSyncJournaledWin,
   mockSyncJournaledReviewEntry,
@@ -179,6 +188,7 @@ const {
   mockListOverrideRecords: vi.fn(),
   mockListDurationProfiles: vi.fn(),
   mockListSuggestionRecords: vi.fn(),
+  mockSyncQueuedCapture: vi.fn(),
   mockSyncJournaledCapture: vi.fn(),
   mockSyncJournaledWin: vi.fn(),
   mockSyncJournaledReviewEntry: vi.fn(),
@@ -225,6 +235,7 @@ vi.mock("@/lib/data/workflow", async () => {
     listOverrideRecords: mockListOverrideRecords,
     listDurationProfiles: mockListDurationProfiles,
     listSuggestionRecords: mockListSuggestionRecords,
+    syncQueuedCapture: mockSyncQueuedCapture,
     syncJournaledCapture: mockSyncJournaledCapture,
     syncJournaledTaskDraftAccept: vi
       .fn()
@@ -284,6 +295,8 @@ it("resumes a local session task after confirmed sign-out but refuses an account
   expect(observedWorkflow.resolveSessionTaskId(PRESYNCED_TASK_ID)).toBeNull();
 });
 
+// The provider intentionally remounts its children at an owner boundary.
+const retrySettlements = vi.fn();
 function Harness() {
   observedWorkflow = useWorkflow();
   const {
@@ -378,6 +391,7 @@ function Harness() {
         type="button"
         onClick={() => {
           void retryPendingAccountWrites().then(() => {
+            retrySettlements();
             setRetrySettledCount((count) => count + 1);
           });
         }}
@@ -389,6 +403,7 @@ function Harness() {
 }
 
 beforeEach(async () => {
+  retrySettlements.mockClear();
   authListener.callback = null;
 
   mockGetUser.mockReset().mockResolvedValue({
@@ -443,6 +458,7 @@ beforeEach(async () => {
   mockListSuggestionRecords
     .mockReset()
     .mockResolvedValue({ provider: "supabase", suggestionRecords: [] });
+  mockSyncQueuedCapture.mockReset();
   mockSyncJournaledCapture.mockReset();
   mockSyncJournaledWin.mockReset();
   mockSyncJournaledReviewEntry.mockReset();
@@ -464,6 +480,233 @@ afterEach(async () => {
   window.sessionStorage.clear();
   await clearPendingWrites();
 });
+
+it("keeps an unassigned draft hidden and intact when a second copy exceeds quota", async () => {
+  seedSessionStorageWithPresyncedTask();
+  const seed = JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!);
+  const drafts = [
+    {
+      id: "prior-draft",
+      user_id: "legacy-parser",
+      capture_item_id: "prior-capture",
+      area_id: seed.areas[0].id,
+      title: "Private legacy draft",
+      description: null,
+      confidence: 0.8,
+      estimated_minutes_low: 30,
+      estimated_minutes_high: 60,
+      first_tiny_step: "Open the calendar",
+      breakdown: null,
+      person_mentions: [],
+      is_commitment: false,
+      status: "pending",
+      created_at: "2026-12-23T08:00:00.000Z",
+    },
+  ];
+  window.sessionStorage.setItem(
+    STORAGE_KEY,
+    JSON.stringify({ ...seed, taskDrafts: drafts }),
+  );
+  const write = Storage.prototype.setItem;
+  let attempts = 0;
+  const spy = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(function (this: Storage, key, value) {
+      if (key.startsWith(STORAGE_KEY + ".unassigned.")) {
+        attempts++;
+        throw new DOMException("Full", "QuotaExceededError");
+      }
+      write.call(this, key, value);
+    });
+  try {
+    render(
+      <WorkflowProvider>
+        <Harness />
+      </WorkflowProvider>,
+    );
+    await waitFor(() => expect(attempts).toBeGreaterThan(0));
+    expect(observedWorkflow?.state.taskDrafts).toEqual([]);
+    const persisted = JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!);
+    expect(persisted.taskDrafts).toEqual(drafts);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it.each([
+  "online edit",
+  "direct rejection",
+  "newer edit",
+  "failed rejection",
+] as const)(
+  "respects the account decision and retires only the confirmed proposal change (%s)",
+  async (path) => {
+    seedSessionStorageWithPresyncedTask();
+    const task = {
+      ...JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!).tasks[0],
+      area_id: PERSISTED_AREA.id,
+      first_tiny_step: "Open notes",
+    };
+    const proposal = {
+      id: "88888888-8888-4888-8888-888888888881",
+      task_id: PRESYNCED_TASK_ID,
+      area_id: PERSISTED_AREA.id,
+      user_id: PERSISTED_AREA.user_id,
+      status: "proposed",
+      proposed_start: "2027-01-01T10:00:00.000Z",
+      proposed_end: "2027-01-01T11:00:00.000Z",
+      rationale_json: { note: "Synthetic" },
+      conflict_flag: false,
+      created_at: "2026-08-01T00:00:00.000Z",
+    };
+    mockListAreas.mockResolvedValue({
+      provider: "supabase",
+      areas: [PERSISTED_AREA],
+    });
+    mockListExecutionReviewItems.mockResolvedValue({
+      provider: "supabase",
+      tasks: [task],
+      blocks: [],
+      sessions: [],
+      reviewEntries: [],
+    });
+    const read = (status: string) =>
+      mockListPlanningItems.mockResolvedValue({
+        provider: "supabase",
+        proposals: [{ ...proposal, status }],
+      });
+    read("proposed");
+    const api = await import("@/lib/data/workflow");
+    const { ProposalAlreadyDecidedError } =
+      await import("@/lib/workflow/droppedProposal");
+    const decide = async () => {
+      read("accepted");
+      throw new ProposalAlreadyDecidedError();
+    };
+    let offline = true;
+    const edit = vi
+      .spyOn(api, "editTimeBlockProposal")
+      .mockImplementation(async () => {
+        if (offline) throw new Error("offline");
+        return decide();
+      });
+    const reject = vi
+      .spyOn(api, "rejectTimeBlockProposal")
+      .mockImplementation(decide);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      render(
+        <WorkflowProvider>
+          <Harness />
+        </WorkflowProvider>,
+      );
+      const current = () =>
+        observedWorkflow.state.timeBlockProposals.find(
+          (p) => p.id === proposal.id,
+        );
+      await waitFor(() => expect(current()?.status).toBe("proposed"));
+      if (path === "failed rejection") {
+        reject.mockRejectedValueOnce(new Error("offline"));
+        await act(async () => {
+          expect(await observedWorkflow.rejectLocalProposal(proposal.id)).toBe(
+            false,
+          );
+        });
+        expect(reject).toHaveBeenCalledTimes(1);
+        expect(current()?.status).toBe("proposed");
+        expect(await listPendingWrites("proposal_edit")).toEqual([]);
+        return;
+      }
+      if (path === "newer edit") {
+        edit.mockImplementationOnce(async () => {
+          await held;
+          return decide();
+        });
+        const first = {
+          proposed_start: "2027-01-01T14:00:00.000Z",
+          proposed_end: "2027-01-01T15:00:00.000Z",
+          rationale: "Later",
+        };
+        const second = { ...first, proposed_end: "2027-01-01T16:00:00.000Z" };
+        act(() => observedWorkflow.editLocalProposal(proposal.id, first));
+        await waitFor(() => expect(edit).toHaveBeenCalledTimes(1));
+        act(() => observedWorkflow.editLocalProposal(proposal.id, second));
+        await waitFor(async () =>
+          expect(await listPendingWrites("proposal_edit")).toHaveLength(2),
+        );
+        const reads = mockListPlanningItems.mock.calls.length;
+        release();
+        await waitFor(async () => {
+          expect(mockListPlanningItems.mock.calls.length).toBeGreaterThan(
+            reads,
+          );
+          expect(await listPendingWrites("proposal_edit")).toMatchObject([
+            {
+              last_attempt_failed: true,
+              payload: { proposed_end: second.proposed_end },
+            },
+          ]);
+        });
+        expect(current()).toMatchObject({
+          status: "edited",
+          proposed_start: second.proposed_start,
+          proposed_end: second.proposed_end,
+        });
+        return;
+      }
+      if (path === "online edit") {
+        act(() =>
+          observedWorkflow.editLocalProposal(proposal.id, {
+            proposed_start: "2027-01-01T14:00:00.000Z",
+            proposed_end: "2027-01-01T15:00:00.000Z",
+            rationale: "Later",
+          }),
+        );
+        await waitFor(async () => {
+          expect(current()?.status).toBe("edited");
+          expect(edit).toHaveBeenCalled();
+          expect(await listPendingWrites("proposal_edit")).toMatchObject([
+            { last_attempt_failed: true },
+          ]);
+        });
+        const attempts = edit.mock.calls.length;
+        offline = false;
+        act(() => {
+          window.dispatchEvent(new Event("online"));
+        });
+        await waitFor(() =>
+          expect(edit.mock.calls.length).toBeGreaterThan(attempts),
+        );
+      } else {
+        await act(async () => {
+          expect(await observedWorkflow.rejectLocalProposal(proposal.id)).toBe(
+            false,
+          );
+        });
+        expect(reject).toHaveBeenCalledTimes(1);
+      }
+      await waitFor(() => {
+        expect(current()).toMatchObject({
+          status: "accepted",
+          proposed_start: proposal.proposed_start,
+          proposed_end: proposal.proposed_end,
+        });
+        expect(observedWorkflow.syncStatus.pendingLocalChanges).toBeFalsy();
+        expect(
+          screen.getByTestId("proposal-decision-notice"),
+        ).toHaveTextContent("already decided");
+      });
+      expect(await listPendingWrites()).toEqual([]);
+    } finally {
+      release();
+      edit.mockRestore();
+      reject.mockRestore();
+    }
+  },
+);
 
 it.each(["immediate", "online", "other tab", "old undo"] as const)(
   "S1: the mounted provider clears a refused placement and keeps Done after reload (%s)",
@@ -903,6 +1146,248 @@ describe("#960 defects 1+2: a session arriving without a remount drains the jour
     }
   });
 
+  it.each([true, false])(
+    "does not deliver an area-free thought during signed-out posture (null user %s)",
+    async (nullUser) => {
+      if (nullUser)
+        mockGetUser.mockResolvedValue({ data: { user: null }, error: null });
+      render(
+        <WorkflowProvider>
+          <Harness />
+        </WorkflowProvider>,
+      );
+      await waitFor(() =>
+        expect(observedWorkflow.syncStatus.signedOut).toBe(true),
+      );
+      act(() =>
+        observedWorkflow.submitCaptureText("Synthetic private note", null),
+      );
+      await waitFor(async () =>
+        expect(await listPendingWrites("capture")).toHaveLength(1),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("sync-message")).toHaveTextContent(
+          savedOnThisDeviceBanner("Your capture"),
+        ),
+      );
+      await act(async () => {
+        await observedWorkflow.retryPendingAccountWrites();
+      });
+      expect(mockSyncJournaledCapture).not.toHaveBeenCalled();
+      expect(await listPendingWrites("capture")).toHaveLength(1);
+    },
+  );
+
+  it("resumes area-free captures after a verified read without another auth event", async () => {
+    mockSyncJournaledCapture.mockResolvedValue({
+      provider: "supabase",
+      captureId: "77777777-7777-4777-8777-777777777777",
+    });
+    render(
+      <WorkflowProvider>
+        <Harness />
+      </WorkflowProvider>,
+    );
+    await waitFor(() =>
+      expect(observedWorkflow.syncStatus.signedOut).toBe(true),
+    );
+    await act(async () => {
+      await observedWorkflow.refreshPersistedWorkflow();
+    });
+    await waitFor(() =>
+      expect(observedWorkflow.syncStatus.signedOut).toBe(false),
+    );
+    act(() =>
+      observedWorkflow.submitCaptureText("After a verified read", null),
+    );
+    await waitFor(() =>
+      expect(mockSyncJournaledCapture).toHaveBeenCalledTimes(1),
+    );
+    await waitFor(async () =>
+      expect(await listPendingWrites("capture")).toHaveLength(0),
+    );
+  });
+
+  it.each(["online", "TOKEN_REFRESHED", "SIGNED_IN"] as const)(
+    "rechecks a paused account after network failure and delivers its review once on %s",
+    async (event) => {
+      render(
+        <WorkflowProvider>
+          <Harness />
+        </WorkflowProvider>,
+      );
+      await waitFor(() =>
+        expect(observedWorkflow.syncStatus.signedOut).toBe(true),
+      );
+      const row = await journalReviewWrite({
+        workflowAreaId: null,
+        persistedAreaId: null,
+        reviewType: "daily",
+        periodStart: "2026-10-22",
+        periodEnd: "2026-10-22",
+        summaryJson: {},
+      });
+      expect(row.owner_user_id).toBe(PERSISTED_AREA.user_id);
+      mockListAreas.mockRejectedValueOnce(
+        new TypeError("Synthetic network failure"),
+      );
+      await act(async () => {
+        await observedWorkflow.retryPendingAccountWrites();
+      });
+      expect(observedWorkflow.syncStatus.account).toBe("sync-error");
+      expect(mockSyncJournaledReviewEntry).not.toHaveBeenCalled();
+      expect(await listPendingWritesActual("review")).toEqual([row]);
+      const owners: ReturnType<typeof getDeviceAccount>[] = [];
+      mockSyncJournaledReviewEntry.mockImplementation(async () => {
+        owners.push(getDeviceAccount());
+        return { provider: "supabase", userId: PERSISTED_AREA.user_id };
+      });
+      mockListAreas.mockResolvedValue({
+        provider: "supabase",
+        areas: [PERSISTED_AREA],
+      });
+      const reads = mockListPendingWrites.mock.results.length;
+      const passes = mockListAreas.mock.calls.length;
+      await act(async () => {
+        if (event === "online") window.dispatchEvent(new Event("online"));
+        else
+          authListener.callback?.(event, {
+            user: { id: PERSISTED_AREA.user_id },
+          });
+      });
+      await waitFor(async () =>
+        expect(await listPendingWritesActual("review")).toHaveLength(0),
+      );
+      await settleJournalReads(reads);
+      expect(mockListAreas.mock.calls.length - passes).toBe(1);
+      expect(owners).toEqual([PERSISTED_AREA.user_id]);
+      expect(mockSyncJournaledReviewEntry).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("coalesces token renewals during a failed paused read into one retry", async () => {
+    render(
+      <WorkflowProvider>
+        <Harness />
+      </WorkflowProvider>,
+    );
+    await waitFor(() =>
+      expect(observedWorkflow.syncStatus.signedOut).toBe(true),
+    );
+    const before = mockListAreas.mock.calls.length;
+    const renew = () =>
+      authListener.callback?.("TOKEN_REFRESHED", {
+        user: { id: PERSISTED_AREA.user_id },
+      });
+    mockListAreas
+      .mockImplementationOnce(async () => {
+        renew();
+        renew();
+        throw new TypeError("Synthetic server error");
+      })
+      .mockImplementationOnce(async () => {
+        renew();
+        return { provider: "supabase", areas: [PERSISTED_AREA] };
+      });
+    await act(async () => {
+      await observedWorkflow.retryPendingAccountWrites();
+    });
+    await waitFor(() =>
+      expect(observedWorkflow.syncStatus.account).toBe("synced"),
+    );
+    expect(mockListAreas.mock.calls.length - before).toBe(2);
+  });
+
+  it("keeps account proposals unchanged when direct delivery is paused", async () => {
+    seedSessionStorageWithPresyncedTask();
+    const seed = JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!);
+    seed.tasks[0].first_tiny_step = "Open notes";
+    const proposal = {
+      id: "88888888-8888-4888-8888-888888888881",
+      task_id: PRESYNCED_TASK_ID,
+      area_id: "area-main-job",
+      user_id: PERSISTED_AREA.user_id,
+      status: "proposed",
+      proposed_start: "2027-01-01T10:00:00.000Z",
+      proposed_end: "2027-01-01T11:00:00.000Z",
+      rationale: "Synthetic",
+      conflict_flag: false,
+      created_at: "2026-08-01T00:00:00.000Z",
+    };
+    seed.timeBlockProposals = [proposal];
+    window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
+    render(
+      <WorkflowProvider>
+        <Harness />
+      </WorkflowProvider>,
+    );
+    await waitFor(() =>
+      expect(observedWorkflow.syncStatus.signedOut).toBe(true),
+    );
+    const rows = observedWorkflow.state.timeBlockProposals;
+    expect(rows).toMatchObject([{ id: proposal.id, status: "proposed" }]);
+    await act(async () => {
+      expect(await observedWorkflow.rejectLocalProposal(proposal.id)).toBe(
+        false,
+      );
+    });
+    expect(observedWorkflow.state.timeBlockProposals).toEqual(rows);
+    await act(async () => {
+      expect(
+        await observedWorkflow.createLocalProposalForTask({
+          taskId: PRESYNCED_TASK_ID,
+          proposedStart: proposal.proposed_start,
+          proposedEnd: proposal.proposed_end,
+          rationale: "New time",
+        }),
+      ).toBe(false);
+    });
+    expect(observedWorkflow.state.timeBlockProposals).toEqual(rows);
+    expect(observedWorkflow.syncStatus.message).toContain(
+      "Confirm your account",
+    );
+  });
+  it("leaves area-free journal work untouched during a signed-out reconnect", async () => {
+    render(
+      <WorkflowProvider>
+        <Harness />
+      </WorkflowProvider>,
+    );
+    await waitFor(() =>
+      expect(observedWorkflow.syncStatus.signedOut).toBe(true),
+    );
+    await journalReviewWrite({
+      workflowAreaId: null,
+      persistedAreaId: null,
+      reviewType: "daily",
+      periodStart: "2026-10-21",
+      periodEnd: "2026-10-21",
+      summaryJson: {},
+    });
+    const before = await listPendingWritesActual("review");
+    expect(before).toHaveLength(1);
+    const reads = mockListPendingWrites.mock.results.length;
+    const areas = mockListAreas.mock.calls.length;
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(() =>
+      expect(mockListAreas.mock.calls.length).toBeGreaterThan(areas),
+    );
+    await settleJournalReads(reads);
+    // A new win asks for replay even while the area read is signed out.
+    // Await its entire save so the guard is exercised independently of online.
+    await act(async () => {
+      await observedWorkflow.confirmWin({
+        taskId: PRESYNCED_TASK_ID,
+        title: "Synthetic paused win",
+      });
+    });
+    await settleJournalReads(reads);
+    expect(mockSyncJournaledWin).not.toHaveBeenCalled();
+    expect(mockSyncJournaledReviewEntry).not.toHaveBeenCalled();
+    expect(await listPendingWritesActual("review")).toEqual(before);
+  });
   it("journals a capture and a win while signed out, then delivers both once SIGNED_IN fires with no remount", async () => {
     // A task from an earlier signed-in session is already mirrored to this
     // tab's storage — the realistic shape of "signed out right now, but the
@@ -925,6 +1410,8 @@ describe("#960 defects 1+2: a session arriving without a remount drains the jour
     );
     expect(mockListAreas).toHaveBeenCalledTimes(1);
 
+    act(() => observedWorkflow.setSelectedAreaId("area-main-job"));
+    expect(observedWorkflow.selectedAreaId).toBe("area-main-job");
     // A capture with an area selected, made while still signed out — the
     // exact #960 defect 3 window (a client exists, but the area cannot
     // resolve because defect 1 left `persistedAreasRef` empty).
@@ -3812,6 +4299,82 @@ describe("W3-16 #1: pending work never crosses to another account", () => {
     ).toBeUndefined();
   });
 
+  it("delivers both owned reviews once through A to B to A", async () => {
+    const ownerA = PERSISTED_AREA.user_id;
+    const deliveries: unknown[][] = [];
+    const keys: string[] = [];
+    let current = ownerA;
+    for (const [owner, day] of [
+      [ownerA, "2026-10-21"],
+      [ACCOUNT_B_USER, "2026-10-22"],
+    ] as const) {
+      setDeviceAccount(owner);
+      const queued = await journalReviewWrite({
+        workflowAreaId: null,
+        persistedAreaId: null,
+        reviewType: "daily",
+        periodStart: day,
+        periodEnd: day,
+        summaryJson: {},
+      });
+      expect(queued.owner_user_id).toBe(owner);
+      keys.push(queued.client_write_id);
+    }
+    expect(keys[0]).not.toBe(keys[1]);
+    setDeviceAccount(ownerA);
+    mockSyncJournaledReviewEntry.mockImplementation(async (client, row) => {
+      const deviceOwner = getDeviceAccount();
+      const { data } = await client.auth.getUser();
+      deliveries.push([
+        deviceOwner,
+        data.user.id,
+        row.period_start,
+        row.client_write_id,
+      ]);
+      return { provider: "supabase", userId: data.user.id };
+    });
+    mockListAreas.mockResolvedValue({
+      provider: "supabase",
+      areas: [PERSISTED_AREA],
+    });
+    render(
+      <WorkflowProvider>
+        <Harness />
+      </WorkflowProvider>,
+    );
+    await waitFor(() =>
+      expect(deliveries).toEqual([[ownerA, ownerA, "2026-10-21", keys[0]]]),
+    );
+    await waitFor(async () =>
+      expect(
+        (await listPendingWritesActual("review")).map((r) => r.owner_user_id),
+      ).toEqual([ACCOUNT_B_USER]),
+    );
+    for (const area of [ACCOUNT_B_AREA, PERSISTED_AREA]) {
+      current = area.user_id;
+      mockGetUser.mockResolvedValue({
+        data: { user: { id: current } },
+        error: null,
+      });
+      mockListAreas.mockResolvedValue({ provider: "supabase", areas: [area] });
+      await act(async () => {
+        authListener.callback?.("SIGNED_IN", { user: { id: current } });
+      });
+      await waitFor(() =>
+        expect(observedWorkflow.state.snapshotOwnership?.userId).toBe(current),
+      );
+      await act(async () => {
+        await observedWorkflow.retryPendingAccountWrites();
+      });
+      await waitFor(async () =>
+        expect(await listPendingWritesActual("review")).toHaveLength(0),
+      );
+    }
+    expect(deliveries).toEqual([
+      [ownerA, ownerA, "2026-10-21", keys[0]],
+      [ACCOUNT_B_USER, ACCOUNT_B_USER, "2026-10-22", keys[1]],
+    ]);
+  });
   it("reconnect discovers a new account before its auth event, rehydrates it and delivers only its work", async () => {
     const dayA = "2026-10-21",
       dayB = "2026-10-22";
@@ -3988,12 +4551,23 @@ describe("W3-16 #1: pending work never crosses to another account", () => {
     await waitFor(() => expect(mockSyncJournaledCapture).toHaveBeenCalled());
 
     // A signs out.
+    expect(observedWorkflow.state.captureItems.length).toBeGreaterThan(0);
     mockGetUser.mockResolvedValue({ data: { user: null }, error: null });
     mockListAreas.mockRejectedValue(SIGNED_OUT_ERROR());
     await act(async () => {
       authListener.callback?.("SIGNED_OUT", null);
       await Promise.resolve();
     });
+
+    expect(observedWorkflow.state.captureItems).toEqual([]);
+    expect(observedWorkflow.state.tasks).toEqual([]);
+    expect(screen.getByTestId("capture-area")).toBeEmptyDOMElement();
+    const detached = JSON.parse(
+      window.sessionStorage.getItem(STORAGE_KEY) ?? "{}",
+    );
+    expect(detached.captureItems ?? []).toEqual([]);
+    expect(detached.tasks ?? []).toEqual([]);
+    expect(await listPendingWrites("capture")).toHaveLength(1);
 
     // B signs in on the same device, without a remount ...
     mockGetUser.mockResolvedValue({
@@ -4507,13 +5081,15 @@ describe("W3-16 #4: reconnect keeps a closed day closed until the account confir
       expect(closedDayTiers().account).toContain(day);
 
       mockListExecutionReviewItems.mockResolvedValue(accountReviewRead());
+      const priorCounter = screen.getByTestId("retry-settled-count");
+      expect(priorCounter).toHaveTextContent("1");
       await changeOwner(PERSISTED_AREA.user_id);
+      expect(priorCounter.isConnected).toBe(false);
+      expect(screen.getByTestId("retry-settled-count")).toHaveTextContent("0");
       fireEvent.click(screen.getByText("Retry pending writes"));
-      await waitFor(() =>
-        expect(screen.getByTestId("retry-settled-count")).toHaveTextContent(
-          "2",
-        ),
-      );
+      await waitFor(() => expect(retrySettlements).toHaveBeenCalledTimes(2));
+      expect(screen.getByTestId("retry-settled-count")).toHaveTextContent("1");
+      expect(await listPendingWritesActual("review")).toHaveLength(0);
       await settleJournalReads(0);
       expect(closedDayTiers().account).not.toContain(day);
       expect(closedDayTiers().journalled).not.toContain(day);
@@ -4598,13 +5174,15 @@ describe("W3-16 #4: reconnect keeps a closed day closed until the account confir
       expect(closedDayTiers().journalled?.includes(day)).toBe(
         deliveredTo === "B",
       );
+      const priorCounter = screen.getByTestId("retry-settled-count");
+      expect(priorCounter).toHaveTextContent("1");
       await changeOwner(PERSISTED_AREA.user_id);
+      expect(priorCounter.isConnected).toBe(false);
+      expect(screen.getByTestId("retry-settled-count")).toHaveTextContent("0");
       fireEvent.click(screen.getByText("Retry pending writes"));
-      await waitFor(() =>
-        expect(screen.getByTestId("retry-settled-count")).toHaveTextContent(
-          "2",
-        ),
-      );
+      await waitFor(() => expect(retrySettlements).toHaveBeenCalledTimes(2));
+      expect(screen.getByTestId("retry-settled-count")).toHaveTextContent("1");
+      expect(await listPendingWritesActual("review")).toHaveLength(0);
       await settleJournalReads(0);
       expect(closedDayTiers().account).not.toContain(day);
       expect(closedDayTiers().journalled?.includes(day)).toBe(
@@ -5073,3 +5651,823 @@ describe("the read after a delivery tells the truth about the account", () => {
     },
   );
 });
+
+import {
+  listStoredTaskDrafts,
+  reconcileStoredTaskDrafts,
+  clearStoredTaskDrafts,
+} from "@/lib/durability/draftStore";
+
+import {
+  readRunningSession,
+  writeRunningSession,
+  clearRunningSession,
+} from "@/lib/execute/runningSession";
+import { serializeTabSnapshot } from "@/lib/workflowContext/reducerCore";
+
+it("upgrades an open owner-bound trial tab before a fresh tab reads its draft", async () => {
+  await clearStoredTaskDrafts();
+  mockListAreas.mockResolvedValue({
+    provider: "supabase",
+    areas: [PERSISTED_AREA],
+  });
+  const owner = PERSISTED_AREA.user_id;
+  const seed = bindSnapshotAccount(
+    captureWorkflow(workflowSeed(), "Schedule the synthetic review"),
+    owner,
+  );
+  const draft = seed.taskDrafts[0]!;
+  expect(draft.status).toBe("pending");
+  // Trial snapshots have snapshotOwnership but no draftOwner stamp.
+  window.sessionStorage.setItem(STORAGE_KEY, serializeTabSnapshot(seed));
+  const first = render(
+    <WorkflowProvider>
+      <Harness />
+    </WorkflowProvider>,
+  );
+  try {
+    await waitFor(() => expect(getDeviceAccount()).toBe(owner));
+    await waitFor(() =>
+      expect(observedWorkflow.state.taskDrafts.map((d) => d.id)).toContain(
+        draft.id,
+      ),
+    );
+    await waitFor(async () =>
+      expect((await listStoredTaskDrafts()).map((d) => d.id)).toContain(
+        draft.id,
+      ),
+    );
+    first.unmount();
+    window.sessionStorage.clear();
+    const fresh = render(
+      <WorkflowProvider>
+        <Harness />
+      </WorkflowProvider>,
+    );
+    try {
+      await waitFor(() =>
+        expect(observedWorkflow.state.taskDrafts.map((d) => d.id)).toEqual([
+          draft.id,
+        ]),
+      );
+    } finally {
+      fresh.unmount();
+    }
+  } finally {
+    await clearStoredTaskDrafts();
+  }
+});
+
+it("cannot save A's running clock as B during the switch", async () => {
+  seedSessionStorageWithPresyncedTask();
+  const owner = PERSISTED_AREA.user_id;
+  const other = "99999999-9999-4999-8999-999999999999";
+  const seed = bindSnapshotAccount(
+    {
+      ...workflowSeed(),
+      ...JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!),
+    },
+    owner,
+  );
+  seed.tasks[0].first_tiny_step = "Open notes";
+  window.sessionStorage.setItem(STORAGE_KEY, serializeTabSnapshot(seed));
+  const view = render(
+    <WorkflowProvider>
+      <Harness />
+    </WorkflowProvider>,
+  );
+  try {
+    await waitFor(() =>
+      expect(observedWorkflow.resolveSessionTaskId(PRESYNCED_TASK_ID)).toBe(
+        PRESYNCED_TASK_ID,
+      ),
+    );
+    const identity = {
+      sessionId: "55555555-5555-4555-8555-555555555555",
+      startedAtMs: Date.now(),
+    };
+    act(() => {
+      expect(
+        observedWorkflow.startTaskSession(PRESYNCED_TASK_ID, identity),
+      ).toBe(true);
+    });
+    writeRunningSession({
+      ...identity,
+      activeTaskId: PRESYNCED_TASK_ID,
+      running: true,
+      remaining: 1200,
+      total: 1500,
+    });
+    expect(readRunningSession()?.sessionId).toBe(identity.sessionId);
+    expect(observedWorkflow.state.executionSessions).toHaveLength(1);
+    mockGetUser.mockResolvedValue({
+      data: { user: { id: other } },
+      error: null,
+    });
+    await act(async () => {
+      authListener.callback?.("SIGNED_IN", { user: { id: other } });
+    });
+    await waitFor(() => expect(getDeviceAccount()).toBe(other));
+    expect(readRunningSession()?.activeTaskId).toBe(PRESYNCED_TASK_ID);
+    expect(observedWorkflow.resolveSessionTaskId(PRESYNCED_TASK_ID)).toBeNull();
+    await act(async () => {
+      expect(await observedWorkflow.markSession("completed", 5)).toBe(
+        "not-an-outcome",
+      );
+    });
+    expect(observedWorkflow.state.executionSessions).toHaveLength(0);
+  } finally {
+    view.unmount();
+    clearRunningSession();
+  }
+});
+
+it.each(["normal", "typed", "blocked"] as const)(
+  "protects a project, capture, area and stored draft through late identity (%s)",
+  async (mode) => {
+    const typed = mode === "typed";
+    seedSessionStorageWithPresyncedTask();
+    const owner = PERSISTED_AREA.user_id;
+    const seed = bindSnapshotAccount(
+      {
+        ...workflowSeed(),
+        ...JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!),
+      },
+      owner,
+    );
+    seed.areas[0].id = "area-private-late";
+    seed.tasks[0].area_id = seed.areas[0].id;
+    const work = trackSnapshotChanges(
+      seed,
+      captureWorkflow(seed, "Delayed private capture"),
+    );
+    work.taskDrafts = [];
+    work.projects = [
+      {
+        id: "project-77",
+        title: "Private project",
+        user_id: owner,
+        area_id: seed.areas[0].id,
+        description: null,
+        status: "active",
+        created_at: seed.areas[0].created_at,
+        updated_at: seed.areas[0].created_at,
+      },
+    ];
+    // Exercise the earlier format whose only ownership marker is draftOwner.
+    const primary = typed
+      ? { ...work, draftOwner: owner, snapshotOwnership: undefined }
+      : work;
+    window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(primary));
+    const oldUrl = location.href;
+    history.replaceState(null, "", "/?area=area-private-late");
+    const drafts = [
+      {
+        id: "prior-draft",
+        user_id: "legacy-parser",
+        capture_item_id: "prior-capture",
+        area_id: seed.areas[0].id,
+        title: "Private legacy draft",
+        description: null,
+        confidence: 0.8,
+        estimated_minutes_low: 30,
+        estimated_minutes_high: 60,
+        first_tiny_step: "Open the calendar",
+        breakdown: null,
+        person_mentions: [],
+        is_commitment: false,
+        status: "pending",
+        created_at: "2026-12-23T08:00:00.000Z",
+      },
+    ];
+    await reconcileStoredTaskDrafts(drafts as typeof seed.taskDrafts, owner);
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mockGetUser.mockImplementation(async () => {
+      await wait;
+      return { data: { user: { id: owner } }, error: null };
+    });
+    function Preview() {
+      const { state } = useWorkflow();
+      return (
+        <output data-testid="private-preview">
+          {[...state.projects, ...state.taskDrafts]
+            .map((row) => row.title)
+            .join(" ")}
+          {state.captureItems.map((row) => row.raw_text).join(" ")}
+        </output>
+      );
+    }
+    try {
+      render(
+        <WorkflowProvider>
+          <Harness />
+          <Preview />
+        </WorkflowProvider>,
+      );
+      await waitFor(() => expect(mockGetUser).toHaveBeenCalled());
+      expect(screen.getByTestId("private-preview").textContent).not.toContain(
+        "Private project",
+      );
+
+      await act(async () => {
+        await listStoredTaskDrafts();
+      });
+      expect(observedWorkflow.state.taskDrafts).toHaveLength(0);
+      if (typed) {
+        fireEvent.click(screen.getByText("Capture"));
+        await waitFor(() =>
+          expect(observedWorkflow.state.captureItems.length).toBeGreaterThan(0),
+        );
+      }
+      if (mode === "blocked") {
+        const write = Storage.prototype.setItem;
+        let blocked = 0;
+        const spy = vi
+          .spyOn(Storage.prototype, "setItem")
+          .mockImplementation(function (this: Storage, key, value) {
+            if (this === window.sessionStorage && key === STORAGE_KEY) {
+              blocked++;
+              throw new DOMException("Full", "QuotaExceededError");
+            }
+            write.call(this, key, value);
+          });
+        try {
+          await act(async () => release());
+          await waitFor(() => expect(blocked).toBeGreaterThan(0));
+          await waitFor(() =>
+            expect(observedWorkflow.syncStatus.storage).toBe("blocked"),
+          );
+          expect(screen.getByTestId("private-preview")).toHaveTextContent(
+            "Private project",
+          );
+          expect(screen.queryByText(/separate copy/i)).toBeNull();
+          expect(window.sessionStorage.getItem(STORAGE_KEY)).toContain(
+            "Private project",
+          );
+        } finally {
+          spy.mockRestore();
+        }
+        return;
+      }
+      await act(async () => release());
+      if (typed) {
+        await waitFor(() =>
+          expect(
+            window.sessionStorage.getItem(STORAGE_KEY + ".held." + owner),
+          ).toContain("Private project"),
+        );
+        expect(
+          screen.getByText(/separate copy.*only while this tab is open/i),
+        ).toBeTruthy();
+        await act(async () => {
+          authListener.callback?.("SIGNED_OUT", null);
+        });
+        expect(screen.queryByText(/separate copy/i)).toBeNull();
+        return;
+      }
+      await waitFor(() =>
+        expect(
+          screen.getByText(
+            /Private project.*Private legacy draft.*Delayed private capture/,
+          ),
+        ).toBeTruthy(),
+      );
+      expect(observedWorkflow.syncStatus.storage).not.toBe("blocked");
+      expect(observedWorkflow.selectedAreaId).toBe("area-private-late");
+      expect(location.search).toContain("area=area-private-late");
+      await act(async () => {
+        authListener.callback?.("SIGNED_OUT", null);
+      });
+      expect(observedWorkflow.state.projects).toHaveLength(0);
+      expect(observedWorkflow.state.captureItems).toHaveLength(0);
+      expect(
+        window.sessionStorage.getItem(STORAGE_KEY + ".held." + owner),
+      ).toContain("Private project");
+    } finally {
+      release();
+      history.replaceState(null, "", oldUrl);
+      await clearStoredTaskDrafts();
+    }
+  },
+);
+
+import { nextId } from "@/lib/workflow/shared";
+it("keeps parked ids reserved across an unconfirmed initial session and return", async () => {
+  seedSessionStorageWithPresyncedTask();
+  const owner = PERSISTED_AREA.user_id;
+  const snapshot = bindSnapshotAccount(
+    {
+      ...workflowSeed(),
+      ...JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!),
+    },
+    owner,
+  );
+  snapshot.tasks[0].id = "task-1";
+  snapshot.tasks[0].title = "Pending original";
+  const pending = trackSnapshotChanges({ ...snapshot, tasks: [] }, snapshot);
+  window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(pending));
+  mockGetUser.mockImplementation(() => new Promise(() => {}));
+  render(
+    <WorkflowProvider>
+      <Harness />
+    </WorkflowProvider>,
+  );
+  await waitFor(() => expect(mockGetUser).toHaveBeenCalled());
+  await act(async () => {
+    authListener.callback?.("INITIAL_SESSION", null);
+  });
+  expect(observedWorkflow.state.tasks).toHaveLength(0);
+  expect(screen.getByTestId("notice-message").textContent).toMatch(
+    /cannot confirm your account/,
+  );
+  expect(nextId("task")).not.toBe("task-1");
+  fireEvent.click(screen.getByText("Capture"));
+  await waitFor(() =>
+    expect(observedWorkflow.state.captureItems.length).toBeGreaterThan(0),
+  );
+  await act(async () => {
+    authListener.callback?.("SIGNED_IN", { user: { id: owner } });
+  });
+  expect(
+    window.sessionStorage.getItem(STORAGE_KEY + ".held." + owner),
+  ).toContain("Pending original");
+});
+
+it("resets active work and warns when the tab refuses to remove a backup", async () => {
+  render(
+    <WorkflowProvider>
+      <Harness />
+    </WorkflowProvider>,
+  );
+  await waitFor(() => expect(observedWorkflow.syncStatus.signedOut).toBe(true));
+  act(() => observedWorkflow.submitCaptureText("Reset fixture", null));
+  await waitFor(() =>
+    expect(
+      observedWorkflow.state.captureItems.some(
+        (row) => row.raw_text === "Reset fixture",
+      ),
+    ).toBe(true),
+  );
+  await waitFor(() =>
+    expect(observedWorkflow.syncStatus.message).toBe(
+      savedOnThisDeviceBanner("Your capture"),
+    ),
+  );
+  const key = STORAGE_KEY + ".held.synthetic";
+  window.sessionStorage.setItem(key, "retained");
+  const remove = Storage.prototype.removeItem;
+  const spy = vi
+    .spyOn(Storage.prototype, "removeItem")
+    .mockImplementation(function (this: Storage, name) {
+      if (this === window.sessionStorage && name === key)
+        throw new DOMException("Blocked", "SecurityError");
+      remove.call(this, name);
+    });
+  try {
+    await act(async () => {
+      await observedWorkflow.resetWorkflow();
+    });
+    expect(observedWorkflow.state.captureItems).toHaveLength(0);
+    expect(observedWorkflow.syncStatus.storage).toBe("blocked");
+    expect(window.sessionStorage.getItem(key)).toBe("retained");
+  } finally {
+    spy.mockRestore();
+    window.sessionStorage.removeItem(key);
+  }
+});
+
+it("pauses an offline capture on reconnect and sends its original key after verified readback", async () => {
+  const { enqueueCapture, listPendingCaptures, clearQueue } =
+    await import("@/lib/capture/offlineQueue");
+  render(
+    <WorkflowProvider>
+      <Harness />
+    </WorkflowProvider>,
+  );
+  await waitFor(() => expect(observedWorkflow.syncStatus.signedOut).toBe(true));
+  const queued = await enqueueCapture({
+    rawText: "Synthetic offline thought",
+    areaId: null,
+  });
+  try {
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await listPendingCaptures();
+      await listPendingCaptures();
+    });
+    expect(mockSyncQueuedCapture).not.toHaveBeenCalled();
+    expect(await listPendingCaptures()).toEqual([queued]);
+    await act(async () => {
+      await observedWorkflow.refreshPersistedWorkflow();
+    });
+    await waitFor(() =>
+      expect(observedWorkflow.syncStatus.signedOut).toBe(false),
+    );
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(async () =>
+      expect(await listPendingCaptures()).toHaveLength(0),
+    );
+    expect(mockSyncQueuedCapture).toHaveBeenCalledTimes(1);
+    expect(mockSyncQueuedCapture.mock.calls[0][1].client_capture_id).toBe(
+      queued.client_capture_id,
+    );
+  } finally {
+    await clearQueue();
+  }
+});
+
+it.each(["snapshot", "draftOwner", "quota"])(
+  "keeps a %s owner's work separate on a local-only reload",
+  async (format) => {
+    await clearStoredTaskDrafts();
+    const owner = PERSISTED_AREA.user_id;
+    const work = bindSnapshotAccount(
+      captureWorkflow(workflowSeed(), "Sort the private practice notes"),
+      owner,
+    );
+    const snapshot =
+      format === "draftOwner"
+        ? { ...work, snapshotOwnership: undefined, draftOwner: owner }
+        : work;
+    window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+    const write = Storage.prototype.setItem;
+    const storage = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(function (this: Storage, key, value) {
+        if (format === "quota" && key.startsWith(STORAGE_KEY + ".held."))
+          throw new DOMException("Full", "QuotaExceededError");
+        write.call(this, key, value);
+      });
+    const client = mockCreateSupabaseBrowserClient();
+    mockCreateSupabaseBrowserClient.mockReturnValue(null);
+    const mount = () =>
+      render(
+        <WorkflowProvider>
+          <Harness />
+        </WorkflowProvider>,
+      );
+    const guest = mount();
+    try {
+      await waitFor(() =>
+        expect(screen.getByTestId("sync-account")).toHaveTextContent(
+          "local-only",
+        ),
+      );
+      await act(async () => {
+        await listStoredTaskDrafts();
+      });
+      expect(observedWorkflow.state.taskDrafts).toEqual([]);
+      expect(observedWorkflow.state.captureItems).toEqual([]);
+      expect(await listStoredTaskDrafts()).toEqual([]);
+      if (format === "quota") {
+        expect(observedWorkflow.syncStatus.storage).toBe("blocked");
+        expect(window.sessionStorage.getItem(STORAGE_KEY)).toBe(
+          JSON.stringify(snapshot),
+        );
+      }
+      guest.unmount();
+      storage.mockRestore();
+      mockCreateSupabaseBrowserClient.mockReturnValue(client);
+      mockListAreas.mockResolvedValue({
+        provider: "supabase",
+        areas: [PERSISTED_AREA],
+      });
+      const returned = mount();
+      try {
+        await waitFor(() =>
+          expect(observedWorkflow.state.taskDrafts.map((d) => d.id)).toContain(
+            work.taskDrafts[0].id,
+          ),
+        );
+        expect(getDeviceAccount()).toBe(owner);
+      } finally {
+        returned.unmount();
+      }
+    } finally {
+      storage.mockRestore();
+      guest.unmount();
+      await clearStoredTaskDrafts();
+    }
+  },
+);
+
+it("keeps a trial owner's draft and clock private if the upgrade has no account client", async () => {
+  await clearStoredTaskDrafts();
+  const owner = PERSISTED_AREA.user_id;
+  const seed = bindSnapshotAccount(
+    captureWorkflow(workflowSeed(), "Check the paper model"),
+    owner,
+  );
+  const draft = seed.taskDrafts[0]!;
+  expect(draft.status).toBe("pending");
+  window.sessionStorage.setItem(STORAGE_KEY, serializeTabSnapshot(seed));
+  const clock = {
+    activeTaskId: null,
+    sessionId: "55555555-5555-4555-8555-555555555555",
+    ownerUserId: owner,
+    running: true,
+    remaining: 420,
+    total: 900,
+    startedAtMs: Date.now(),
+  };
+  writeRunningSession(clock);
+  const client = mockCreateSupabaseBrowserClient();
+  mockCreateSupabaseBrowserClient.mockReturnValue(null);
+  const first = render(
+    <WorkflowProvider>
+      <Harness />
+    </WorkflowProvider>,
+  );
+  try {
+    await waitFor(() =>
+      expect(screen.getByTestId("sync-account")).toHaveTextContent(
+        "local-only",
+      ),
+    );
+    expect(observedWorkflow.state.taskDrafts).toEqual([]);
+    expect(
+      observedWorkflow.state.captureItems.map((row) => row.id),
+    ).not.toContain(draft.capture_item_id);
+    expect(await listStoredTaskDrafts()).toEqual([]);
+    expect(readRunningSession()?.sessionId).toBe(clock.sessionId);
+    const held = window.sessionStorage.getItem(STORAGE_KEY + ".held." + owner);
+    expect(JSON.parse(held ?? "null")?.taskDrafts).toContainEqual(draft);
+    first.unmount();
+
+    // Reopen the same upgraded tab with a different account first. The
+    // original owner must be able to recover the edit and the same timer.
+    mockCreateSupabaseBrowserClient.mockReturnValue(client);
+    for (const visitor of ["88888888-8888-4888-8888-888888888888", owner]) {
+      mockGetUser.mockResolvedValue({
+        data: { user: { id: visitor } },
+        error: null,
+      });
+      mockListAreas.mockResolvedValue({
+        provider: "supabase",
+        areas: [{ ...PERSISTED_AREA, user_id: visitor }],
+      });
+      const next = render(
+        <WorkflowProvider>
+          <Harness />
+        </WorkflowProvider>,
+      );
+      try {
+        await waitFor(() => expect(getDeviceAccount()).toBe(visitor));
+        await waitFor(() =>
+          expect(observedWorkflow.sessionReadComplete).toBe(true),
+        );
+        if (visitor === owner) {
+          await waitFor(() =>
+            expect(observedWorkflow.state.taskDrafts).toContainEqual(draft),
+          );
+          await waitFor(async () =>
+            expect(await listStoredTaskDrafts()).toContainEqual(draft),
+          );
+        } else {
+          expect(observedWorkflow.state.taskDrafts).toEqual([]);
+          expect(await listStoredTaskDrafts()).toEqual([]);
+        }
+        expect(readRunningSession()).toMatchObject({
+          sessionId: clock.sessionId,
+          ownerUserId: owner,
+          running: true,
+        });
+      } finally {
+        next.unmount();
+      }
+    }
+  } finally {
+    first.unmount();
+    clearRunningSession();
+    await clearStoredTaskDrafts();
+  }
+});
+
+it("keeps the old Capture note private and returns it only to its original owner", async () => {
+  const owner = PERSISTED_AREA.user_id;
+  const guest = "88888888-8888-4888-8888-888888888888";
+  const note = "Check the blue paper";
+  const legacy = "lifeos.moments.captureDraft";
+  const old = bindSnapshotAccount(
+    captureWorkflow(workflowSeed(), "Check the green paper"),
+    owner,
+  );
+  window.sessionStorage.setItem(STORAGE_KEY, serializeTabSnapshot(old));
+  window.sessionStorage.setItem(legacy, note);
+  const client = mockCreateSupabaseBrowserClient();
+  try {
+    for (const visitor of [null, guest, owner, guest, owner]) {
+      mockCreateSupabaseBrowserClient.mockReturnValue(visitor ? client : null);
+      if (visitor) {
+        mockGetUser.mockResolvedValue({
+          data: { user: { id: visitor } },
+          error: null,
+        });
+        mockListAreas.mockResolvedValue({
+          provider: "supabase",
+          areas: [{ ...PERSISTED_AREA, user_id: visitor }],
+        });
+      }
+      const view = render(
+        <WorkflowProvider>
+          <Harness />
+        </WorkflowProvider>,
+      );
+      try {
+        if (visitor)
+          await waitFor(() => expect(getDeviceAccount()).toBe(visitor));
+        else await act(async () => {});
+        const key = observedWorkflow.captureDraftKey;
+        expect(key).toBeTruthy();
+        if (!key) throw new Error("No capture key");
+        const text = window.sessionStorage.getItem(key);
+        if (visitor === owner) expect(text).toBe(note);
+        else {
+          expect(text).not.toBe(note);
+          window.sessionStorage.setItem(key, "Different paper");
+        }
+      } finally {
+        view.unmount();
+      }
+    }
+  } finally {
+    mockCreateSupabaseBrowserClient.mockReturnValue(client);
+    window.sessionStorage.clear();
+    await clearStoredTaskDrafts();
+  }
+});
+
+it("uses a local Capture note when the area read cannot confirm the previous account", async () => {
+  const owner = PERSISTED_AREA.user_id;
+  const key = "lifeos.moments.captureDraft";
+  const privateKey = key + ".owner." + owner;
+  window.sessionStorage.setItem(
+    STORAGE_KEY,
+    serializeTabSnapshot(bindSnapshotAccount(workflowSeed(), owner)),
+  );
+  window.sessionStorage.setItem(key, "A private note");
+  render(
+    <WorkflowProvider>
+      <Harness />
+    </WorkflowProvider>,
+  );
+  await waitFor(() => expect(observedWorkflow.syncStatus.signedOut).toBe(true));
+  expect(observedWorkflow.captureDraftKey).toBe(key + ".local");
+  expect(window.sessionStorage.getItem(privateKey)).toBe("A private note");
+  window.sessionStorage.setItem(key + ".local", "An unassigned thought");
+  mockListAreas.mockResolvedValue({
+    provider: "supabase",
+    areas: [PERSISTED_AREA],
+  });
+  await act(async () => {
+    await observedWorkflow.retryPendingAccountWrites();
+  });
+  await waitFor(() =>
+    expect(observedWorkflow.captureDraftKey).toBe(privateKey),
+  );
+  expect(window.sessionStorage.getItem(privateKey)).toBe("A private note");
+  expect(window.sessionStorage.getItem(key + ".local")).toBe(
+    "An unassigned thought",
+  );
+});
+
+it("keeps both shared parts across a late account check and a Capture remount", async () => {
+  const { renderToday, resetTodayMomentsMountTracking } =
+    await import("./helpers/todayMomentsHarness");
+  const owner = PERSISTED_AREA.user_id;
+  const key = "lifeos.moments.captureDraft";
+  window.sessionStorage.setItem(
+    STORAGE_KEY,
+    serializeTabSnapshot(bindSnapshotAccount(workflowSeed(), owner)),
+  );
+  window.sessionStorage.setItem(key, "Partly written thought");
+  const url =
+    "/?shared_text=Checklist&shared_text=https%3A%2F%2Fexample.org%2Fone";
+  window.history.replaceState(null, "", url);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  mockGetUser.mockImplementation(async () => {
+    await gate;
+    return { data: { user: { id: owner } }, error: null };
+  });
+  mockListAreas.mockResolvedValue({
+    provider: "supabase",
+    areas: [PERSISTED_AREA],
+  });
+  const view = renderToday({ initialMoment: "start" });
+  try {
+    await waitFor(() => expect(mockGetUser).toHaveBeenCalled());
+    expect(screen.queryByTestId("capture-overlay-textarea")).toBeNull();
+    await act(async () => {
+      release();
+      await gate;
+    });
+    const expected =
+      "Partly written thought\n\nChecklist\nhttps://example.org/one";
+    await waitFor(() =>
+      expect(screen.getByTestId("capture-overlay-textarea")).toHaveValue(
+        expected,
+      ),
+    );
+    expect(window.sessionStorage.getItem(key + ".owner." + owner)).toBe(
+      expected,
+    );
+    expect(location.search).not.toContain("shared_text");
+  } finally {
+    release();
+    view.unmount();
+    resetTodayMomentsMountTracking();
+  }
+});
+
+it("keeps an unknown Capture owner isolated on a failed identity read", async () => {
+  mockGetUser.mockRejectedValue(new Error("Unable to reach account"));
+  const owner = PERSISTED_AREA.user_id;
+  const key = "lifeos.moments.captureDraft";
+  window.sessionStorage.setItem(
+    STORAGE_KEY,
+    serializeTabSnapshot(bindSnapshotAccount(workflowSeed(), owner)),
+  );
+  window.sessionStorage.setItem(key, "Unconfirmed owner's thought");
+  render(
+    <WorkflowProvider>
+      <Harness />
+    </WorkflowProvider>,
+  );
+  await waitFor(() => expect(observedWorkflow.areasReadbackSettled).toBe(true));
+  expect(observedWorkflow.captureDraftKey).toBe(key + ".local");
+  expect(window.sessionStorage.getItem(key + ".owner." + owner)).toBe(
+    "Unconfirmed owner's thought",
+  );
+});
+
+it.each([false, true])(
+  "confirms a demo rejection only after the tab write (quota %s)",
+  async (quota) => {
+    mockCreateSupabaseBrowserClient.mockReturnValue(null);
+    const { proposeLatestActiveTask, editLatestProposal } =
+      await import("./helpers/workflowReachability");
+    const seed = acceptLatestDraft(
+      captureWorkflow(workflowSeed(), "Organise the sample notebooks"),
+    );
+    const work = editLatestProposal(
+      seed.timeBlockProposals.some((p) => p.status === "proposed")
+        ? seed
+        : proposeLatestActiveTask(seed),
+    );
+    const proposal = work.timeBlockProposals.find(
+      (p) => p.status === "edited",
+    )!;
+    window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(work));
+    render(
+      <WorkflowProvider>
+        <Harness />
+      </WorkflowProvider>,
+    );
+    await waitFor(() =>
+      expect(observedWorkflow.state.timeBlockProposals).toContainEqual(
+        expect.objectContaining({ id: proposal.id, status: "edited" }),
+      ),
+    );
+    const write = Storage.prototype.setItem;
+    const receipt = savedOnThisDeviceBanner("Your rejected proposal");
+    let attempt = false;
+    const storage = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(function (this: Storage, key, value) {
+        if (key === STORAGE_KEY && value.includes('"status":"rejected"')) {
+          attempt = true;
+          if (quota) throw new DOMException("Full", "QuotaExceededError");
+        }
+        write.call(this, key, value);
+      });
+    try {
+      await act(async () => {
+        await observedWorkflow.rejectLocalProposal(proposal.id);
+      });
+      expect(attempt).toBe(true);
+      const stored = JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!);
+      expect(stored.timeBlockProposals).toContainEqual(
+        expect.objectContaining({
+          id: proposal.id,
+          status: quota ? "edited" : "rejected",
+        }),
+      );
+      if (quota) {
+        expect(observedWorkflow.syncStatus.storage).toBe("blocked");
+        expect(observedWorkflow.syncStatus.message).not.toBe(receipt);
+      } else {
+        expect(observedWorkflow.syncStatus.message).toBe(receipt);
+      }
+    } finally {
+      storage.mockRestore();
+    }
+  },
+);

@@ -108,7 +108,12 @@ export type TaskMapDraftState =
 export const SAFE_TASK_MAP_FAILURE_MESSAGE =
   "Couldn't draft a map right now. Staying on the step list.";
 
+export type OfflineCaptureCopy = "device" | "tab" | "unavailable";
+
 export interface WorkflowContextValue {
+  /** Null while the tab is waiting for an account decision. */
+  captureDraftKey: string | null;
+  draftDecisionNotice?: string | null;
   state: WorkflowState;
   selectedAreaId: string | null;
   setSelectedAreaId: (areaId: string | null) => void;
@@ -143,7 +148,7 @@ export interface WorkflowContextValue {
     rawText: string,
     areaId: string | null,
     returnHook?: string | null,
-  ) => void;
+  ) => void | { completion: Promise<OfflineCaptureCopy> };
   // #703: sort an already-captured item into task/project drafts, on demand
   // from triage. Reuses the existing parse path end to end; reports progress
   // and failure through `captureParse` below, exactly as the capture surface
@@ -254,7 +259,7 @@ export interface WorkflowContextValue {
   splitTaskDraft: (draftId: string, titles: [string, string]) => void;
   mergeTaskDrafts: (primaryDraftId: string, secondaryDraftId: string) => void;
   acceptLocalProposal: (proposalId: string) => boolean;
-  rejectLocalProposal: (proposalId: string) => void;
+  rejectLocalProposal: (proposalId: string) => Promise<boolean>;
   editLocalProposal: (
     proposalId: string,
     changes: Pick<
@@ -267,7 +272,7 @@ export interface WorkflowContextValue {
     proposedStart: string;
     proposedEnd: string;
     rationale: string;
-  }) => void;
+  }) => Promise<boolean>;
   planTaskAtHour: (taskId: string, hour: number) => boolean;
   updateTaskFirstTinyStep: (taskId: string, firstTinyStep: string) => void;
   unplanTask: (blockId: string) => void;
@@ -394,7 +399,7 @@ export interface WorkflowContextValue {
     decision: "accepted" | "dismissed",
   ) => void;
   clearWipRefusal: () => void;
-  swapWipSlot: (slotTaskId: string) => void;
+  swapWipSlot: (slotTaskId: string) => "clock-busy" | void;
   resetWorkflow: () => Promise<void>;
   approveProposalGoogleWrite: (
     proposalId: string,

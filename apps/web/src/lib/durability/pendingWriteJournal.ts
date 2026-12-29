@@ -764,7 +764,13 @@ async function replayPendingWritesUnlocked(
       continue;
     }
     const handler = handlers[row.entity];
-    if (!handler) {
+    // A newer client must finish the edit or rejection after the task write.
+    // Replaying just the task here would consume that decision.
+    if (
+      !handler ||
+      (row.entity === "task_draft_accept" &&
+        row.payload.proposal_change != null)
+    ) {
       summary.skipped += 1;
       continue;
     }

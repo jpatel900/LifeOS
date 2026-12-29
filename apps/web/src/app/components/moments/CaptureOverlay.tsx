@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { useReturnFocus } from "./useReturnFocus";
 import { useFocusTrap } from "./useFocusTrap";
@@ -25,6 +25,7 @@ import { HIT_TARGET_MIN, HIT_TARGET_ROW } from "./hitTarget";
 
 export interface CaptureOverlayProps {
   open: boolean;
+  waitingForDraft?: boolean;
   // #703: one action. The overlay used to take onSave (parse now) and
   // onSaveRaw (parse later); both persisted the identical capture item, so
   // they collapsed into this single save.
@@ -34,6 +35,10 @@ export interface CaptureOverlayProps {
   selectedAreaId?: string | null;
   onAreaChange?(areaId: string | null): void;
   initialText?: string;
+  initialContext?: string;
+  onContextChange?(value: string): void;
+  draftBlocked?: boolean;
+  savingMessage?: string;
   onDraftChange?(text: string): void;
   onResolved?(): void;
   // Bug hunt #7: the overlay was closed from outside (browser Back) while
@@ -43,17 +48,23 @@ export interface CaptureOverlayProps {
 
 export function CaptureOverlay({
   open,
+  waitingForDraft = false,
   onSave,
   onClose,
   areas = [],
   selectedAreaId = null,
   onAreaChange,
   initialText,
+  initialContext,
+  onContextChange,
+  draftBlocked,
+  savingMessage,
   onDraftChange,
   onResolved,
   onSavedThenDismissed,
 }: CaptureOverlayProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   const [locked, setLocked] = useState(false);
 
   // SP-1: capture the opener before any autofocus effect below moves focus
@@ -62,6 +73,18 @@ export function CaptureOverlay({
   // flips true on.
   useReturnFocus(open);
   useFocusTrap(open, dialogRef);
+  // Until the editor mounts, Close is the dialog's only keyboard target.
+  useEffect(() => {
+    if (!open) return;
+    if (waitingForDraft) {
+      closeRef.current?.focus();
+      return;
+    }
+    // useReturnFocus has already recorded the opener in this same flush.
+    const field = dialogRef.current?.querySelector("textarea");
+    field?.focus();
+    field?.setSelectionRange(field.value.length, field.value.length);
+  }, [open, waitingForDraft]);
 
   if (!open) return null;
   const destinationName = areas.find(
@@ -101,7 +124,7 @@ export function CaptureOverlay({
           transitionTimingFunction: "var(--motion-ease)",
         }}
       >
-        {areas.length > 0 && onAreaChange ? (
+        {!waitingForDraft && areas.length > 0 && onAreaChange ? (
           <div className="grid gap-1">
             <label className="grid gap-1 text-xs font-semibold text-muted-foreground">
               Save to area (optional)
@@ -141,31 +164,57 @@ export function CaptureOverlay({
           </div>
         ) : null}
 
-        <p
-          className="text-xs text-muted-foreground"
-          data-testid="capture-save-destination"
-        >
-          {destinationName
-            ? `Will save to ${destinationName}.`
-            : "Will save without an area."}
-        </p>
+        {waitingForDraft ? (
+          <p role="status">Opening Capture…</p>
+        ) : (
+          <>
+            <p
+              className="text-xs text-muted-foreground"
+              data-testid="capture-save-destination"
+            >
+              {destinationName
+                ? `Will save to ${destinationName}.`
+                : "Will save without an area."}
+            </p>
 
-        <CaptureCore
-          mode="full"
-          testIdPrefix="capture-overlay"
-          initialText={initialText}
-          onDraftChange={onDraftChange}
-          onSubmit={onSave}
-          onResolved={onResolved}
-          onSavedThenDismissed={onSavedThenDismissed}
-          onCancel={onClose}
-          onLockChange={setLocked}
-          hint="Enter to save · Shift+Enter for a new line · Esc to close"
-        />
+            {savingMessage && (
+              <p role="status" className="text-sm">
+                {savingMessage}
+              </p>
+            )}
+            {draftBlocked && (
+              <p role="alert" className="text-sm">
+                This browser couldn’t keep your latest draft. Copy it before
+                reloading or closing this tab.
+              </p>
+            )}
+            <CaptureCore
+              mode="full"
+              autoFocus={false}
+              initialContext={initialContext}
+              onContextChange={onContextChange}
+              testIdPrefix="capture-overlay"
+              initialText={initialText}
+              onDraftChange={onDraftChange}
+              onSubmit={onSave}
+              onResolved={onResolved}
+              onSavedThenDismissed={onSavedThenDismissed}
+              onCancel={onClose}
+              onLockChange={setLocked}
+              hint="Enter to save · Shift+Enter for a new line · Esc to close"
+            />
+          </>
+        )}
 
         <button
+          ref={closeRef}
           type="button"
           onClick={handleCancel}
+          onKeyDown={(event) => {
+            if (!waitingForDraft || event.key !== "Escape") return;
+            event.stopPropagation();
+            handleCancel();
+          }}
           disabled={locked}
           className={cn(
             HIT_TARGET_MIN,

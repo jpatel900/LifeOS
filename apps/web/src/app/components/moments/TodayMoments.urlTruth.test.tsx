@@ -269,6 +269,23 @@ describe("TodayMoments — URL and deep-link parameter truth (#687 finding 1)", 
     );
   });
 
+  it("opens Capture from inside empty Triage without losing the sheet", async () => {
+    window.history.replaceState(null, "", "/?sheet=triage");
+    renderToday({ initialMoment: "start", deepLink: { sheet: "triage" } });
+
+    const empty = await screen.findByTestId("triage-sheet-empty");
+    const capture = screen.getByTestId("triage-sheet-open-capture");
+    expect(empty).toContainElement(capture);
+    expect(capture).toHaveAccessibleName("Capture");
+    fireEvent.click(capture);
+    expect(
+      await screen.findByTestId("capture-overlay-textarea"),
+    ).toBeInTheDocument();
+    const params = new URL(window.location.href).searchParams;
+    expect(params.get("sheet")).toBe("triage");
+    expect(params.get("capture")).toBe("1");
+  });
+
   // C2-S8 (#687 finding 1): an `?area=` naming an id not in the live area
   // list is scrubbed the same way an unparseable `?sheet=`/`?capture=`/
   // `?palette=` value already is — the bogus name never lingers. Unlike

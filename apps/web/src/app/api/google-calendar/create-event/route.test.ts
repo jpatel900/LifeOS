@@ -36,7 +36,8 @@ vi.mock("@/lib/googleCalendar/server", () => ({
     mocks.getGoogleCalendarStoredConnectionForAccessToken,
 }));
 
-vi.mock("@/lib/googleCalendar/events", () => ({
+vi.mock("@/lib/googleCalendar/events", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/googleCalendar/events")>()),
   getGoogleCalendarEventForConnection:
     mocks.getGoogleCalendarEventForConnection,
   insertGoogleCalendarEventForConnection:
