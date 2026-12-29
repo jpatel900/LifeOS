@@ -30,7 +30,7 @@ Run these commands from the repository root. The checked-in runtime is Node 22.1
 
 ```powershell
 node --version
-# Expected: v22.13.0
+# Expected: any v22 release (CI uses 22.13.0)
 
 corepack pnpm --version
 # Expected: 11.1.3
