@@ -264,7 +264,17 @@ describe("TodayMoments — moment-switching journeys", () => {
 
   it("keeps the Moments end sheet draft open when the cap decision is cancelled", async () => {
     withWrittenFinishLine();
-    vi.useFakeTimers();
+    // Accepting a draft now waits for the device store, and fake-indexeddb
+    // needs a real `setImmediate`. Fake only the timers this test uses.
+    vi.useFakeTimers({
+      toFake: [
+        "Date",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+      ],
+    });
     const restoreFetch = stubParseCaptureFetch();
     const prompt = vi.spyOn(window, "prompt").mockReturnValue(null);
     renderToday({ initialMoment: "start" });
