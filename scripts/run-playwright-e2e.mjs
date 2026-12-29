@@ -307,10 +307,21 @@ function planParts(args) {
     `--shard=${part}/3`,
     // Playwright empties its output folder first; keep each part's evidence.
     `--output=test-results/part-${part}`,
+    ...(part === 3 ? ["--trace", "off"] : []),
   ]);
 }
 
-function runPlaywright(args, port, seededPort) {
+async function runPlaywright(args, port, seededPort) {
+  // TEMPORARY experiment: part 1 as is, part 2 malloc limits, part 3 no trace.
+  const probeFile = path.join(repoRoot, "e2e-probe.log");
+  fs.rmSync(probeFile, { force: true });
+  const malloc = args.includes("--shard=2/3")
+    ? {
+        MALLOC_ARENA_MAX: "2",
+        MALLOC_MMAP_THRESHOLD_: "131072",
+        MALLOC_TRIM_THRESHOLD_: "131072",
+      }
+    : {};
   const playwrightProcess = spawn(
     process.execPath,
     [playwrightCliPath, "test", ...args],
@@ -321,14 +332,23 @@ function runPlaywright(args, port, seededPort) {
         PLAYWRIGHT_PORT: port,
         PLAYWRIGHT_SEEDED_PORT: seededPort,
         PLAYWRIGHT_DISABLE_WEBSERVER: "1",
+        ...malloc,
+        E2E_PROBE_FILE: probeFile,
+        NODE_OPTIONS: `--require ${path.join(scriptDir, "e2e-node-memory-probe.cjs")}`,
       },
       stdio: "inherit",
     },
   );
-  return new Promise((resolve, reject) => {
+  const code = await new Promise((resolve, reject) => {
     playwrightProcess.on("error", reject);
     playwrightProcess.on("exit", (code) => resolve(code ?? 1));
   });
+  if (fs.existsSync(probeFile))
+    for (const line of fs.readFileSync(probeFile, "utf8").trim().split("\n"))
+      console.log(
+        `[e2e-probe] ${args.find((a) => a.startsWith("--shard"))} ${line}`,
+      );
+  return code;
 }
 
 function exitWithSignal(serverProcesses, code) {
