@@ -80,6 +80,25 @@ import { preferStoredDraft } from "./draftRevision";
  */
 export type DeviceTaskDraft = Phase2TaskDraft & { capture_write_id?: string };
 
+/** Compare only the shared identity and editable fields, not linkage metadata. */
+export function samePendingDraft(
+  saved: Phase2TaskDraft,
+  draft: Phase2TaskDraft,
+) {
+  return (
+    saved.status === "pending" &&
+    draft.status === "pending" &&
+    saved.id === draft.id &&
+    saved.user_id === draft.user_id &&
+    saved.capture_item_id === draft.capture_item_id &&
+    saved.created_at === draft.created_at &&
+    saved.title === draft.title &&
+    saved.first_tiny_step === draft.first_tiny_step &&
+    saved.area_id === draft.area_id &&
+    saved.description === draft.description
+  );
+}
+
 /** The drafts as the device keeps them, each naming its thought if known. */
 export function withCaptureKeys(
   drafts: readonly DeviceTaskDraft[],
@@ -373,6 +392,47 @@ export async function reconcileStoredTaskDrafts(
     }
 
     await transactionDone(transaction);
+  } finally {
+    db.close();
+  }
+}
+
+// A decision belongs to the row the person reviewed. Checking before
+// opening the write transaction lets another tab edit in between.
+export async function decideStoredTaskDraft(
+  draft: DeviceTaskDraft,
+  status: "accepted" | "rejected",
+  owner: string | null,
+  stillCurrent: () => boolean,
+): Promise<DeviceTaskDraft | null> {
+  const account = guardDeviceAccount();
+  const db = await openDatabase();
+  try {
+    const transaction = db.transaction(STORE_NAME, "readwrite");
+    const store = transaction.objectStore(STORE_NAME);
+    const id: [number, string, string] = [
+      owner === null ? 0 : 1,
+      owner ?? "",
+      draft.id,
+    ];
+    const record = await requestToPromise(
+      store.get(id) as IDBRequest<StoredTaskDraft | undefined>,
+    );
+    const stored = record?.draft;
+    const changed =
+      stored &&
+      (!samePendingDraft(stored, draft) || preferStoredDraft(stored, draft));
+    if (!changed && account.isCurrent() && stillCurrent()) {
+      store.put({
+        id,
+        owner_user_id: owner,
+        saved_at: new Date().toISOString(),
+        draft: { ...stored, ...draft, status },
+      } satisfies StoredTaskDraft);
+    }
+    await transactionDone(transaction);
+    account.assertCurrent();
+    return changed ? stored : null;
   } finally {
     db.close();
   }

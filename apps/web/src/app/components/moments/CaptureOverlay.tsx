@@ -38,6 +38,7 @@ export interface CaptureOverlayProps {
   initialContext?: string;
   onContextChange?(value: string): void;
   draftBlocked?: boolean;
+  savingMessage?: string;
   onDraftChange?(text: string): void;
   onResolved?(): void;
   // Bug hunt #7: the overlay was closed from outside (browser Back) while
@@ -57,6 +58,7 @@ export function CaptureOverlay({
   initialContext,
   onContextChange,
   draftBlocked,
+  savingMessage,
   onDraftChange,
   onResolved,
   onSavedThenDismissed,
@@ -175,6 +177,11 @@ export function CaptureOverlay({
                 : "Will save without an area."}
             </p>
 
+            {savingMessage && (
+              <p role="status" className="text-sm">
+                {savingMessage}
+              </p>
+            )}
             {draftBlocked && (
               <p role="alert" className="text-sm">
                 This browser couldn’t keep your latest draft. Copy it before

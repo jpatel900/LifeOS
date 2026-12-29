@@ -43,6 +43,36 @@ function normalizeSupabaseDateTime(value: unknown) {
   return `${utcWholeSeconds}.${significant}Z`;
 }
 
+// Match time columns, never the shape of a person's words. A title, first
+// move or note can be an exact timestamp copied from another system.
+const timestampColumns = new Set([
+  "approved_start",
+  "approved_end",
+  "archived_at",
+  "at",
+  "charter_updated_at",
+  "checked_at",
+  "closed_at",
+  "completed_at",
+  "connected_at",
+  "created_at",
+  "credential_verified_at",
+  "disconnected_at",
+  "due_at",
+  "end_at",
+  "first_write_warning_acknowledged_at",
+  "last_updated_at",
+  "map_approved_at",
+  "opened_at",
+  "proposed_end",
+  "proposed_start",
+  "resolved_at",
+  "start_at",
+  "token_expires_at",
+  "updated_at",
+  "waiting_on_since",
+]);
+
 export function normalizeSupabaseRow(row: unknown) {
   if (!row || typeof row !== "object" || Array.isArray(row)) {
     return row;
@@ -51,7 +81,7 @@ export function normalizeSupabaseRow(row: unknown) {
   return Object.fromEntries(
     Object.entries(row).map(([key, value]) => [
       key,
-      normalizeSupabaseDateTime(value),
+      timestampColumns.has(key) ? normalizeSupabaseDateTime(value) : value,
     ]),
   );
 }

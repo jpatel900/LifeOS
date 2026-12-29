@@ -109,6 +109,7 @@ export function TriageSheet({
     syncStatus,
     captureParse,
     acceptTaskDraft,
+    draftDecisionNotice,
     backlogTaskDraft,
     rejectTaskDraft,
     taskMapDraft,
@@ -218,7 +219,12 @@ export function TriageSheet({
 
   return (
     <MomentSheet open={open} title="Triage" onClose={onClose}>
-      {mapOffer ? (
+      {draftDecisionNotice && (
+        <p role="status" aria-label="Draft decision" className="text-sm">
+          {draftDecisionNotice}
+        </p>
+      )}
+      {mapOffer && state.tasks.some((task) => task.id === mapOffer.taskId) ? (
         <div
           className="workflow-compact-item moments-row grid gap-2 p-3"
           data-testid="triage-map-offer"

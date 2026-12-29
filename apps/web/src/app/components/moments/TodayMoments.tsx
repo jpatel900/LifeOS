@@ -9,6 +9,7 @@ import { useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import { Settings as SettingsIcon } from "lucide-react";
 import { useWorkflow } from "@/lib/WorkflowContext";
+import type { OfflineCaptureCopy } from "@/lib/workflowContext/types";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 import { workflowStateHasDemoSeed } from "@/lib/workflow";
 import { resolveRawCaptureAreaId } from "@/lib/workflow/capture";
@@ -148,6 +149,8 @@ const TOAST_WITH_ACTION_DURATION_MS = 6000;
 
 /** SP-6: the toast slot's action — a real, focusable (never auto-focused) Undo button. */
 export type { ToastAction };
+
+const SAVING_CAPTURE = "Saving your capture. Keep this tab open.";
 
 interface ToastState {
   message: string;
@@ -668,62 +671,89 @@ function TodayMomentsContent({
   // showing at all, as opposed to one of the two rituals standing in for it.
   // Now also excludes `onboarding.pending` (see the comment above) so the
   // hand-off tick renders nothing instead of a stale Today greeting.
-  // Bug hunt #4: the capture conclusion's `onResolved` closure is captured
-  // when the save starts, but the offline queue's verdict lands a moment
-  // later. Read the LATEST status when the toast is written.
+  // The conclusion and the device transaction can finish in either order.
+  // Neither a network change nor a different note's receipt settles this one.
   const syncStatusRef = useRef(syncStatus);
   syncStatusRef.current = syncStatus;
+  const draftOwner = useRef(captureDraftKey);
+  draftOwner.current = captureDraftKey;
+  const draftRevision = useRef(0);
+  const dismissReceipt = useRef<(() => void) | null>(null);
+  const [writingNotes, setWritingNotes] = useState<(string | null)[]>([]);
+  const savingCapture =
+    captureDraftKey && writingNotes.includes(captureDraftKey);
+  useEffect(
+    () => () => {
+      dismissReceipt.current = null;
+    },
+    [],
+  );
 
-  function announceCaptureSaved() {
-    // #556: the success toast only fires once the capture truly
-    // entered the pipeline — never ahead of that truth.
-    // #689: the toast names WHERE the thought went and offers the
-    // one-tap path there. Every capture is visible in the triage
-    // sheet as an unsorted-capture row, except the offline queue: a
-    // capture saved while offline stays on the device until reconnect
-    // (FR-027), so the message says that instead of promising a
-    // triage row that isn't there yet.
-    // #703: capture is now a single raw-save path (the parse moved to
-    // triage's Sort action), so there is no longer a "parsed" outcome
-    // to branch on here — the offline case is simply "offline".
-    const offline =
-      typeof navigator !== "undefined" && navigator.onLine === false;
-    // #737 C1 S5 — WAS " Saved on this device — sign in to keep it
-    // everywhere.", and that was false. A signed-out capture made while
-    // ONLINE never reaches a device store: `submitCaptureText` only
-    // routes to the durable queue when `navigator.onLine === false`, so
-    // this one is staged in the reducer and mirrored to per-TAB
-    // sessionStorage. It survives a reload and dies with the tab.
-    //
-    // The words now say the narrower true thing. Widening them back is
-    // earned by making the capture durable (Target Card 3), not by
-    // rephrasing — see the AGENT-TODO on this slice's PR.
-    const signedOutNote = syncStatus.signedOut
-      ? " Sign in to keep it — until then it's only in this tab."
-      : "";
-    if (offline && syncStatusRef.current.storage === "blocked") {
-      // The device queue refused the thought, so it was kept in this
-      // tab's triage pile instead (bug hunt #4).
-      showToast(
-        "Captured, but this browser won't keep it on this device. It's only in this tab for now — keep the tab open until you're back online.",
-        {
-          label: "Open triage",
-          run: () => openSheet("triage"),
-        },
-      );
-    } else if (offline) {
-      showToast(
-        "Captured — saved on this device. It joins your triage pile when you're back online.",
-      );
-    } else {
-      showToast(`Captured — it's in your triage pile.${signedOutNote}`, {
-        label: "Open triage",
-        run: () => openSheet("triage"),
-      });
+  function submitNote(text: string, returnHook: string | null) {
+    const revision = draftRevision.current;
+    const write = submitCaptureText(text, captureAreaId, returnHook);
+    let result: OfflineCaptureCopy | "triage" | undefined = write
+      ? undefined
+      : "triage";
+    let dismissed = false;
+    const dismiss = () => {
+      dismissed = true;
+      if (
+        !result ||
+        dismissReceipt.current !== dismiss ||
+        draftOwner.current !== captureDraftKey
+      )
+        return;
+      dismissReceipt.current = null;
+      const unchanged = draftRevision.current === revision;
+      if (result === "unavailable") {
+        if (unchanged) setNote({ ...draft, key: captureDraftKey });
+        showToast(
+          "Couldn’t keep this capture. Reopen Capture and copy your text.",
+        );
+        return;
+      }
+      // Even retyping the same text creates a new draft. Never erase it.
+      if (unchanged) setCaptureDraft("");
+      const action = { label: "Open triage", run: () => openSheet("triage") };
+      if (result === "device") {
+        showToast("Captured — saved on this device.");
+      } else if (result === "tab") {
+        showToast(
+          "Captured — it’s only in this tab. Keep this tab open and copy your text.",
+          action,
+        );
+      } else {
+        const signedOutNote = syncStatusRef.current.signedOut
+          ? " Sign in to keep it — until then it's only in this tab."
+          : "";
+        showToast(
+          `Captured — it's in your triage pile.${signedOutNote}`,
+          action,
+        );
+      }
+    };
+    dismissReceipt.current = dismiss;
+    // A share during the conclusion starts a fresh thought. The sent
+    // draft and its return line stay in session storage until confirmed.
+    setNote({
+      key: captureDraftKey,
+      text: "",
+      context: "",
+      blocked: false,
+      unreadable,
+    });
+    if (write) {
+      setWritingNotes((keys) => [...keys, captureDraftKey]);
+      const settle = (copy: OfflineCaptureCopy) => {
+        result = copy;
+        setWritingNotes((keys) =>
+          keys.filter((_, index) => index !== keys.indexOf(captureDraftKey)),
+        );
+        if (dismissed) dismiss();
+      };
+      void write.completion.then(settle, () => settle("unavailable"));
     }
-    // Clear the draft only after a successful save — Esc/close must
-    // preserve it, so this write happens nowhere else.
-    setCaptureDraft("");
   }
 
   const showingMastheadAndMoments =
@@ -1134,6 +1164,7 @@ function TodayMomentsContent({
   const setCaptureDraft = useCallback(
     (text: string, context = "") => {
       if (!captureDraftKey) return;
+      draftRevision.current++;
       // A denied read can hide another draft. Leave it untouched.
       const textStored =
         !unreadable && writeStoredCaptureDraft(captureDraftKey, text);
@@ -2707,28 +2738,13 @@ function TodayMomentsContent({
           draftBlocked={draft.blocked}
           onDraftChange={(text) => setCaptureDraft(text, draft.context)}
           onContextChange={(context) => setCaptureDraft(draft.text, context)}
-          onSave={(text, returnHook) => {
-            submitCaptureText(text, captureAreaId, returnHook);
-            // A share during the conclusion starts a fresh thought. Leave
-            // the tab copy intact until the normal dismissal callback.
-            setNote({
-              key: captureDraftKey,
-              text: "",
-              context: "",
-              blocked: false,
-              unreadable,
-            });
-          }}
+          savingMessage={savingCapture ? SAVING_CAPTURE : undefined}
+          onSave={submitNote}
           onResolved={() => {
-            announceCaptureSaved();
+            dismissReceipt.current?.();
             closeCapture();
           }}
-          onSavedThenDismissed={() => {
-            // Bug hunt #7: Back closed the overlay mid-conclusion. The
-            // thought is saved, so confirm it and clear the draft; the
-            // overlay is already closed.
-            announceCaptureSaved();
-          }}
+          onSavedThenDismissed={() => dismissReceipt.current?.()}
           onClose={() => closeCapture()}
         />
 
@@ -2740,7 +2756,11 @@ function TodayMomentsContent({
           className="pointer-events-none fixed inset-x-4 bottom-32 z-50 flex justify-center min-[384px]:bottom-20"
           data-testid="today-moments-toast"
         >
-          {toast ? (
+          {savingCapture && !captureOpen ? (
+            <p className="rounded-full border bg-card px-4 py-2 text-sm shadow-lg">
+              {SAVING_CAPTURE}
+            </p>
+          ) : toast ? (
             <div
               className={
                 "flex max-w-xl items-center gap-3 rounded-full border border-border bg-card px-4 py-2 text-sm shadow-lg motion-reduce:transition-none motion-reduce:duration-0" +

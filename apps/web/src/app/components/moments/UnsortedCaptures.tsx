@@ -121,7 +121,7 @@ export function UnsortedCaptures({
                 {area ? `${area.name} · ` : ""}
                 {storageBlocked
                   ? "Your original text is here."
-                  : "Saved as you wrote it — sorting it into a task is the next step here."}
+                  : "Captured as you wrote it. Sort to make a task."}
               </p>
 
               {failure ? (

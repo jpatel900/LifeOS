@@ -296,8 +296,9 @@ export function acceptProjectDraft(
 export function acceptDraft(
   state: WorkflowState,
   draftId: string,
+  reservedId?: string,
 ): WorkflowState {
-  return acceptDraftWithStatus(state, draftId, "active");
+  return acceptDraftWithStatus(state, draftId, "active", reservedId);
 }
 
 export function addWorkflowArea(
@@ -384,6 +385,7 @@ function acceptDraftWithStatus(
   state: WorkflowState,
   draftId: string,
   status: "active" | "backlog",
+  reservedId?: string,
 ): WorkflowState {
   const draft = state.taskDrafts.find((item) => item.id === draftId);
   if (!draft || draft.status !== "pending") {
@@ -400,7 +402,7 @@ function acceptDraftWithStatus(
   }
 
   const task: Phase2MockTask = {
-    id: nextId("task"),
+    id: reservedId ?? nextId("task"),
     accept_write_id: globalThis.crypto?.randomUUID?.(),
     user_id: draft.user_id,
     area_id: draft.area_id,

@@ -121,6 +121,8 @@ import {
 } from "./capture/offlineQueue";
 import {
   clearStoredTaskDrafts,
+  decideStoredTaskDraft,
+  samePendingDraft,
   listStoredTaskDrafts,
   reconcileStoredTaskDrafts,
   withCaptureKeys,
@@ -356,6 +358,9 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     owner: string | null;
   } | null>(null);
   const draftSessionRef = useRef<typeof draftSession>(null);
+  const [draftDecisionNotice, setDraftDecisionNotice] = useState<string | null>(
+    null,
+  );
   const localNoteKey = useRef(LEGACY_NOTE);
   const unassignedDraftsRef = useRef<WorkflowState["taskDrafts"] | null>(null);
   const heldDraftsRef = useRef(
@@ -3995,6 +4000,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     persistedAreasRef,
     applyWorkflowState,
     persistCapture: persistenceOps.persistCapture,
+    canStageFallback: persistenceStillCurrent,
     markDeviceStorageBlocked: () => markDeviceStorageBlocked(),
     markPersistedSaveFailure,
     refreshUnsyncedCount,
@@ -4046,48 +4052,122 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     });
   }
 
-  // FR-031 slice F3 (#664): the triage-accept "map it" offer needs the
-  // freshly-created task's id to call `requestTaskMapDraft` — the reducer
-  // mints it internally (`nextId("task")`), so it's surfaced back to the
-  // caller here rather than re-derived from a lagging `stateRef` read.
-  // Returns null when the accept was refused/no-opped (e.g. WIP refusal)
-  // so callers never offer a map for a task that was never created.
+  // Check and record what the person actually saw together. Re-read local
+  // state after the transaction so unrelated work done meanwhile survives.
+  async function decideDraft(
+    draft: WorkflowState["taskDrafts"][number],
+    status: "accepted" | "rejected",
+    apply: () => void,
+  ) {
+    const session = draftSessionRef.current;
+    setDraftDecisionNotice(null);
+    const current = () => {
+      const local = stateRef.current.taskDrafts.find(
+        (row) => row.id === draft.id,
+      );
+      return (
+        persistenceStillCurrent() &&
+        draftSessionRef.current === session &&
+        !!local &&
+        samePendingDraft(local, draft)
+      );
+    };
+    if (typeof indexedDB !== "undefined") {
+      if (!session) {
+        setDraftDecisionNotice("Still checking drafts. Try again in a moment.");
+        return;
+      }
+      try {
+        const [expected] = withCaptureKeys(
+          [draft],
+          stateRef.current.captureItems,
+        );
+        const changed = await decideStoredTaskDraft(
+          expected!,
+          status,
+          session.owner,
+          current,
+        );
+        if (!current()) return;
+        if (changed) {
+          const latest = stateRef.current;
+          applyWorkflowState({
+            ...latest,
+            taskDrafts: latest.taskDrafts.map((row) =>
+              row.id === draft.id ? changed : row,
+            ),
+          });
+          setDraftDecisionNotice(
+            changed.status === "pending"
+              ? "This draft changed in another tab. Review it and choose again."
+              : "Another tab already decided this draft.",
+          );
+          return;
+        }
+      } catch {
+        if (current()) {
+          markDeviceStorageBlocked();
+          setDraftDecisionNotice(
+            "Couldn’t check this draft. Keep this tab open and try again.",
+          );
+        }
+        return;
+      }
+    }
+    if (current()) apply();
+  }
+
+  // Reserve the task ID synchronously for the map offer. The sheet waits
+  // for the corresponding task before displaying it.
   function acceptTaskDraftWithPersistence(
     draftId: string,
     status: "active" | "backlog",
   ): string | null {
     const previous = stateRef.current;
     const draft = previous.taskDrafts.find((item) => item.id === draftId);
-    const next =
+    if (!draft || draft.status !== "pending") return null;
+    const preview =
       status === "backlog"
         ? backlogDraft(previous, draftId)
         : acceptDraft(previous, draftId);
-    const localTask = next.tasks.find(
-      (task) => !previous.tasks.some((item) => item.id === task.id),
+    const reserved = preview.tasks.find(
+      (task) => !previous.tasks.some((row) => row.id === task.id),
     );
-    const localProposal =
-      localTask && status === "active"
-        ? (next.timeBlockProposals.find(
-            (proposal) =>
-              proposal.task_id === localTask.id &&
-              !previous.timeBlockProposals.some(
-                (item) => item.id === proposal.id,
-              ),
-          ) ?? null)
-        : null;
-
-    applyWorkflowState(next);
-    recordWipRefusalIfNew(previous, next);
-
-    if (draft && localTask) {
-      void persistenceOps
-        .persistAcceptedTaskDraft(draft, localTask, localProposal, status)
-        .catch((error) => {
-          markPersistedSaveFailure(error);
-        });
+    if (!reserved) {
+      applyWorkflowState(preview);
+      recordWipRefusalIfNew(previous, preview);
+      return null;
     }
-
-    return localTask?.id ?? null;
+    void decideDraft(draft, "accepted", () => {
+      const latest = stateRef.current;
+      const next =
+        latest === previous
+          ? preview
+          : status === "backlog"
+            ? backlogDraft(latest, draftId)
+            : acceptDraft(latest, draftId, reserved.id);
+      const localTask = next.tasks.find(
+        (task) => !latest.tasks.some((row) => row.id === task.id),
+      );
+      const localProposal =
+        localTask && status === "active"
+          ? (next.timeBlockProposals.find(
+              (proposal) =>
+                proposal.task_id === localTask.id &&
+                !latest.timeBlockProposals.some(
+                  (item) => item.id === proposal.id,
+                ),
+            ) ?? null)
+          : null;
+      applyWorkflowState(next);
+      recordWipRefusalIfNew(latest, next);
+      if (localTask) {
+        void persistenceOps
+          .persistAcceptedTaskDraft(draft, localTask, localProposal, status)
+          .catch(markPersistedSaveFailure);
+      }
+    });
+    return reserved.id;
   }
 
   function planTaskAtHourWithPersistence(taskId: string, hour: number) {
@@ -4586,6 +4666,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   }
 
   const value: WorkflowContextValue = {
+    draftDecisionNotice,
     captureDraftKey:
       !hasHydratedFromStorage || (!draftSession && !areasReadbackSettled)
         ? null
@@ -4720,10 +4801,12 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       const draft = stateRef.current.taskDrafts.find(
         (item) => item.id === draftId,
       );
-      dispatch({ type: "rejectDraft", draftId });
-      markLocalOnly(savedOnThisDeviceBanner("Your dropped draft"));
-
-      if (draft) {
+      if (!draft || draft.status !== "pending") return;
+      void decideDraft(draft, "rejected", () => {
+        dispatch({ type: "rejectDraft", draftId });
+        if (typeof indexedDB !== "undefined")
+          markLocalOnly(savedOnThisDeviceBanner("Your dropped draft"));
+        else markDeviceStorageBlocked();
         recordRejectedTaskDraft(createSupabaseBrowserClient(), {
           area_id: persistedAreaIdForWorkflowId(
             draft.area_id,
@@ -4733,7 +4816,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           title: draft.title,
           confidence: draft.confidence,
         });
-      }
+      });
     },
     rejectProjectDraft: (draftId) =>
       dispatch({ type: "rejectProjectDraft", draftId }),

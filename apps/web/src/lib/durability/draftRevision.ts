@@ -21,7 +21,6 @@ export function preferStoredDraft(
   local: LocalDraft,
 ): stored is LocalDraft {
   return (
-    local.status === "pending" &&
     !!stored &&
     (stored.status !== "pending" ||
       draftRevision(stored) > draftRevision(local))
