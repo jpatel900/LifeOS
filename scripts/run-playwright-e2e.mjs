@@ -6,6 +6,8 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { logMemory } from "./e2e-memory-log.mjs";
+
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const repoRoot = path.resolve(scriptDir, "..");
@@ -269,6 +271,66 @@ function cleanupServers(serverProcesses) {
   restoreProtectedFiles();
 }
 
+/** Stops the servers between two parts of the suite and frees their ports. */
+async function stopServers(servers) {
+  for (const { serverProcess, port } of servers.splice(0)) {
+    cleanupServer(serverProcess);
+    const deadline = Date.now() + 15_000;
+    // The port belongs to a child of the process we started, so wait for the
+    // port itself rather than for that process to exit.
+    while (true) {
+      try {
+        await reservePort(port);
+        break;
+      } catch (error) {
+        if (Date.now() > deadline) throw error;
+        await sleep(100);
+      }
+    }
+  }
+}
+
+/**
+ * The whole suite outgrows the CI machine when one pair of `next dev` servers
+ * serves all of it, so a whole-suite run is played in two parts with fresh
+ * servers for each. Every test still runs exactly once. A run narrowed to
+ * chosen tests (`--grep`, a spec file, an explicit `--shard`) stays whole.
+ */
+function planParts(args) {
+  const wholeSuite = args.every(
+    (arg, index) =>
+      arg === "--grep-invert" || args[index - 1] === "--grep-invert",
+  );
+  if (!wholeSuite) return [args];
+  return [1, 2].map((part) => [
+    ...args,
+    `--shard=${part}/2`,
+    // Playwright empties its output folder first; keep part 1's evidence.
+    `--output=test-results/part-${part}`,
+  ]);
+}
+
+function runPlaywright(args, port, seededPort) {
+  const playwrightProcess = spawn(
+    process.execPath,
+    [playwrightCliPath, "test", ...args],
+    {
+      cwd: webDir,
+      env: {
+        ...process.env,
+        PLAYWRIGHT_PORT: port,
+        PLAYWRIGHT_SEEDED_PORT: seededPort,
+        PLAYWRIGHT_DISABLE_WEBSERVER: "1",
+      },
+      stdio: "inherit",
+    },
+  );
+  return new Promise((resolve, reject) => {
+    playwrightProcess.on("error", reject);
+    playwrightProcess.on("exit", (code) => resolve(code ?? 1));
+  });
+}
+
 function exitWithSignal(serverProcesses, code) {
   cleanupServers(serverProcesses);
   process.exit(code);
@@ -312,7 +374,7 @@ async function startServer(port, env, source, routes) {
     throw error;
   }
 
-  return { serverProcess, baseURL };
+  return { serverProcess, source, port };
 }
 
 async function main() {
@@ -330,8 +392,6 @@ async function main() {
     );
   }
 
-  const testArgs = [playwrightCliPath, "test", ...process.argv.slice(2)];
-
   const baseEnv = {
     // Moments pass P7b: the E2E lane serves the go-live config where `/` is
     // the moments home. This is the CI server-start path (Playwright's own
@@ -340,8 +400,6 @@ async function main() {
     NEXT_PUBLIC_MOMENTS_HOME: process.env.NEXT_PUBLIC_MOMENTS_HOME ?? "true",
   };
 
-  let mainServer;
-  let seededServer;
   const started = [];
 
   process.on("SIGINT", () =>
@@ -371,8 +429,8 @@ async function main() {
     );
   });
 
-  try {
-    mainServer = await startServer(
+  async function startServers() {
+    const mainServer = await startServer(
       port,
       {
         ...baseEnv,
@@ -396,7 +454,7 @@ async function main() {
     // server `demo-seed-pin.seeded.spec.ts` runs against, with the seed
     // genuinely ON. Harmony-extended alongside the main server spawn above
     // rather than a second script or workflow.
-    seededServer = await startServer(
+    const seededServer = await startServer(
       seededPort,
       {
         ...baseEnv,
@@ -410,28 +468,20 @@ async function main() {
       seededWarmRoutes,
     );
     started.push(seededServer);
-  } catch (error) {
-    cleanupServers(started.map((s) => s.serverProcess));
-    throw error;
   }
 
-  const playwrightProcess = spawn(process.execPath, testArgs, {
-    cwd: webDir,
-    env: {
-      ...process.env,
-      PLAYWRIGHT_PORT: port,
-      PLAYWRIGHT_SEEDED_PORT: seededPort,
-      PLAYWRIGHT_DISABLE_WEBSERVER: "1",
-    },
-    stdio: "inherit",
-  });
-
-  const exitCode = await new Promise((resolve, reject) => {
-    playwrightProcess.on("error", reject);
-    playwrightProcess.on("exit", (code) => resolve(code ?? 1));
-  });
-
-  cleanupServers(started.map((s) => s.serverProcess));
+  let exitCode = 0;
+  try {
+    logMemory(started);
+    for (const args of planParts(process.argv.slice(2))) {
+      await stopServers(started);
+      await startServers();
+      // Run every part even after a failure, so one run reports all of them.
+      exitCode = (await runPlaywright(args, port, seededPort)) || exitCode;
+    }
+  } finally {
+    cleanupServers(started.map((s) => s.serverProcess));
+  }
   process.exit(exitCode);
 }
 

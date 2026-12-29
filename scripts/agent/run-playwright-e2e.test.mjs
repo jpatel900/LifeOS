@@ -22,6 +22,7 @@ function fixture(t) {
   write(
     "node_modules/next/dist/bin/next.js",
     `
+    require("node:fs").appendFileSync("boots", process.env.PORT + "\\n");
     const server = require("node:http").createServer((req, res) => {
       if (req.url === "/welcome" && process.env.NEXT_PUBLIC_DEMO_SEED === "false")
         require("node:fs").writeFileSync("warm-welcome", "ok");
@@ -39,8 +40,17 @@ function fixture(t) {
     console.log(PLAYWRIGHT_PORT, PLAYWRIGHT_SEEDED_PORT);
     if (!require("node:fs").existsSync("warm-welcome"))
       console.error("Onboarding was cold when the tests started");
-    process.exitCode = Number(process.argv[3]);
+    const args = process.argv.slice(3);
+    const boots = require("node:fs").readFileSync("boots", "utf8").trim().split("\\n");
+    console.log("run", JSON.stringify({ args, boots: boots.length }));
+    process.exitCode = args.includes("--grep-invert")
+      ? Number(args.includes(process.env.FAILING_PART))
+      : Number(args[0]);
   `,
+  );
+  write(
+    "scripts/e2e-memory-log.mjs",
+    fs.readFileSync(new URL("../e2e-memory-log.mjs", import.meta.url)),
   );
   return write(
     "scripts/run-playwright-e2e.mjs",
@@ -64,9 +74,54 @@ for (const code of [0, 1]) {
       timeout: 20000,
     });
     assert.equal(run.status, code, run.stderr);
-    const ports = run.stdout.trim().split(/\s+/).map(Number);
+    const ports = run.stdout.split("\n")[0].split(" ").map(Number);
     assert.equal(new Set(ports).size, 2);
     assert.doesNotMatch(run.stderr, /Onboarding was cold/);
+    assert.deepEqual(await Promise.all(ports.map(available)), [true, true]);
+  });
+}
+
+for (const failing of [undefined, "--shard=1/2", "--shard=2/2"]) {
+  test(`plays the whole suite in two parts on fresh servers (failing part: ${failing ?? "none"})`, async (t) => {
+    const run = spawnSync(
+      process.execPath,
+      [fixture(t), "--grep-invert", "@signed-in"],
+      {
+        env: {
+          PATH: process.env.PATH,
+          SystemRoot: process.env.SystemRoot,
+          ...(failing ? { FAILING_PART: failing } : {}),
+        },
+        encoding: "utf8",
+        timeout: 30000,
+      },
+    );
+    assert.equal(run.status, failing ? 1 : 0, run.stderr);
+    const parts = [...run.stdout.matchAll(/^run (.*)$/gm)].map((m) =>
+      JSON.parse(m[1]),
+    );
+    // Both parts always run, and each one gets two servers of its own.
+    assert.deepEqual(parts, [
+      {
+        args: [
+          "--grep-invert",
+          "@signed-in",
+          "--shard=1/2",
+          "--output=test-results/part-1",
+        ],
+        boots: 2,
+      },
+      {
+        args: [
+          "--grep-invert",
+          "@signed-in",
+          "--shard=2/2",
+          "--output=test-results/part-2",
+        ],
+        boots: 4,
+      },
+    ]);
+    const ports = run.stdout.split("\n")[0].split(" ").map(Number);
     assert.deepEqual(await Promise.all(ports.map(available)), [true, true]);
   });
 }
