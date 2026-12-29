@@ -291,9 +291,9 @@ async function stopServers(servers) {
 }
 
 /**
- * The whole suite outgrows the CI machine when one pair of `next dev` servers
- * serves all of it, so a whole-suite run is played in two parts with fresh
- * servers for each. Every test still runs exactly once. A run narrowed to
+ * Memory use climbs through a run until CI shuts the machine down, so a
+ * whole-suite run is played in parts, each with fresh servers and a fresh
+ * Playwright. Every test still runs exactly once. A run narrowed to
  * chosen tests (`--grep`, a spec file, an explicit `--shard`) stays whole.
  */
 function planParts(args) {
@@ -302,10 +302,10 @@ function planParts(args) {
       arg === "--grep-invert" || args[index - 1] === "--grep-invert",
   );
   if (!wholeSuite) return [args];
-  return [1, 2].map((part) => [
+  return [1, 2, 3].map((part) => [
     ...args,
-    `--shard=${part}/2`,
-    // Playwright empties its output folder first; keep part 1's evidence.
+    `--shard=${part}/3`,
+    // Playwright empties its output folder first; keep each part's evidence.
     `--output=test-results/part-${part}`,
   ]);
 }

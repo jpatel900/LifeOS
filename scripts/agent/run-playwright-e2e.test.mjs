@@ -81,8 +81,8 @@ for (const code of [0, 1]) {
   });
 }
 
-for (const failing of [undefined, "--shard=1/2", "--shard=2/2"]) {
-  test(`plays the whole suite in two parts on fresh servers (failing part: ${failing ?? "none"})`, async (t) => {
+for (const failing of [undefined, "--shard=1/3", "--shard=3/3"]) {
+  test(`plays the whole suite in three parts on fresh servers (failing part: ${failing ?? "none"})`, async (t) => {
     const run = spawnSync(
       process.execPath,
       [fixture(t), "--grep-invert", "@signed-in"],
@@ -100,27 +100,19 @@ for (const failing of [undefined, "--shard=1/2", "--shard=2/2"]) {
     const parts = [...run.stdout.matchAll(/^run (.*)$/gm)].map((m) =>
       JSON.parse(m[1]),
     );
-    // Both parts always run, and each one gets two servers of its own.
-    assert.deepEqual(parts, [
-      {
+    // Every part always runs, and each one gets two servers of its own.
+    assert.deepEqual(
+      parts,
+      [1, 2, 3].map((part) => ({
         args: [
           "--grep-invert",
           "@signed-in",
-          "--shard=1/2",
-          "--output=test-results/part-1",
+          `--shard=${part}/3`,
+          `--output=test-results/part-${part}`,
         ],
-        boots: 2,
-      },
-      {
-        args: [
-          "--grep-invert",
-          "@signed-in",
-          "--shard=2/2",
-          "--output=test-results/part-2",
-        ],
-        boots: 4,
-      },
-    ]);
+        boots: part * 2,
+      })),
+    );
     const ports = run.stdout.split("\n")[0].split(" ").map(Number);
     assert.deepEqual(await Promise.all(ports.map(available)), [true, true]);
   });

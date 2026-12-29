@@ -15,6 +15,7 @@ function readProcesses() {
       const nameEnd = stat.lastIndexOf(")");
       const fields = stat.slice(nameEnd + 2).split(" ");
       processes.push({
+        pid: Number(pid),
         name: stat.slice(stat.indexOf("(") + 1, nameEnd),
         group: Number(fields[2]),
         rss: Number(fields[21]) * pageSize,
@@ -27,21 +28,28 @@ function readProcesses() {
 }
 
 function sample(servers) {
-  const available = /MemAvailable:\s+(\d+)/.exec(
-    fs.readFileSync("/proc/meminfo", "utf8"),
-  );
+  const memory = fs.readFileSync("/proc/meminfo", "utf8");
+  const kernel = (key) =>
+    mb(Number(new RegExp(`^${key}:\\s+(\\d+)`, "m").exec(memory)?.[1]) * 1024);
   const disk = fs.statfsSync(".");
   const processes = readProcesses();
+  const ownGroup = processes.find(({ pid }) => pid === process.pid)?.group;
+  const isBrowser = ({ name }) => name.includes("edge");
   const total = (matches) =>
     mb(processes.filter(matches).reduce((sum, { rss }) => sum + rss, 0));
   return [
-    `available ${Math.round(Number(available?.[1] ?? 0) / 1024)}`,
+    `available ${kernel("MemAvailable")}`,
     // Each server leads its own process group (`detached` in startServer).
     ...servers.map(
       ({ source, serverProcess }) =>
         `${source} ${total(({ group }) => group === serverProcess.pid)}`,
     ),
-    `browser ${total(({ name }) => name.includes("edge"))}`,
+    // Playwright and its workers share this script's process group.
+    `playwright ${total((p) => p.group === ownGroup && !isBrowser(p))}`,
+    `browser ${total(isBrowser)}`,
+    // In no process's total: shared memory files and the kernel's own use.
+    `shared ${kernel("Shmem")}`,
+    `kernel ${kernel("SUnreclaim")}`,
     `disk ${mb(disk.bavail * disk.bsize)}`,
   ].join(", ");
 }
