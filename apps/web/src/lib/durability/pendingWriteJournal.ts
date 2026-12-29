@@ -768,7 +768,8 @@ async function replayPendingWritesUnlocked(
     // Replaying just the task here would consume that decision.
     if (
       !handler ||
-      (row.entity === "task_draft_accept" && row.payload.proposal_change != null)
+      (row.entity === "task_draft_accept" &&
+        row.payload.proposal_change != null)
     ) {
       summary.skipped += 1;
       continue;

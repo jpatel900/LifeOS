@@ -6422,7 +6422,9 @@ it.each([false, true])(
         ? seed
         : proposeLatestActiveTask(seed),
     );
-    const proposal = work.timeBlockProposals.find((p) => p.status === "edited")!;
+    const proposal = work.timeBlockProposals.find(
+      (p) => p.status === "edited",
+    )!;
     window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(work));
     render(
       <WorkflowProvider>
