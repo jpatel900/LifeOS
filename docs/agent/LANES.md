@@ -11,7 +11,7 @@ Two harnesses work this repo: the Claude lane and the Codex lane. Live state (cl
 
 ## Red zones (Claude lane edits only)
 
-`apps/web/src/lib/WorkflowContext.tsx` · `momentsViewModel.ts` · `lib/cockpit/viewModel.ts` · `packages/schemas/**` · route/page files · `.github/workflows/**` · migrations/RLS · `docs/REQUIREMENTS.md` · `docs/UX_FLOWS.md` · `docs/adr/**`. The Codex lane builds against them and never edits them, unless a Claude-root comment on the issue names the exact files; that exception ends with the issue.
+`apps/web/src/lib/WorkflowContext.tsx` · `apps/web/src/app/components/moments/momentsViewModel.ts` and `momentsViewModel/**` · `lib/cockpit/viewModel.ts` · `packages/schemas/**` · route/page files · `.github/workflows/**` · migrations/RLS · `docs/REQUIREMENTS.md` · `docs/UX_FLOWS.md` · `docs/adr/**`. The Codex lane builds against them and never edits them, unless a Claude-root comment on the issue names the exact files; that exception ends with the issue.
 
 ## Running in parallel (owner 2026-08-05)
 
