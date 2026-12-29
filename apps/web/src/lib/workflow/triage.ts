@@ -2,6 +2,7 @@ import {
   Phase2TimeBlockProposalSchema,
   type Phase2TaskDraft,
 } from "@lifeos/schemas";
+import { nextDraftRevision } from "../durability/draftRevision";
 import { MOCK_USER_ID } from "../mockData";
 import type {
   Phase2MockArea,
@@ -37,7 +38,13 @@ export function editDraft(
   return {
     ...state,
     taskDrafts: state.taskDrafts.map((draft) =>
-      draft.id === draftId ? { ...draft, ...changes } : draft,
+      draft.id === draftId
+        ? {
+            ...draft,
+            ...changes,
+            device_edit_revision: nextDraftRevision(draft),
+          }
+        : draft,
     ),
     timeBlockProposalDrafts: state.timeBlockProposalDrafts.map((proposal) =>
       proposal.task_draft_id === draftId
@@ -86,6 +93,7 @@ export function rejectPersonMention(
       item.id === draftId
         ? {
             ...item,
+            device_edit_revision: nextDraftRevision(item),
             person_mentions: nextMentions,
             is_commitment: item.is_commitment && stillCommitted,
           }
@@ -175,6 +183,7 @@ export function mergeDrafts(
       if (draft.id === primaryDraftId) {
         return {
           ...draft,
+          device_edit_revision: nextDraftRevision(draft),
           title: mergedTitle,
           description: mergedDescription || null,
           confidence: Math.min(primary.confidence, secondary.confidence),

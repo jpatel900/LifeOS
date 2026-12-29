@@ -72,6 +72,9 @@ export function toWorkflowCapture(
 ): WorkflowState["captureItems"][number] {
   return {
     id: capture.id,
+    ...(capture.client_capture_id
+      ? { client_capture_id: capture.client_capture_id }
+      : {}),
     user_id: capture.user_id,
     area_id: workflowAreaIdForPersistedAreaId(capture.area_id, persistedAreas),
     raw_text: capture.raw_text,

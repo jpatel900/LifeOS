@@ -9,7 +9,14 @@ import {
 import { stableWorkflowKey } from "@/lib/workflowContext/reducerCore";
 import { GoogleCalendarApprovalBridge } from "../GoogleCalendarApprovalBridge";
 import { HIT_TARGET_MIN } from "../moments/hitTarget";
-import { estimate, formatHour, Panel, proposalMinutes } from "./shared";
+import { firstOpenHour } from "../moments/planRail";
+import {
+  estimate,
+  formatHour,
+  Panel,
+  proposalDayPrefix,
+  proposalMinutes,
+} from "./shared";
 
 const HOURS = Array.from({ length: 11 }, (_, index) => index + 8);
 
@@ -105,7 +112,7 @@ export function PlanView({
   onAcceptProposal: (proposalId: string) => void;
   onRejectProposal: (proposalId: string) => void;
   onNudgeProposal: (proposalId: string) => void;
-  onCreateProposal: (taskId: string, hour: number) => void;
+  onCreateProposal: (taskId: string) => void;
   onUpdateFirstTinyStep: (taskId: string, firstTinyStep: string) => void;
   onExecute: () => void;
   onCapture: () => void;
@@ -149,8 +156,8 @@ export function PlanView({
     taskToPlace && !taskToPlace.first_tiny_step?.trim() ? taskToPlace : null;
   const hasReadyBlock = vm.planned.length > 0;
   const hasTaskToPlace = vm.today.length > 0;
-  const firstOpenHour =
-    HOURS.find((hour) => !vm.planned.some((item) => item.hour === hour)) ?? 9;
+  const openHour = firstOpenHour(vm.planned, new Date());
+  const canDraft = !!taskIdToPlace && !missingLaunchStep && openHour !== null;
   function saveFirstMove(taskId: string) {
     const value = firstMoveDrafts[taskId]?.trim();
     if (!value) return;
@@ -370,16 +377,12 @@ export function PlanView({
             <h2 className="moments-label">Proposals</h2>
             <button
               type="button"
-              disabled={!taskIdToPlace || Boolean(missingLaunchStep)}
-              onClick={() =>
-                taskIdToPlace &&
-                !missingLaunchStep &&
-                onCreateProposal(taskIdToPlace, firstOpenHour)
-              }
+              disabled={!canDraft}
+              onClick={() => canDraft && onCreateProposal(taskIdToPlace)}
               className={cn(
                 HIT_TARGET_MIN,
                 "rounded-full px-4 text-sm font-bold",
-                taskIdToPlace && !missingLaunchStep
+                canDraft
                   ? "bg-[var(--blu-sf)] text-[var(--blu-fg)]"
                   : "cursor-not-allowed bg-[var(--sf3)] text-[var(--fnt)]",
               )}
@@ -387,6 +390,11 @@ export function PlanView({
               Draft block
             </button>
           </div>
+          {taskToPlace && openHour === null ? (
+            <p className="mt-2 text-sm text-[var(--mut)]">
+              No open hours left today.
+            </p>
+          ) : null}
           <div className="mt-4 grid gap-2">
             {vm.proposals.length ? (
               vm.proposals.map(({ allDayContexts, proposal, task, hour }) => (
@@ -404,8 +412,12 @@ export function PlanView({
                         data-testid="proposal-duration"
                         className="mono mt-1 text-sm text-[var(--fnt)]"
                       >
-                        {formatHour(hour)} · {proposalMinutes(proposal)}m ·{" "}
-                        {proposal.status}
+                        {proposalDayPrefix(proposal.proposed_start)}
+                        {formatHour(
+                          hour,
+                          new Date(proposal.proposed_start).getMinutes(),
+                        )}{" "}
+                        · {proposalMinutes(proposal)}m · {proposal.status}
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-2">

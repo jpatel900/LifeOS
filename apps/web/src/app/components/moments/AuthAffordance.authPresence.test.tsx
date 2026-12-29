@@ -99,3 +99,12 @@ describe("shared auth presence preserves newer events", () => {
     expect(mocks.unsubscribe).toHaveBeenCalledTimes(1);
   });
 });
+
+it("keeps the signed-in control after the client returns an offline failure", async () => {
+  mocks.signOut.mockResolvedValueOnce({ error: new Error("offline") });
+  render(<AuthAffordance />);
+  fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Sign-out failed");
+  expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Sign in" })).toBeNull();
+});

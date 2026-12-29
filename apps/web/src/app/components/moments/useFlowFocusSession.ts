@@ -451,6 +451,7 @@ export function useFlowFocusSession({
         const running = stored.running && stored.remaining > 0;
         setSession((current) => ({
           ...current,
+          ownerUserId: stored.ownerUserId,
           running,
           remaining: stored.remaining,
           total: stored.total,
@@ -479,12 +480,23 @@ export function useFlowFocusSession({
     ) {
       writeRunningSession({ ...stored, activeTaskId: canonical, ownerUserId });
     }
+    if (ownerUserId && ownerUserId !== session.ownerUserId) {
+      setSession((current) =>
+        current.sessionId === session.sessionId
+          ? { ...current, ownerUserId }
+          : current,
+      );
+    }
   }, [hydrated, session, resolveSessionTaskId]);
 
-  const railTaskId = useMemo(
-    () => session.activeTaskId ?? startVM.firstMove?.taskId ?? null,
-    [session.activeTaskId, startVM.firstMove],
-  );
+  const held = isHeldForAnotherAccount(session.ownerUserId);
+  const hasActiveSession = hasRunningSession(session) && !held;
+  // A taskless or held clock must never inherit today's suggested task.
+  const railTaskId = held
+    ? null
+    : hasActiveSession
+      ? session.activeTaskId
+      : (startVM.firstMove?.taskId ?? null);
   const progressionNodes = useMemo(
     () => buildProgressionNodes(state, railTaskId),
     [state, railTaskId],
@@ -720,7 +732,8 @@ export function useFlowFocusSession({
   // instantly. "Done" opens the end sheet (outcome, actual duration,
   // optional note) — the verdict/toast copy below only fires once
   // `handleEndSessionSave` has awaited the save.
-  const hasSession = hasRunningSession(session);
+  // A legacy timer without a task has nowhere to save a note or minutes.
+  const hasSession = hasActiveSession && session.activeTaskId !== null;
 
   // The form only ever exists over a real running session, and only while no
   // `?sheet=` sheet is selected. `?end=1` with no session behind it — a
@@ -794,10 +807,34 @@ export function useFlowFocusSession({
 
   const [savePending, setSavePending] = useState(false);
 
-  const finishFocus = useCallback(() => {
-    if (session.activeTaskId === null && session.total === 0) return;
-    openEndOverlay();
-  }, [session.activeTaskId, session.total, openEndOverlay]);
+  const finishFocus = useCallback(
+    (action?: "stop-taskless") => {
+      if (!hasActiveSession || isHeldForAnotherAccount(session.ownerUserId))
+        return;
+      if (session.activeTaskId !== null) {
+        openEndOverlay();
+        return;
+      }
+      if (!session.total || !session.sessionId) return;
+      // A keyboard or palette Done action did not agree to discard minutes.
+      if (action !== "stop-taskless") {
+        showToast("This timer has no task. Use Stop without logging in Flow.");
+        return;
+      }
+      const stored = readRunningSession(Date.now, "active");
+      if (
+        stored?.sessionId !== session.sessionId ||
+        stored.activeTaskId !== null ||
+        isHeldForAnotherAccount(stored.ownerUserId)
+      )
+        return;
+      clearRunningSession();
+      restoring.current = false;
+      setSession(EMPTY_SESSION);
+      showToast("Timer stopped. Nothing was recorded.");
+    },
+    [hasActiveSession, session, openEndOverlay, showToast],
+  );
 
   const endSessionElapsedMinutes =
     session.total > 0
@@ -813,8 +850,13 @@ export function useFlowFocusSession({
       // State truth (#551/#563): await the save before resetting the
       // session/closing the sheet, so no verdict copy claims a save that
       // hasn't resolved yet.
-      if (saveInFlightRef.current) return;
-      if (restoring.current && session.activeTaskId) {
+      if (
+        saveInFlightRef.current ||
+        !hasSession ||
+        isHeldForAnotherAccount(session.ownerUserId)
+      )
+        return;
+      if (restoring.current) {
         showToast(
           navigator.onLine === false
             ? "You’re offline. Your clock is kept on this device. Reconnect to save."
@@ -845,10 +887,11 @@ export function useFlowFocusSession({
       setSavePending(true);
       const generation = sessionGenerationRef.current;
       async function saveCurrentClock(): Promise<EndSessionResult | null> {
+        const stored = readRunningSession(Date.now, "active");
         if (
-          deviceClockAvailable.current &&
-          readRunningSession(Date.now, "active")?.sessionId !==
-            session.sessionId
+          (deviceClockAvailable.current &&
+            stored?.sessionId !== session.sessionId) ||
+          isHeldForAnotherAccount(stored?.ownerUserId ?? session.ownerUserId)
         )
           return null;
         const saved = await runEndSessionPolicy(
@@ -935,6 +978,8 @@ export function useFlowFocusSession({
     },
     [
       signedOut,
+      hasSession,
+      session.ownerUserId,
       resolveSessionTaskId,
       deferTaskWithSession,
       discardUnrecorded,
@@ -1004,8 +1049,8 @@ export function useFlowFocusSession({
   );
 
   const handleReclaimDrift = useCallback(() => {
-    const hasSession = session.activeTaskId !== null || session.total > 0;
-    if (hasSession) {
+    if (held) return;
+    if (hasActiveSession) {
       if (!session.running) {
         pauseFocus();
       }
@@ -1020,8 +1065,8 @@ export function useFlowFocusSession({
     }
     showToast("Block reclaimed");
   }, [
-    session.activeTaskId,
-    session.total,
+    held,
+    hasActiveSession,
     session.running,
     pauseFocus,
     startVM.firstMove,
@@ -1037,8 +1082,9 @@ export function useFlowFocusSession({
 
   return {
     session,
+    sessionHydrated: hydrated,
     /** True while a focus session is live — drives the return affordance. */
-    hasActiveSession: hasRunningSession(session),
+    hasActiveSession,
     railTaskId,
     progressionNodes,
     focusedTask,

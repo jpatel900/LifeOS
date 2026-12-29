@@ -76,9 +76,11 @@ export function SyncNotice({ status }: { status: WorkflowSyncStatus }) {
 
 export function CaptureParseNotice({
   state,
+  storageBlocked = false,
   onRetryWithMock,
 }: {
   state: CaptureParseState;
+  storageBlocked?: boolean;
   onRetryWithMock: () => void;
 }) {
   const { presence } = useAuthPresence();
@@ -101,7 +103,7 @@ export function CaptureParseNotice({
           ]
             .filter(Boolean)
             .join(" ")
-        : sortFailureMessage(state.message, presence.status);
+        : sortFailureMessage(state.message, presence.status, storageBlocked);
 
   return (
     <div

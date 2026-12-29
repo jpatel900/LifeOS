@@ -120,7 +120,13 @@ function seedState() {
 function accountTaskFrom(local: ReturnType<typeof seedState>["tasks"][number]) {
   // Persisted-space shape: `toWorkflowTask` remaps `area_id` back through
   // `persistedArea` to the workflow area id, so this carries the DB area id.
-  return { ...local, id: ACCOUNT_TASK_ID, area_id: persistedArea.id };
+  // A different owner intentionally discards the previous account's aliases.
+  return {
+    ...local,
+    id: ACCOUNT_TASK_ID,
+    user_id: persistedArea.user_id,
+    area_id: persistedArea.id,
+  };
 }
 
 function RefreshHarness() {

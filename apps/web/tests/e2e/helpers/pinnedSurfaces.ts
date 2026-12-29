@@ -272,6 +272,15 @@ export async function seedNoSampleWorkflowState(page: Page) {
   );
 }
 
+async function openFirstOnboardingStep(page: Page) {
+  await seedZeroWorkflowState(page);
+  await page.goto("/");
+  // The home hands off to a different route. Wait for that navigation
+  // before timing the first control, even if Next rebuilt the page.
+  await page.waitForURL(/\/welcome$/);
+  await expect(page.getByTestId("onboarding-step-areas")).toBeVisible();
+}
+
 export const PINNED_SURFACES: PinnedSurface[] = [
   {
     id: "login",
@@ -396,17 +405,13 @@ export const PINNED_SURFACES: PinnedSurface[] = [
   {
     id: "onboarding-areas",
     async goto(page) {
-      await seedZeroWorkflowState(page);
-      await page.goto("/");
-      await expect(page.getByTestId("onboarding-step-areas")).toBeVisible();
+      await openFirstOnboardingStep(page);
     },
   },
   {
     id: "onboarding-day",
     async goto(page) {
-      await seedZeroWorkflowState(page);
-      await page.goto("/");
-      await expect(page.getByTestId("onboarding-step-areas")).toBeVisible();
+      await openFirstOnboardingStep(page);
       await page.getByTestId("onboarding-areas-skip").click();
       await expect(page.getByTestId("onboarding-step-day")).toBeVisible();
     },
@@ -414,9 +419,7 @@ export const PINNED_SURFACES: PinnedSurface[] = [
   {
     id: "onboarding-capture",
     async goto(page) {
-      await seedZeroWorkflowState(page);
-      await page.goto("/");
-      await expect(page.getByTestId("onboarding-step-areas")).toBeVisible();
+      await openFirstOnboardingStep(page);
       await page.getByTestId("onboarding-areas-skip").click();
       await expect(page.getByTestId("onboarding-step-day")).toBeVisible();
       await page.getByTestId("onboarding-day-skip").click();

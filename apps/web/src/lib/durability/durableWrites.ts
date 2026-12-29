@@ -52,6 +52,7 @@ import {
   parentKeyOf,
   withoutNumbers,
 } from "./deliveredLinks";
+import { ProposalAlreadyDecidedError } from "../workflow/droppedProposal";
 import { getDeviceAccount, guardDeviceAccount } from "./deviceAccount";
 import { isDailyCloseConflict } from "@/lib/review/dayClose";
 import {
@@ -1170,6 +1171,8 @@ export interface DurableWriteServerOps {
   resolveTaskDropTaskId?(
     payload: TaskDropWritePayload,
   ): string | null | Promise<string | null>;
+  /** Another tab closed this exact proposal before the change arrived. */
+  onProposalDecided?(change: DecidedProposalChange): void;
   /** Calendar hunt #4: move a proposal's time on the account. */
   syncProposalEdit?(
     args: SyncProposalEditArgs,
@@ -1231,6 +1234,11 @@ export interface SyncPlanUnplacementArgs {
 export interface SyncTaskDropArgs {
   task_id: string;
 }
+
+export type DecidedProposalChange = {
+  id: string;
+  edit: { proposed_start: string; proposed_end: string } | null;
+};
 
 /** The account-side call for a journalled proposal edit (hunt #4). */
 export interface SyncProposalEditArgs {
@@ -1981,13 +1989,25 @@ function proposalEditHandler(ops: DurableWriteServerOps) {
         "Cannot send this change yet: LifeOS cannot reach your account.",
       );
     }
-    // Setting a time is a fixed-value update, so a replay is idempotent.
-    const result = await sync({
-      proposal_id: payload.persisted_proposal_id,
-      proposed_start: payload.proposed_start,
-      proposed_end: payload.proposed_end,
-    });
-    requireAccountWrite(result);
+    const session = guardDeviceAccount();
+    try {
+      const result = await sync({
+        proposal_id: payload.persisted_proposal_id,
+        proposed_start: payload.proposed_start,
+        proposed_end: payload.proposed_end,
+      });
+      requireAccountWrite(result);
+    } catch (error) {
+      if (!(error instanceof ProposalAlreadyDecidedError)) throw error;
+      session.assertCurrent();
+      ops.onProposalDecided?.({
+        id: payload.persisted_proposal_id,
+        edit: {
+          proposed_start: payload.proposed_start,
+          proposed_end: payload.proposed_end,
+        },
+      });
+    }
   };
 }
 

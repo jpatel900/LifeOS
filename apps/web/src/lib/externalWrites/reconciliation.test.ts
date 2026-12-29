@@ -17,7 +17,8 @@ vi.mock("@/lib/googleCalendar/server", () => ({
   getGoogleCalendarStoredConnectionForAccessToken:
     mocks.getGoogleCalendarStoredConnectionForAccessToken,
 }));
-vi.mock("@/lib/googleCalendar/events", () => ({
+vi.mock("@/lib/googleCalendar/events", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/googleCalendar/events")>()),
   getGoogleCalendarEventForConnection:
     mocks.getGoogleCalendarEventForConnection,
 }));
@@ -76,6 +77,8 @@ const auditRow = {
     claim_connection_id: connection.id,
     claim_connected_at: "2026-05-09T00:00:00+00:00",
     calendar_id: connection.calendar_id,
+    proposed_start: proposal.proposed_start,
+    proposed_end: proposal.proposed_end,
   },
   result_summary_json: {},
   result_status: "pending",
@@ -92,7 +95,25 @@ function mockPendingRows(rows: unknown[]) {
   mocks.requireSupabaseServiceRoleClient.mockReturnValue({
     from: vi.fn().mockReturnValue({ select }),
   });
-  return { lte };
+  return { lte, eq };
+}
+
+function liveEvent(proposalId: string, changes: Record<string, unknown> = {}) {
+  const googleEventId = "lifeos" + proposalId.replace(/-/g, "");
+  return {
+    exists: true,
+    status: "confirmed",
+    googleEventId,
+    lifeosProposalId: proposalId,
+    eventSnapshot: {
+      id: googleEventId,
+      status: "confirmed",
+      start: { dateTime: "2026-05-10T12:00:00-04:00" },
+      end: { dateTime: "2026-05-10T13:00:00-04:00" },
+      extendedProperties: { private: { lifeos_proposal_id: proposalId } },
+      ...changes,
+    },
+  };
 }
 
 describe("external write reconciliation", () => {
@@ -167,15 +188,14 @@ describe("external write reconciliation", () => {
       },
     },
     { name: "legacy", claim: {} },
+    { name: "legacy proposal", claim: { proposal_id: proposal.id } },
   ])(
     "recovers a verified event after a connection change ($name)",
     async ({ claim }) => {
       mockPendingRows([{ ...auditRow, request_summary_json: claim }]);
-      mocks.getGoogleCalendarEventForConnection.mockResolvedValue({
-        exists: true,
-        status: "confirmed",
-        lifeosProposalId: proposal.id,
-      });
+      mocks.getGoogleCalendarEventForConnection.mockResolvedValue(
+        liveEvent(proposal.id),
+      );
       const result =
         await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
           "synthetic",
@@ -264,10 +284,9 @@ describe("external write reconciliation", () => {
 
   it("resolves a crash-window pending insert as succeeded when the deterministic remote event exists", async () => {
     const { lte } = mockPendingRows([auditRow]);
-    mocks.getGoogleCalendarEventForConnection.mockResolvedValue({
-      exists: true,
-      lifeosProposalId: proposal.id,
-    });
+    mocks.getGoogleCalendarEventForConnection.mockResolvedValue(
+      liveEvent(proposal.id),
+    );
 
     const result =
       await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
@@ -303,6 +322,189 @@ describe("external write reconciliation", () => {
       leftPending: 0,
       succeeded: 1,
     });
+  });
+
+  it.each([
+    { claim_connection_id: "550e8400-e29b-41d4-a716-446655440902" },
+    { claim_connected_at: "2026-05-09T00:00:00.000001Z" },
+    { calendar_id: "secondary" },
+    { claim_connected_at: null },
+    { claim_connection_id: null },
+    { calendar_id: null },
+  ])(
+    "checks Google and keeps a mismatched claim pending on a miss for %j",
+    async (change) => {
+      mockPendingRows([
+        {
+          ...auditRow,
+          request_summary_json: { ...auditRow.request_summary_json, ...change },
+        },
+      ]);
+      mocks.getGoogleCalendarEventForConnection.mockResolvedValue({
+        exists: false,
+      });
+      expect(
+        await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+          "synthetic-b",
+        ),
+      ).toEqual({ checked: 1, leftPending: 1, succeeded: 0, failed: 0 });
+      expect(mocks.getGoogleCalendarEventForConnection).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it("heals only the matching account's interval and leaves the other account's moved event pending", async () => {
+    const other = {
+      ...proposal,
+      id: "550e8400-e29b-41d4-a716-446655440502",
+      user_id: "550e8400-e29b-41d4-a716-446655440002",
+    };
+    for (const [token, row] of [
+      ["synthetic-a", proposal],
+      ["synthetic-b", other],
+    ] as const) {
+      const { eq } = mockPendingRows([
+        {
+          ...auditRow,
+          user_id: row.user_id,
+          target_id: row.id,
+          request_summary_json: {
+            ...auditRow.request_summary_json,
+            proposal_id: row.id,
+          },
+        },
+      ]);
+      mocks.requireSupabaseServerUser.mockResolvedValue({
+        user: { id: row.user_id },
+      });
+      mocks.getTimeBlockProposalForAccessToken.mockImplementation(
+        async (incoming, id) => {
+          expect([incoming, id]).toEqual([token, row.id]);
+          return row;
+        },
+      );
+      mocks.getGoogleCalendarEventForConnection.mockImplementation(
+        async ({ supabaseAccessToken }) => {
+          expect(supabaseAccessToken).toBe(token);
+          return liveEvent(
+            row.id,
+            row === other
+              ? { end: { dateTime: "2026-05-10T13:30:00-04:00" } }
+              : {},
+          );
+        },
+      );
+      const result =
+        await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(token);
+      expect(eq).toHaveBeenCalledWith("user_id", row.user_id);
+      expect(result).toMatchObject({
+        succeeded: row === other ? 0 : 1,
+        leftPending: row === other ? 1 : 0,
+        failed: 0,
+      });
+    }
+    expect(
+      mocks.recordGoogleCalendarPlacementForAccessToken,
+    ).toHaveBeenCalledTimes(1);
+    expect(
+      mocks.updateExternalWriteEventResultForAccessToken,
+    ).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["moved start", { start: { dateTime: "2026-05-10T16:05:00Z" } }],
+    [
+      "all-day event",
+      { start: { date: "2026-05-10" }, end: { date: "2026-05-11" } },
+    ],
+    ["missing start", { start: null }],
+    [
+      "different proposal",
+      { extendedProperties: { private: { lifeos_proposal_id: "other" } } },
+    ],
+    ["missing offset", { end: { dateTime: "2026-05-10T17:00:00" } }],
+    [
+      "submillisecond move",
+      { end: { dateTime: "2026-05-10T17:00:00.000001Z" } },
+    ],
+  ] as const)("holds the pending audit for a %s", async (_name, changes) => {
+    mockPendingRows([auditRow]);
+    mocks.getGoogleCalendarEventForConnection.mockResolvedValue(
+      liveEvent(proposal.id, changes),
+    );
+    expect(
+      await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+        "synthetic-a",
+      ),
+    ).toMatchObject({ leftPending: 1, succeeded: 0, failed: 0 });
+    expect(
+      mocks.recordGoogleCalendarPlacementForAccessToken,
+    ).not.toHaveBeenCalled();
+    expect(
+      mocks.updateExternalWriteEventResultForAccessToken,
+    ).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { proposal_id: proposal.id, proposed_start: proposal.proposed_start },
+    { claim_connection_id: connection.id },
+    { ...auditRow.request_summary_json, proposed_end: "2026-05-10T16:45:00Z" },
+  ])(
+    "keeps an unverified original interval pending even if the proposal now matches Google",
+    async (summary) => {
+      mockPendingRows([{ ...auditRow, request_summary_json: summary }]);
+      mocks.getGoogleCalendarEventForConnection.mockResolvedValue(
+        liveEvent(proposal.id),
+      );
+      expect(
+        await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+          "synthetic-a",
+        ),
+      ).toMatchObject({ leftPending: 1, succeeded: 0, failed: 0 });
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a moved event pending even when the legacy audit has no claim", async () => {
+    mockPendingRows([{ ...auditRow, request_summary_json: {} }]);
+    mocks.getGoogleCalendarEventForConnection.mockResolvedValue(
+      liveEvent(proposal.id, { end: { dateTime: "2026-05-10T18:00:00Z" } }),
+    );
+    expect(
+      await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+        "synthetic",
+      ),
+    ).toEqual({ checked: 1, leftPending: 1, succeeded: 0, failed: 0 });
+    expect(
+      mocks.recordGoogleCalendarPlacementForAccessToken,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("marks a missing remote event failed without creating a placement", async () => {
+    mockPendingRows([auditRow]);
+    mocks.getGoogleCalendarEventForConnection.mockResolvedValue({
+      exists: false,
+    });
+    expect(
+      await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+        "synthetic-a",
+      ),
+    ).toMatchObject({ failed: 1, leftPending: 0, succeeded: 0 });
+    expect(
+      mocks.recordGoogleCalendarPlacementForAccessToken,
+    ).not.toHaveBeenCalled();
   });
 
   // Calendar hunt #7: a cancelled Google event is not an event that exists.

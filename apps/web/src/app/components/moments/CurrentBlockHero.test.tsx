@@ -274,3 +274,20 @@ describe("CurrentBlockHero", () => {
     );
   });
 });
+
+it("omits the area separator for a restored clock without an area", () => {
+  render(
+    <CurrentBlockHero
+      block={makeBlock({ title: "Focus session", areaLabel: "" })}
+      remaining={900}
+      total={1500}
+      running
+      timeDisplay="countdown"
+      onDone={vi.fn()}
+      onPause={vi.fn()}
+      onExtend={vi.fn()}
+      onToggleTime={vi.fn()}
+    />,
+  );
+  expect(screen.queryByText(/deep work ·$/)).not.toBeInTheDocument();
+});

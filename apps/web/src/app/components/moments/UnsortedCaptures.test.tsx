@@ -73,6 +73,29 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 describe("Sort recovery follows current sign-in state", () => {
+  it("does not promise storage for a tab-only thought after a failed sort", async () => {
+    workflow("ai_configured", SORTING_TIMED_OUT_NOT_SORTED);
+    mocks.useWorkflow.mockReturnValue({
+      ...mocks.useWorkflow(),
+      syncStatus: {
+        storage: "blocked",
+        account: "local-only",
+        signedOut: true,
+      },
+    });
+    mocks.getUser.mockResolvedValue({ data: { user: null }, error: null });
+    render(<UnsortedCaptures areaId={null} />);
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Sorting took too long",
+      ),
+    );
+    const row = screen.getByRole("listitem");
+    expect(row).toHaveTextContent("Draft an example");
+    expect(row).not.toHaveTextContent(/saved/i);
+    expect(row).toHaveTextContent(/copy.*tab/i);
+  });
+
   it("names a timeout in both the headline and the details", async () => {
     workflow("unknown", SORTING_TIMED_OUT_NOT_SORTED);
     render(<UnsortedCaptures areaId={null} />);

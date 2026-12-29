@@ -77,6 +77,8 @@ const warmRoutes = [
   // describes — only now it lands on the very first action of every signed-in
   // spec instead of a mid-test navigation.
   "/login",
+  // A first visit can redirect to onboarding before the first axe scan.
+  "/welcome",
   "/api/parse-capture",
 ];
 // #687 demo-seed round 2: the seeded server only ever serves `/` (through
@@ -233,7 +235,6 @@ async function warmCoreRoutes(baseURL, serverProcess, source, routes) {
 
 function cleanupServer(serverProcess) {
   if (
-    shuttingDown ||
     !serverProcess ||
     serverProcess.killed ||
     serverProcess.exitCode !== null

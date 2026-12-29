@@ -70,6 +70,67 @@ function timezoneInput() {
   };
 }
 
+it.each(["capture=1", "sheet=triage&capture=1"])(
+  "renders the requested Capture dialog before revealing its draft at /?%s",
+  async (query) => {
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "");
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "");
+    const url = "/?" + query;
+    const text = "Read chapter three";
+    const storageKey = "lifeos.moments.captureDraft.local";
+    const browserWindow = window;
+    const container = document.createElement("div");
+    const errors: unknown[] = [];
+    let root: ReturnType<typeof hydrateRoot> | undefined;
+    const tree = (
+      <WorkflowProvider>
+        <TodayMoments
+          deepLink={deepLinkTargetFromParams(
+            Object.fromEntries(new URLSearchParams(query)),
+          )}
+        />
+      </WorkflowProvider>
+    );
+    const dialog = '[role="dialog"][aria-label="Capture a thought"]';
+    try {
+      window.history.replaceState(null, "", url);
+      window.sessionStorage.setItem(storageKey, text);
+      vi.stubGlobal("window", undefined);
+      container.innerHTML = renderToString(tree);
+      const waiting = container.querySelector(dialog);
+      expect(waiting).not.toBeNull();
+      expect(waiting?.querySelector("textarea, input, select")).toBeNull();
+      expect(
+        waiting?.querySelector('[data-testid="capture-save-destination"]'),
+      ).toBeNull();
+      expect(container.innerHTML).not.toContain(text);
+
+      vi.stubGlobal("window", browserWindow);
+      document.body.append(container);
+      await act(async () => {
+        root = hydrateRoot(container, tree, {
+          onRecoverableError: (error) => errors.push(error),
+        });
+      });
+      expect(errors).toEqual([]);
+      expect(container.querySelectorAll(dialog)).toHaveLength(1);
+      expect(
+        container.querySelector(dialog)?.querySelector("textarea"),
+      ).toHaveValue(text);
+      expect(window.sessionStorage.getItem(storageKey)).toBe(text);
+    } finally {
+      vi.stubGlobal("window", browserWindow);
+      await act(async () => root?.unmount());
+      container.remove();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      window.sessionStorage.removeItem(storageKey);
+      window.history.replaceState(null, "", "/");
+      resetTodayMomentsMountTracking();
+    }
+  },
+);
+
 // Ordinary scenarios name local wall times, just like the moment heuristic.
 // Only the timezone-conversion scenario below pins an absolute UTC instant.
 for (const scenario of [
@@ -82,6 +143,13 @@ for (const scenario of [
     moment: "flow",
     client: "2026-09-28T23:30:00.000Z",
     timezones: true,
+  },
+  {
+    id: "Plan link across midnight",
+    moment: "start",
+    client: "2026-09-28T23:30:00.000Z",
+    timezones: true,
+    source: "plan",
   },
   {
     id: "clock-selected moment",
@@ -130,6 +198,8 @@ for (const scenario of [
       );
     if (source === "url" || source === "deepLink")
       window.history.replaceState(null, "", "/?moment=flow");
+    if (source === "plan")
+      window.history.replaceState(null, "", "/?moment=start&sheet=plan");
     if (source === "cookie")
       document.cookie = `${MOMENTS_PREFS_COOKIE_NAME}=${encodeURIComponent(JSON.stringify({ moment: "flow" }))}; Path=/`;
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -142,7 +212,9 @@ for (const scenario of [
             deepLink={
               source === "url" || source === "deepLink"
                 ? deepLinkTargetFromParams({ moment: "flow" })
-                : undefined
+                : source === "plan"
+                  ? deepLinkTargetFromParams({ moment: "start", sheet: "plan" })
+                  : undefined
             }
             cookieMoment={source === "cookie" ? "flow" : undefined}
           />
@@ -167,6 +239,20 @@ for (const scenario of [
         expect([new Date().getDate(), new Date().getHours()]).toEqual([28, 23]);
       vi.stubGlobal("window", undefined);
       container.innerHTML = renderToString(tree);
+      if (source === "deepLink") {
+        // Only this device knows whether Flow has a running session.
+        const flow = container.querySelector('[data-testid="flow-moment"]');
+        expect(flow).not.toBeNull();
+        expect(flow!.textContent).not.toContain("No block running");
+        expect(flow!.textContent).toContain("Checking for a running block");
+      }
+      if (source === "plan") {
+        // The URL already names the dialog in the server response, even
+        // though its local hour labels must wait for the device clock.
+        expect(
+          container.querySelector('[role="dialog"][aria-label="Plan"]'),
+        ).not.toBeNull();
+      }
       vi.stubGlobal("window", browserWindow);
       document.body.append(container);
       vi.setSystemTime(new Date(scenario.client));
@@ -184,6 +270,18 @@ for (const scenario of [
         });
       });
       expect(errors).toEqual([]);
+      if (source === "deepLink") {
+        const flow = container.querySelector('[data-testid="flow-moment"]');
+        expect(flow).toHaveTextContent("No block running");
+        expect(flow).not.toHaveTextContent("Checking for a running block");
+      }
+      if (source === "plan") {
+        const slot = container.querySelector(
+          '[data-testid="plan-sheet-hour-8"]',
+        );
+        expect(slot).toBeInTheDocument();
+        expect(slot).not.toHaveTextContent("Hour ended");
+      }
       expect(
         container.querySelector('[data-testid="today-moments-date"]')
           ?.textContent,

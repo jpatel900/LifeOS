@@ -95,12 +95,14 @@ export interface TriageSheetProps {
   open: boolean;
   selectedAreaId: string | null;
   onClose(): void;
+  onCapture?(): void;
 }
 
 export function TriageSheet({
   open,
   selectedAreaId,
   onClose,
+  onCapture,
 }: TriageSheetProps) {
   const {
     state,
@@ -294,6 +296,19 @@ export function TriageSheet({
             Nothing waiting in triage — tap Capture below to add the first
             thing.
           </p>
+          {onCapture && (
+            <Button
+              type="button"
+              onClick={onCapture}
+              className={cn(
+                HIT_TARGET_MIN,
+                "mt-3 touch-manipulation sm:hidden",
+              )}
+              data-testid="triage-sheet-open-capture"
+            >
+              Capture
+            </Button>
+          )}
           <p className="hidden sm:block">
             Nothing waiting in triage — press{" "}
             <kbd className="rounded border border-border/60 bg-black/5 px-1 text-[0.7rem] font-semibold">

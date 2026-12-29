@@ -1,23 +1,19 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 
-// #687: this suite drives the DEMOTED cockpit stage surfaces through routes
-// (/capture, /triage, /execute, /today) that are now flag-gated redirect
-// shims into the moments home under the shipping config. The cockpit flows it
-// covers remain live ONLY under the #590 rollback
-// (NEXT_PUBLIC_MOMENTS_HOME=false, set for BOTH the dev server and this
-// runner). AGENT-TODO(#687): migrate the still-relevant flow coverage to the
-// moments surfaces, then retire this suite with the legacy code.
-test.skip(
-  process.env.NEXT_PUBLIC_MOMENTS_HOME !== "false",
-  "#687: cockpit stage routes redirect to the moments home under the shipping config; run with NEXT_PUBLIC_MOMENTS_HOME=false to exercise the legacy cockpit flows",
-);
-
+import { seedNoSampleWorkflowState } from "./helpers/pinnedSurfaces";
 import { stubParseCaptureRoute } from "./helpers/mockParseCapture";
 
 // HIGH-1 (#670): /api/parse-capture requires a verified bearer token and the
 // E2E dev server has no Supabase env, so every capture flow in this file runs
 // against the deterministic mock-parser stub (task-map lifecycle precedent).
+// The map is part of Flow. The older cockpit has no Flow moment.
+test.skip(
+  process.env.NEXT_PUBLIC_MOMENTS_HOME === "false",
+  "Task maps require the moments home.",
+);
+
 test.beforeEach(async ({ page }) => {
+  await seedNoSampleWorkflowState(page);
   await stubParseCaptureRoute(page);
 });
 
@@ -162,35 +158,45 @@ async function approveMapAndCompleteOutOfOrder(page: Page) {
 }
 
 async function captureAndEnterFlow(page: Page, title: string) {
+  let parseRequests = 0;
+  page.on("request", (request) => {
+    if (
+      request.method() === "POST" &&
+      request.url().includes("/api/parse-capture")
+    ) {
+      parseRequests += 1;
+    }
+  });
   await page.goto("/capture");
-  await page.getByPlaceholder("Drop the thought here.").fill(title);
+  const input = page.getByTestId("capture-overlay-textarea");
+  await input.fill(title);
+  await page.getByTestId("capture-overlay-save").click();
+  await expect(page.getByTestId("capture-overlay")).toHaveCount(0);
 
+  // Saving must only capture the thought. Sort it separately on the same
+  // surface that provides the task map.
+  await page.goto("/triage");
+  const row = page
+    .getByTestId(/^triage-sheet-capture-/)
+    .filter({ hasText: title });
+  await expect(row).toBeVisible();
+  expect(parseRequests).toBe(0);
   const parseResponsePromise = page.waitForResponse(
     (response) =>
       response.url().includes("/api/parse-capture") &&
       response.request().method() === "POST",
   );
-  // #703: the capture stage saves raw and never parses; the Sort action on
-  // the triage stage is what round-trips through /api/parse-capture.
-  await page.getByTestId("capture-page-save").click();
-  await expect(page.getByTestId("capture-page-conclusion")).toBeVisible();
-  await expect(page.getByTestId("capture-page-conclusion")).toHaveCount(0, {
-    timeout: 30_000,
-  });
-  await page
-    .getByRole("navigation", { name: "Workflow stages" })
-    .getByRole("button", { name: /Triage/ })
-    .click();
-  await expect(page.getByTestId("triage-sheet-captures")).toContainText(title, {
-    timeout: 30_000,
-  });
-  await page
-    .getByTestId(/^triage-sheet-sort-/)
-    .first()
-    .click();
-  await parseResponsePromise;
-
-  await page.getByRole("button", { name: "Do today" }).click();
+  await row.getByTestId(/^triage-sheet-sort-/).click();
+  const response = await parseResponsePromise;
+  expect(parseRequests).toBe(1);
+  expect(response.status()).toBe(200);
+  expect(await response.json()).toMatchObject({ ok: true, parser: "mock" });
+  const item = page
+    .getByTestId(/^triage-sheet-item-/)
+    .filter({ hasText: title });
+  await expect(item).toBeVisible();
+  await item.getByRole("button", { name: "Do today" }).click();
+  await expect(page.getByTestId("triage-sheet-empty")).toBeVisible();
 
   await page.goto("/");
   await expect(page.getByTestId("today-moments")).toBeVisible();

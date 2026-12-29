@@ -300,6 +300,57 @@ describe("#737 C1 GAP 3 guard: an unaccepted triage draft is device-durable", ()
     expect(screen.getByTestId("unsorted-count")).toHaveTextContent("0");
   });
 
+  it.each([
+    ["accept", "accepted"],
+    ["reject", "rejected"],
+  ])(
+    "honors another tab's %s after reloading a pending snapshot",
+    async (action, status) => {
+      const first = await renderWithDraftLoaded();
+      fireEvent.click(screen.getByRole("button", { name: "edit" }));
+      fireEvent.click(screen.getByRole("button", { name: action }));
+      await waitFor(async () =>
+        expect(await listStoredTaskDrafts()).toContainEqual(
+          expect.objectContaining({
+            id: DRAFT_ID,
+            status,
+            title: EDITED_TITLE,
+          }),
+        ),
+      );
+      first.unmount();
+
+      // The other tab reloads with a stale copy predating both the edit and decision.
+      putSeed({ withDraft: true });
+      render(
+        <WorkflowProvider>
+          <DraftHarness />
+        </WorkflowProvider>,
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("draft-status")).toHaveTextContent(status),
+      );
+      expect(screen.getByTestId("draft-title")).toHaveTextContent(EDITED_TITLE);
+      expect(screen.getByTestId("unsorted-count")).toHaveTextContent("0");
+    },
+  );
+
+  it("does not replace a newer pending edit with a stale tab on reload", async () => {
+    const first = await renderWithDraftLoaded();
+    fireEvent.click(screen.getByRole("button", { name: "edit" }));
+    await waitFor(async () =>
+      expect((await listStoredTaskDrafts())[0]?.title).toBe(EDITED_TITLE),
+    );
+    first.unmount();
+
+    putSeed({ withDraft: true });
+    await renderWithDraftLoaded();
+    await waitFor(() =>
+      expect(screen.getByTestId("draft-title")).toHaveTextContent(EDITED_TITLE),
+    );
+    expect((await listStoredTaskDrafts())[0]?.title).toBe(EDITED_TITLE);
+  });
+
   it("says the DEVICE refused it when IndexedDB is missing", async () => {
     // A browser with no usable IndexedDB (private mode, a blocking extension,
     // a storage quota). The banner must name the real cause — this is the one

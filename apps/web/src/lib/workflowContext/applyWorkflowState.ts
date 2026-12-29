@@ -8,10 +8,8 @@
 // domain modules, so it lives in its own tiny factory rather than inside any
 // one of them.
 import type { Dispatch, MutableRefObject } from "react";
-import {
-  syncWorkflowIdCounterFromState,
-  type WorkflowState,
-} from "../workflow";
+import { type WorkflowState } from "../workflow";
+import { raiseWorkflowIdCounterFromState } from "../workflow/shared";
 import type { WorkflowAction } from "./reducerCore";
 import { trackSnapshotChanges } from "./snapshotOwnership";
 
@@ -25,7 +23,7 @@ export function createApplyWorkflowState(
   ) {
     const tracked = trackSnapshotChanges(stateRef.current, nextState, options);
     stateRef.current = tracked;
-    syncWorkflowIdCounterFromState(nextState);
+    raiseWorkflowIdCounterFromState(nextState);
     dispatch({ type: "hydrate", state: tracked });
   };
 }

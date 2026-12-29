@@ -11,6 +11,7 @@ import {
   listPendingWrites,
 } from "@/lib/durability/pendingWriteJournal";
 import { DEVICE_STORAGE_BLOCKED } from "@/lib/statusVocabulary";
+import { clearStoredTaskDrafts } from "@/lib/durability/draftStore";
 
 /**
  * REGRESSION GUARD — plans and triage accepts must stay device-durable.
@@ -211,12 +212,16 @@ beforeEach(async () => {
   vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "");
   window.sessionStorage.clear();
   window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(seedState()));
+  // Each example starts with the same pending draft id. A decision in the
+  // last example would otherwise take precedence over this tab's seed.
+  await clearStoredTaskDrafts();
   await clearPendingWrites();
 });
 
 afterEach(async () => {
   vi.unstubAllEnvs();
   window.sessionStorage.clear();
+  await clearStoredTaskDrafts();
   await clearPendingWrites();
 });
 

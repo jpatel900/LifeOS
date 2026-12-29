@@ -1,5 +1,6 @@
 "use client";
 
+import { isHeldForAnotherAccount } from "@/lib/durability/deviceAccount";
 import { Card, CardContent } from "@/components/ui/card";
 import { CurrentBlockHero } from "./CurrentBlockHero";
 import { DriftRecoveryCard } from "./DriftRecoveryCard";
@@ -49,6 +50,7 @@ import { momentKeyLabel } from "@/lib/keys/keymap";
  */
 
 export interface FlowMomentSession {
+  ownerUserId?: string;
   activeTaskId: string | null;
   running: boolean;
   remaining: number;
@@ -58,8 +60,9 @@ export interface FlowMomentSession {
 export interface FlowMomentProps {
   vm: FlowVM;
   session: FlowMomentSession;
+  checkingSession?: boolean;
   timeDisplay: "countdown" | "clock";
-  onDone(): void;
+  onDone(action?: "stop-taskless"): void;
   onPause(): void;
   onExtend(minutes: number): void;
   onToggleTime(): void;
@@ -88,6 +91,7 @@ export interface FlowMomentProps {
 export function FlowMoment({
   vm,
   session,
+  checkingSession = false,
   timeDisplay,
   onDone,
   onPause,
@@ -109,27 +113,39 @@ export function FlowMoment({
   firstTinyStep,
   onUpdateFirstTinyStep,
 }: FlowMomentProps) {
-  const hasActiveSession = session.activeTaskId !== null || session.total > 0;
+  // The server cannot see a running clock in this browser's storage.
+  if (checkingSession) {
+    return (
+      <div data-testid="flow-moment" role="status">
+        Checking for a running block…
+      </div>
+    );
+  }
 
-  const heroBlock = session.activeTaskId
-    ? {
-        title: vm.currentBlock?.title ?? "Focus session",
-        areaLabel: vm.currentBlock?.areaLabel ?? "",
-      }
-    : vm.currentBlock
+  const hasActiveSession =
+    !isHeldForAnotherAccount(session.ownerUserId) &&
+    (session.activeTaskId !== null || session.total > 0);
+
+  // Older clocks need no task or calendar block. Do not label them with
+  // whatever happens to be scheduled at the time of return.
+  const heroBlock =
+    session.activeTaskId && vm.currentBlock
       ? { title: vm.currentBlock.title, areaLabel: vm.currentBlock.areaLabel }
-      : null;
+      : { title: "Focus session", areaLabel: "" };
 
   return (
     <div className="grid gap-6" data-testid="flow-moment">
-      {heroBlock && hasActiveSession ? (
+      {hasActiveSession ? (
         <CurrentBlockHero
           block={heroBlock}
           remaining={session.remaining}
           total={session.total}
           running={session.running}
           timeDisplay={timeDisplay}
-          onDone={onDone}
+          taskless={session.activeTaskId === null}
+          onDone={() =>
+            session.activeTaskId === null ? onDone("stop-taskless") : onDone()
+          }
           onPause={onPause}
           onExtend={onExtend}
           onToggleTime={onToggleTime}
@@ -157,7 +173,7 @@ export function FlowMoment({
 
       {!hasActiveSession ? <FlowIdleOrientation /> : null}
 
-      {hasActiveSession ? (
+      {hasActiveSession && session.activeTaskId ? (
         <FirstTinyStepCard
           value={firstTinyStep}
           onSave={onUpdateFirstTinyStep}

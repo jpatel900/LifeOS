@@ -54,6 +54,7 @@ import {
   type MinimalSupabaseClient,
 } from "./workflow";
 import { findPlacedCalendarBlockIdByClientWriteId } from "./workflow/calendar";
+import { ProposalAlreadyDecidedError } from "../workflow/droppedProposal";
 import {
   PersistenceWriteError,
   getPersistenceFailureKind,
@@ -1717,6 +1718,100 @@ describe("workflow data provider", () => {
     expect(result.proposal.status).toBe("proposed");
   });
 
+  it.each(["edit", "reject"])(
+    "keeps a %s retryable without proof of a decision on this proposal",
+    async (action) => {
+      const closed = { id: proposalId, user_id: userId, status: "accepted" };
+      for (const row of [
+        null,
+        { ...closed, status: "edited" },
+        { ...closed, status: "unknown" },
+        { ...closed, user_id: "another" },
+        { ...closed, id: "another" },
+      ]) {
+        const query = {
+          update: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          in: vi.fn().mockReturnThis(),
+          select: vi.fn().mockReturnThis(),
+          maybeSingle: vi
+            .fn()
+            .mockResolvedValueOnce({ data: null, error: null })
+            .mockResolvedValueOnce({ data: row, error: null }),
+        };
+        const client = authenticatedClient(() => query);
+        const result = await (
+          action === "edit"
+            ? editTimeBlockProposal(client, proposalId, {
+                proposed_start: start,
+                proposed_end: end,
+              })
+            : rejectTimeBlockProposal(client, proposalId)
+        ).catch((error: unknown) => error);
+        expect(result).toBeInstanceOf(Error);
+        expect(result).not.toBeInstanceOf(ProposalAlreadyDecidedError);
+        expect(query.maybeSingle).toHaveBeenCalledTimes(2);
+      }
+    },
+  );
+
+  it.each([
+    ["edit", "accepted"],
+    ["reject", "accepted"],
+    ["edit", "rejected"],
+    ["reject", "superseded"],
+  ] as const)(
+    "skips a delayed %s when another tab has already %s the proposal",
+    async (action, status) => {
+      let state: string = status;
+      let allowed: string[] | undefined;
+      let patch = "";
+      const finish = async () => {
+        if (allowed && !allowed.includes(state))
+          return { data: null, error: null };
+        state = patch;
+        return { data: { ...proposalRow, status: state }, error: null };
+      };
+      const query = {
+        update(row: { status: string }) {
+          patch = row.status;
+          return this;
+        },
+        eq: vi.fn().mockReturnThis(),
+        in(column: string, values: string[]) {
+          if (column === "status") allowed = values;
+          return this;
+        },
+        select: vi.fn().mockReturnThis(),
+        maybeSingle: vi
+          .fn()
+          .mockImplementationOnce(finish)
+          .mockImplementation(async () => ({
+            data: { ...proposalRow, status: state },
+            error: null,
+          })),
+      };
+      const client = authenticatedClient(() => query);
+      const change =
+        action === "edit"
+          ? editTimeBlockProposal(client, proposalId, {
+              proposed_start: start,
+              proposed_end: end,
+            })
+          : rejectTimeBlockProposal(client, proposalId);
+      const result = await change.catch((error: unknown) => error);
+      expect(state).toBe(status);
+      expect(result).toBeInstanceOf(ProposalAlreadyDecidedError);
+      expect(query.eq.mock.calls).toEqual([
+        ["id", proposalId],
+        ["user_id", userId],
+        ["id", proposalId],
+        ["user_id", userId],
+      ]);
+      expect(allowed).toEqual(["proposed", "edited"]);
+    },
+  );
+
   it("edits proposal start and end before acceptance", async () => {
     const edited = {
       ...proposalRow,
@@ -1725,9 +1820,11 @@ describe("workflow data provider", () => {
       status: "edited",
     };
     const single = vi.fn().mockResolvedValue({ data: edited, error: null });
-    const select = vi.fn().mockReturnValue({ single });
-    const eq = vi.fn().mockReturnValue({ select });
-    const update = vi.fn().mockReturnValue({ eq });
+    const select = vi.fn().mockReturnValue({ maybeSingle: single });
+    const eq = vi.fn().mockReturnThis();
+    const update = vi
+      .fn()
+      .mockReturnValue({ eq, in: vi.fn().mockReturnThis(), select });
     const from = vi.fn().mockReturnValue({ update });
 
     const result = await editTimeBlockProposal(
@@ -1752,9 +1849,11 @@ describe("workflow data provider", () => {
   it("rejects a local proposal through persisted status", async () => {
     const rejected = { ...proposalRow, status: "rejected" };
     const single = vi.fn().mockResolvedValue({ data: rejected, error: null });
-    const select = vi.fn().mockReturnValue({ single });
-    const eq = vi.fn().mockReturnValue({ select });
-    const update = vi.fn().mockReturnValue({ eq });
+    const select = vi.fn().mockReturnValue({ maybeSingle: single });
+    const eq = vi.fn().mockReturnThis();
+    const update = vi
+      .fn()
+      .mockReturnValue({ eq, in: vi.fn().mockReturnThis(), select });
     const from = vi.fn().mockReturnValue({ update });
 
     const result = await rejectTimeBlockProposal(

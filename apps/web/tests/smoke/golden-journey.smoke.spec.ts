@@ -33,8 +33,9 @@ import { ONBOARDING_COMPLETED_KEY } from "../../src/lib/onboarding/onboarding";
  *   `auth_rejected` (the HIGH-1 / #670 guard rejects a tokenless request
  *   before any provider call), the capture is still saved raw, still listed
  *   in triage, and the failure surfaces as `triage-sheet-sort-failed-<id>`
- *   saying Sort requires sign-in, with no basic-sorting retry offered (#1040:
- *   basic sorting also needs the authenticated route). It must never silently
+ *   saying Sort requires sign-in. A local build with no account service must
+ *   explain that instead. Neither offers a basic-sorting retry (#1040), since
+ *   that also needs the authenticated route. The test must never silently
  *   skip and report success — before #713 it asserted 200 unconditionally and
  *   the weekly run failed with "Expected: 200 / Received: 401".
  *
@@ -299,7 +300,7 @@ test("golden journey: capture -> triage Sort -> (authenticated: today -> gate ->
     ).toContainText(captureText);
 
     // The failure is SURFACED, in plain language, on the row it belongs to,
-    // and its recovery names what is actually missing: sign-in (#1040).
+    // and its recovery names what is actually missing (#1040).
     // Basic sorting posts to the same authenticated route, so a signed-out
     // person is never offered it; that retry would be rejected the same way.
     const sortFailure = journeyCaptureRow.getByTestId(
@@ -309,10 +310,24 @@ test("golden journey: capture -> triage Sort -> (authenticated: today -> gate ->
       sortFailure,
       "rejected sort must surface a plain-language failure on its own row",
     ).toBeVisible();
-    await expect(
-      sortFailure,
-      "signed-out sort failure must say Sort requires sign-in",
-    ).toContainText("Sorting requires you to be signed in.");
+    // Only a local build with the independent unconfigured-account banner
+    // has no sign-in route that can help. Keep deployed checks strict.
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(
+      new URL(page.url()).hostname,
+    );
+    if (local && (await page.getByTestId("demo-mode-banner").isVisible())) {
+      await expect(sortFailure).toContainText(
+        "This build has no account set up. Your thought is still saved, exactly as you wrote it.",
+      );
+      await expect(sortFailure).not.toContainText(
+        "Sorting requires you to be signed in.",
+      );
+    } else {
+      await expect(
+        sortFailure,
+        "signed-out sort failure must say Sort requires sign-in",
+      ).toContainText("Sorting requires you to be signed in.");
+    }
     await expect(
       sortFailure,
       "signed-out sort failure must not offer the signed-in recovery",
@@ -324,7 +339,7 @@ test("golden journey: capture -> triage Sort -> (authenticated: today -> gate ->
 
     console.log(
       "[smoke] PASS triage Sort (degraded): parse-capture rejected 401 auth_rejected; " +
-        "capture preserved, listed, failure surfaced with sign-in recovery, " +
+        "capture preserved, listed, failure explained on the row, " +
         "no basic-sorting retry offered.",
     );
     console.log(

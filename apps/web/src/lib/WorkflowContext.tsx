@@ -2,7 +2,7 @@
 
 import { releaseMissingClock } from "./workflow/execution";
 import { checkClockTask, clockTaskIsQueued } from "./execute/clockTask";
-import { readRunningSession } from "./execute/runningSession";
+import { readRunningSession, sameClockTask } from "./execute/runningSession";
 import {
   createContext,
   type ReactNode,
@@ -38,7 +38,6 @@ import {
   startExecutionSession,
   findLiveSession,
   swapWipSlot,
-  syncWorkflowIdCounterFromState,
   unplanTask,
   updateTaskFirstTinyStep,
   updateProposal,
@@ -161,6 +160,7 @@ import {
 // the state layer.
 import {
   raiseWorkflowIdCounterFromState,
+  tabSnapshot,
   type AccountIdAliasFamily,
 } from "./workflow/shared";
 import { createApplyWorkflowState } from "./workflowContext/applyWorkflowState";
@@ -175,6 +175,18 @@ import {
   trackSnapshotChanges,
   restoreSnapshotChanges,
 } from "./workflowContext/snapshotOwnership";
+import {
+  clearAccountTabBackups,
+  hasSeparateCopy,
+  parkAccountTab,
+  resumeAccountTab,
+} from "./workflowContext/accountTab";
+import {
+  LEGACY_NOTE,
+  LOCAL_NOTE,
+  accountNoteKey,
+  separateCaptureNote,
+} from "./workflowContext/captureNote";
 import { createOrderedWrites } from "./workflowContext/orderedWrites";
 import {
   createPersistenceSync,
@@ -221,7 +233,9 @@ import {
   journalWinWrite,
   replayDurableWrites,
   resolveSupersededWrites,
+  type DecidedProposalChange,
 } from "./durability/durableWrites";
+import { ProposalAlreadyDecidedError } from "./workflow/droppedProposal";
 import {
   clearPendingWrites,
   rememberLegacyUndoTasks,
@@ -338,6 +352,15 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   // #737 C1 re-score GAP 3: gates the draft-store MIRROR on the draft-store
   // READ having finished. See the two effects below for why the order matters.
   const [hasRestoredDeviceDrafts, setHasRestoredDeviceDrafts] = useState(false);
+  const [draftSession, setDraftSession] = useState<{
+    owner: string | null;
+  } | null>(null);
+  const draftSessionRef = useRef<typeof draftSession>(null);
+  const localNoteKey = useRef(LEGACY_NOTE);
+  const unassignedDraftsRef = useRef<WorkflowState["taskDrafts"] | null>(null);
+  const heldDraftsRef = useRef(
+    new Map<string | null, WorkflowState["taskDrafts"]>(),
+  );
   const [syncStatus, setSyncStatus] =
     useState<WorkflowSyncStatus>(initialSyncStatus);
   useEffect(() => {
@@ -455,6 +478,18 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   } | null>(null);
   const activeParseCaptureIdRef = useRef<string | null>(null);
   const stateRef = useRef(state);
+  const initialOwnerRef = useRef<string | null>(null);
+  const [waitingIds, setWaitingIds] = useState<string[]>([]);
+  const visibleDraftIds = new Set(state.taskDrafts.map((draft) => draft.id));
+  const waitingDrafts = waitingIds.filter(
+    (id) => !visibleDraftIds.has(id),
+  ).length;
+  const unconfirmedOwnerRef = useRef(false);
+  const [closedProposal, setClosedProposal] = useState(false);
+  const [copyConflict, setCopyConflict] = useState(false);
+  const tabBlockedRef = useRef(false);
+  const tabCopiesRef = useRef(new Map<string, WorkflowState>());
+  const [tabGeneration, setTabGeneration] = useState(0);
   const areaWrites = useRef(createOrderedWrites()).current;
   const persistedAreaIdForWorkflowId = useCallback(
     (areaId: string, areas: Area[]) =>
@@ -484,6 +519,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     null,
   );
   const accountSyncRequestedRef = useRef(false);
+  const pausedRenewalRef = useRef(false);
   // Reconnect can discover an account before its auth event. Only an applied
   // area and workflow read for that owner releases its queued writes.
   const reconnectHydrationOwnerRef = useRef<string | null>(null);
@@ -660,11 +696,17 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   // state (with `signedOut` set so banners can offer the sign-in door)
   // instead of the failure-toned load-error message. True failures with a
   // live session keep the failure language below.
+  // getUser can still name the preceding account when the area read
+  // reports sign-out. An area-free capture must respect that result too.
+  const captureDeliveryPaused = useRef(false);
   const markSignedOutLocal = useCallback(() => {
+    captureDeliveryPaused.current = true;
     setSyncStatus((current) => ({
       ...current,
       account: "local-only",
-      message: SIGNED_OUT_SAVING_ON_THIS_DEVICE,
+      message: unconfirmedOwnerRef.current
+        ? "LifeOS cannot confirm your account right now. Your work is kept in this tab."
+        : SIGNED_OUT_SAVING_ON_THIS_DEVICE,
       signedOut: true,
       pendingLocalChanges: true,
     }));
@@ -697,6 +739,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     stateRef.current = state;
   }, [state]);
 
+  const switchOnReadRef = useRef<(owner: string) => void>(() => {});
   const beginAccountSnapshotRead = useCallback(
     async (
       client: MinimalSupabaseClient,
@@ -724,6 +767,10 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         return null;
       }
       if (userId) {
+        // A post-write refresh can discover a switch before the auth event.
+        // Park the outgoing work before the reducer drops foreign rows.
+        if (!onIdentity && getDeviceAccount() !== userId)
+          switchOnReadRef.current(userId);
         if (snapshotIdentityRef.current.userId !== userId) {
           snapshotIdentityRef.current = { userId, generation: generation + 1 };
         }
@@ -1139,6 +1186,10 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           .filter((entry) => entry.review_type === "daily")
           .map((entry) => entry.period_start),
       );
+      // A write can finish a verified read before the next auth notification.
+      // Only this generation's account can reopen delivery.
+      if (read.userId && read.userId === getDeviceAccount())
+        captureDeliveryPaused.current = false;
       markAccountSynced(options);
       // Reconcile queue evidence as well as reducer-owned work. See
       // `refreshPendingLocalChanges` for why it is called here and nowhere
@@ -1240,6 +1291,57 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     ],
   );
 
+  // The account has a final decision. Release just the fields of the
+  // refused attempt. The receipt compares revisions, even if the time has
+  // since changed and changed back. A local number alone proves nothing.
+  const reportProposalDecision = useCallback(
+    (submitted: WorkflowState, { id, edit }: DecidedProposalChange) => {
+      const row = submitted.timeBlockProposals.find(
+        (item) =>
+          item.id === id ||
+          accountProposalIdIn(
+            submitted,
+            item.id,
+            persistedProposalIdByLocalIdRef.current,
+          ) === id,
+      );
+      if (
+        row &&
+        (edit
+          ? row.status === "edited" &&
+            row.proposed_start === edit.proposed_start &&
+            row.proposed_end === edit.proposed_end
+          : row.status === "rejected")
+      ) {
+        const fields = edit
+          ? ["status", "proposed_start", "proposed_end"]
+          : ["status"];
+        const receipt = snapshotReceipt(
+          submitted,
+          "timeBlockProposals",
+          row.id,
+          fields,
+        );
+        const latest = snapshotReceipt(
+          stateRef.current,
+          "timeBlockProposals",
+          row.id,
+          fields,
+        );
+        // A later edit can change just the end. Its start and status belong
+        // to that same edit and must not be retired independently.
+        if (
+          Object.values(latest.fields).every(
+            (field) => field.revision <= receipt.revision,
+          )
+        )
+          dispatch({ type: "acknowledgeSnapshot", receipt });
+      }
+      setClosedProposal(true);
+    },
+    [dispatch],
+  );
+
   // #737-A slice 2: drain the win/review journal to the account, oldest write
   // first. Safe to call on every mount, every reconnect, and right after a
   // user action — an entry already delivered is gone from the journal, and one
@@ -1254,6 +1356,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     async (
       readAfterDelivery = false,
     ): Promise<ReplaySummary & { readFailed?: true }> => {
+      if (captureDeliveryPaused.current)
+        return { synced: 0, failed: 0, skipped: 0 };
       // #737 C1 S5: preserve the existing unconfigured/demo cancellation
       // path. An account-capable replay keeps the pair durable and replays it
       // in FIFO order because response loss makes its delivery ambiguous.
@@ -1269,7 +1373,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         return { synced: 0, failed: 0, skipped: 0 };
       }
 
-      const replayEpoch = snapshotCursor(stateRef.current).epoch;
+      const submitted = stateRef.current;
+      const replayEpoch = snapshotCursor(submitted).epoch;
       const recordReplayAlias: typeof recordAccountAlias = (...args) => {
         if (
           mountedRef.current &&
@@ -1567,6 +1672,16 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           ),
 
         // --- calendar hunt #4: proposal time edits -----------------------
+        onProposalDecided: (change) => {
+          session.assertCurrent();
+          if (
+            mountedRef.current &&
+            snapshotCursor(stateRef.current).epoch === replayEpoch
+          ) {
+            reportProposalDecision(submitted, change);
+            refused = true;
+          }
+        },
         syncProposalEdit: async (args) => {
           const result = await editTimeBlockProposal(client, args.proposal_id, {
             proposed_start: args.proposed_start,
@@ -1591,8 +1706,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           ),
 
         // --- #960 defect 3: raw captures ---------------------------------
-        syncCaptureWrite: (payload, clientCaptureId) =>
-          replayCapture(client, payload, clientCaptureId),
+        syncCaptureWrite: async (payload, clientCaptureId) => {
+          if (captureDeliveryPaused.current)
+            throw new Error("Sign in before syncing captures.");
+          return replayCapture(client, payload, clientCaptureId);
+        },
         // Without this the local optimistic capture would never learn its
         // account id and would sit alongside its own account twin forever
         // once `syncPersistedWorkflowRows` next loads it (`mergePersistedRows`
@@ -1642,6 +1760,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     [
       recordAccountAlias,
       persistedAreaIdForWorkflowId,
+      reportProposalDecision,
       dispatch,
       syncPersistedWorkflowRows,
       refreshPendingLocalChanges,
@@ -1683,6 +1802,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     resolvePlacementKey: (blockId) =>
       stateRef.current.calendarBlocks.find((row) => row.id === blockId)
         ?.placement_write_id,
+    captureDeliveryPaused: () =>
+      captureDeliveryPaused.current || !persistenceStillCurrent(),
     persistedAreasRef,
     persistedCaptureIdByLocalIdRef,
     persistedTaskIdByLocalIdRef,
@@ -2027,6 +2148,13 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     },
     decision: "accepted" | "dismissed",
   ) => {
+    if (!persistenceStillCurrent()) return;
+    if (captureDeliveryPaused.current) {
+      markLocalOnly(
+        "Timing choice not saved. Confirm your account and try again.",
+      );
+      return;
+    }
     const client = createSupabaseBrowserClient();
     recordDurationRecalibrationDecision(client, {
       area_id: input.areaId,
@@ -2103,11 +2231,12 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         (proposal) => proposal.id === input.proposalId,
       ) ?? null;
     if (editedProposal) {
-      void persistenceOps
-        .persistEditedLocalProposal(editedProposal)
-        .catch((error) => {
-          markPersistedSaveFailure(error);
-        });
+      void persistenceOps.persistEditedLocalProposal(editedProposal).catch(
+        proposalFailureHandler({
+          id: editedProposal.id,
+          edit: editedProposal,
+        }),
+      );
     }
   };
 
@@ -2127,7 +2256,82 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const restored = loadStoredStateFromSession();
-    const restoredState = restored.state;
+    let restoredState = restored.state;
+    // An account snapshot must not paint during the initial identity check.
+    const draftOwner = (
+      restoredState as (WorkflowState & { draftOwner?: unknown }) | null
+    )?.draftOwner;
+    const priorOwner =
+      restoredState?.snapshotOwnership?.userId ??
+      (typeof draftOwner === "string" && draftOwner.trim() ? draftOwner : null);
+    const configured = !!createSupabaseBrowserClient()?.auth;
+    try {
+      localNoteKey.current = separateCaptureNote(
+        priorOwner,
+        configured,
+        !!restoredState && !restored.storageBlocked,
+      );
+    } catch {
+      // Never let a guest read or overwrite the original after a failed move.
+      localNoteKey.current = LOCAL_NOTE;
+      tabBlockedRef.current = true;
+      markDeviceStorageBlocked();
+    }
+    if (!configured) {
+      // A local-only reload cannot confirm the prior account. Separate its
+      // work before the guest view or guest draft mirror can read it.
+      if (restoredState && priorOwner) {
+        restoredState = parkAccountTab(
+          restoredState,
+          priorOwner,
+          tabCopiesRef.current,
+          () => {
+            tabBlockedRef.current = true;
+            markDeviceStorageBlocked();
+          },
+          false,
+          undefined,
+          tabBlockedRef.current,
+        );
+      }
+      const local = { owner: null };
+      draftSessionRef.current = local;
+      setDraftSession(local);
+    } else if (restoredState && priorOwner) {
+      initialOwnerRef.current = priorOwner;
+      unconfirmedOwnerRef.current = true;
+      restoredState = parkAccountTab(
+        restoredState,
+        priorOwner,
+        tabCopiesRef.current,
+        markDeviceStorageBlocked,
+        true,
+      );
+    } else if (restoredState?.taskDrafts.length) {
+      const marker = (restoredState as WorkflowState & { draftOwner?: unknown })
+        .draftOwner;
+      const drafts = restoredState.taskDrafts;
+      if (typeof marker === "string" || marker === null) {
+        heldDraftsRef.current.set(marker, drafts);
+        // Keep a reloadable copy until IndexedDB confirms the transaction.
+        try {
+          const backup = STORAGE_KEY + ".drafts." + JSON.stringify(marker);
+          window.sessionStorage.setItem(backup, JSON.stringify(drafts));
+          void reconcileStoredTaskDrafts(drafts, marker)
+            .then(() => {
+              if (
+                window.sessionStorage.getItem(backup) === JSON.stringify(drafts)
+              )
+                window.sessionStorage.removeItem(backup);
+            })
+            .catch(() => markDeviceStorageBlocked());
+        } catch {
+          tabBlockedRef.current = true;
+          markDeviceStorageBlocked();
+        }
+      } else unassignedDraftsRef.current = drafts;
+      restoredState = { ...restoredState, taskDrafts: [] };
+    }
     if (restored.storageBlocked) {
       setSyncStatus((current) => ({
         ...current,
@@ -2233,7 +2437,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       }
     }
     setHasHydratedFromStorage(true);
-  }, [dispatch]);
+  }, [dispatch, markDeviceStorageBlocked]);
 
   /**
    * Audit P0#4 — read the DEVICE tier of "which days are closed" back out of
@@ -2675,20 +2879,190 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   // Same-owner events do not need another device visibility refresh.
   const adoptDeviceAccount = useCallback(
     (account: DeviceAccount) => {
-      if (getDeviceAccount() === account) return;
+      const previous = getDeviceAccount();
+      if (previous === account && draftSessionRef.current) return;
+      const current = stateRef.current;
+      const owner = current.snapshotOwnership?.userId ?? previous;
+      const initialOwner = initialOwnerRef.current;
+      const sameReload = !!account && initialOwner === account;
+      const blocked = () => {
+        tabBlockedRef.current = true;
+        markDeviceStorageBlocked();
+      };
+      // A conflict while parking belongs to the outgoing owner. Recompute below.
+      const conflict = () => undefined;
+      if (initialOwner && initialOwner !== account) {
+        const original = tabCopiesRef.current.get(initialOwner);
+        if (original) {
+          tabCopiesRef.current.delete(initialOwner);
+          parkAccountTab(
+            original,
+            initialOwner,
+            tabCopiesRef.current,
+            blocked,
+            false,
+            conflict,
+            tabBlockedRef.current,
+          );
+        }
+      }
+      initialOwnerRef.current = null;
+      let next = current;
+      const prior = draftSessionRef.current;
+      if (current.taskDrafts.length) {
+        const draftOwner = prior?.owner ?? null;
+        heldDraftsRef.current.set(draftOwner, current.taskDrafts);
+        const backupKey = STORAGE_KEY + ".drafts." + JSON.stringify(draftOwner);
+        void reconcileStoredTaskDrafts(current.taskDrafts, draftOwner)
+          .then(() => {
+            if (
+              window.sessionStorage.getItem(backupKey) ===
+              JSON.stringify(current.taskDrafts)
+            )
+              window.sessionStorage.removeItem(backupKey);
+          })
+          .catch(() => markDeviceStorageBlocked());
+        if (!owner) {
+          try {
+            window.sessionStorage.setItem(
+              STORAGE_KEY + ".drafts." + JSON.stringify(draftOwner),
+              JSON.stringify(current.taskDrafts),
+            );
+          } catch {
+            blocked();
+          }
+          next = { ...current, taskDrafts: [] };
+        }
+      }
+      if (owner && owner !== account) {
+        next = parkAccountTab(
+          current,
+          owner,
+          tabCopiesRef.current,
+          blocked,
+          false,
+          conflict,
+          tabBlockedRef.current || !!unassignedDraftsRef.current,
+        );
+      }
+      if (account && owner !== account) {
+        next = resumeAccountTab(
+          next,
+          account,
+          tabCopiesRef.current,
+          blocked,
+          conflict,
+          !tabBlockedRef.current && !unassignedDraftsRef.current,
+        );
+      }
+      if (account) unconfirmedOwnerRef.current = false;
+      try {
+        setCopyConflict(
+          !!account &&
+            !tabBlockedRef.current &&
+            hasSeparateCopy(account, tabCopiesRef.current),
+        );
+      } catch {
+        setCopyConflict(false);
+        blocked();
+      }
+      if (getDeviceAccount() !== account) setClosedProposal(false);
       setDeviceAccount(account);
       setSyncStatus((current) =>
         current.placementRefused
           ? { ...current, placementRefused: false }
           : current,
       );
+      const session = { owner: account ?? null };
+      draftSessionRef.current = session;
+      setHasRestoredDeviceDrafts(false);
+      setDraftSession(session);
+      setWaitingIds([]);
+      let held = heldDraftsRef.current.get(session.owner);
+      try {
+        const raw = window.sessionStorage.getItem(
+          STORAGE_KEY + ".drafts." + JSON.stringify(session.owner),
+        );
+        if (!held && raw) {
+          const rows = JSON.parse(raw);
+          if (Array.isArray(rows)) held = rows;
+        }
+      } catch {
+        markDeviceStorageBlocked();
+      }
+      if (held?.length && !next.taskDrafts.length) {
+        next = { ...next, taskDrafts: held };
+        raiseWorkflowIdCounterFromState(next);
+      }
+      heldDraftsRef.current.delete(session.owner);
+      if (next !== current || (initialOwner && !sameReload)) {
+        dispatch({ type: "hydrate", state: next });
+        setTabGeneration((value) => value + 1);
+        if (sameReload) {
+          const url = isMomentsHomePathname()
+            ? parseAreaParam(
+                new URLSearchParams(window.location.search).get("area"),
+              )
+            : undefined;
+          const selected = url === undefined ? loadStoredSelectedAreaId() : url;
+          if (
+            selected === null ||
+            (typeof selected === "string" &&
+              next.areas.some((area) => area.id === selected))
+          )
+            setSelectedAreaId(selected);
+        } else if (owner || previous !== undefined || initialOwner)
+          setSelectedAreaId(null);
+        persistedAreasRef.current = [];
+        setWorkflowAreaIdByPersistedId({});
+        setAreasReadbackSettled(false);
+        setAccountClosedDays([]);
+        setJournalledClosedDays([]);
+        setJournalledLoggedWins([]);
+        setJournalledCompletedSessionDays([]);
+        setJournalledRollupKeys([]);
+        setAccountLoggedWins([]);
+        setOverrideRecords([]);
+        setDurationProfiles([]);
+        setDecidedPolicyKeys(new Set());
+        setCaptureParse({ phase: "idle" });
+        activeParseCaptureIdRef.current = null;
+        taskMapDraftRef.current = { phase: "idle" };
+        setTaskMapDraft({ phase: "idle" });
+        setUnsyncedCaptureCount(0);
+        const refs = {
+          captures: persistedCaptureIdByLocalIdRef,
+          tasks: persistedTaskIdByLocalIdRef,
+          proposals: persistedProposalIdByLocalIdRef,
+          blocks: persistedBlockIdByLocalIdRef,
+          sessions: persistedSessionIdByLocalIdRef,
+        };
+        for (const [family, ref] of Object.entries(refs))
+          ref.current = new Map(
+            Object.entries(
+              next.accountIdByLocalId[family as AccountIdAliasFamily] ?? {},
+            ),
+          );
+      }
       deviceVisibilityRefreshRef.current = Promise.all([
         refreshUnsyncedCount(),
         refreshJournalledDurableState(),
       ]).then(() => undefined);
     },
-    [refreshUnsyncedCount, refreshJournalledDurableState],
+    [
+      refreshUnsyncedCount,
+      refreshJournalledDurableState,
+      dispatch,
+      markDeviceStorageBlocked,
+    ],
   );
+
+  useLayoutEffect(() => {
+    switchOnReadRef.current = (owner) => {
+      observeAreaAccount(owner);
+      adoptDeviceAccount(owner);
+    };
+  }, [adoptDeviceAccount, observeAreaAccount]);
 
   // W3-16 #4: the replay -> account readback -> device-evidence release
   // sequence, moved out of `runAccountSync` unchanged so the reconnect
@@ -2944,6 +3318,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   const runAccountSync = useCallback(
     async function syncAccount(options?: {
       replayAfter?: boolean;
+      renewalRetry?: boolean;
     }): Promise<void> {
       // #960 defect 1: the mount effect and a `SIGNED_IN` event can land in
       // the same tick (a session already present at first paint) — without
@@ -2999,6 +3374,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             return;
           }
           knownAreaAccountRef.current = areaAccount;
+          if (read.userId && read.userId === getDeviceAccount())
+            captureDeliveryPaused.current = false;
           await syncPersistedWorkflowRows(client, result.areas, {
             preserveLocalOnlyWhilePending: true,
           });
@@ -3035,9 +3412,18 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         finishPass();
         // An account switch must not lose its read behind the in-flight
         // guard. Serialize one fresh pass after the stale pass releases it.
-        if (accountSyncRequestedRef.current && mountedRef.current) {
+        const retryRenewal =
+          pausedRenewalRef.current &&
+          captureDeliveryPaused.current &&
+          !options?.renewalRetry;
+        pausedRenewalRef.current = false;
+        if (
+          (accountSyncRequestedRef.current || retryRenewal) &&
+          mountedRef.current
+        ) {
+          const renewalRetry = !accountSyncRequestedRef.current;
           accountSyncRequestedRef.current = false;
-          void syncAccount({ replayAfter: true });
+          void syncAccount({ replayAfter: true, renewalRetry });
         }
       }
     },
@@ -3100,6 +3486,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         // event, before the early returns below. A sign-out means no account
         // may receive the last account's queued work.
         if (event === "SIGNED_OUT") {
+          unconfirmedOwnerRef.current = false;
           accountChanged = observeAreaAccount(null);
           adoptDeviceAccount(null);
         } else if (session?.user?.id) {
@@ -3131,6 +3518,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         }
         const posture = syncStatusRef.current;
         if (
+          !captureDeliveryPaused.current &&
           !accountChanged &&
           !snapshotChanged &&
           posture.account !== "local-only" &&
@@ -3140,6 +3528,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         if (accountSyncInFlightRef.current) {
           if (accountChanged || snapshotChanged)
             accountSyncRequestedRef.current = true;
+          else if (event === "TOKEN_REFRESHED" && captureDeliveryPaused.current)
+            pausedRenewalRef.current = true;
           return;
         }
         // Leave the auth callback before another getUser call enters its lock.
@@ -3161,14 +3551,40 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     runAccountSync,
   ]);
 
+  // Show the demo receipt only after this exact snapshot reaches the tab.
+  const demoRejection = useRef<WorkflowState | null>(null);
   useEffect(() => {
-    if (!hasHydratedFromStorage) {
+    if (
+      !hasHydratedFromStorage ||
+      tabBlockedRef.current ||
+      initialOwnerRef.current ||
+      state !== stateRef.current
+    ) {
       return;
     }
 
-    syncWorkflowIdCounterFromState(state);
+    const rejected = state === demoRejection.current;
+    demoRejection.current = null;
+    raiseWorkflowIdCounterFromState(state);
     try {
-      window.sessionStorage.setItem(STORAGE_KEY, serializeTabSnapshot(state));
+      // The original snapshot may be the only copy. If quota prevents
+      // separation, leave it intact and retry on the next snapshot write.
+      if (unassignedDraftsRef.current) {
+        window.sessionStorage.setItem(
+          STORAGE_KEY + ".unassigned." + crypto.randomUUID(),
+          JSON.stringify(unassignedDraftsRef.current),
+        );
+        unassignedDraftsRef.current = null;
+      }
+      window.sessionStorage.setItem(
+        STORAGE_KEY,
+        serializeTabSnapshot({
+          ...tabSnapshot(state),
+          draftOwner: draftSessionRef.current?.owner,
+        }),
+      );
+      if (rejected)
+        markLocalOnly(savedOnThisDeviceBanner("Your rejected proposal"));
     } catch {
       setSyncStatus((current) => ({
         ...current,
@@ -3178,30 +3594,61 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           current.pendingLocalChanges || hasSnapshotWork(state),
       }));
     }
-  }, [hasHydratedFromStorage, state]);
+  }, [hasHydratedFromStorage, state, draftSession, markLocalOnly]);
 
   /**
    * #737 C1 re-score GAP 3, read half — put back the pending triage drafts
    * this DEVICE is holding.
    *
-   * Runs once, after the `sessionStorage` hydration, because the reducer's own
-   * copy of a draft is the newer one and the restore deliberately does not
-   * overwrite it (see the `restoreDeviceDrafts` case).
+   * Runs per identity, after the `sessionStorage` hydration, because the reducer's own
+   * pending edits survive unless the device has a newer edit or a decision
+   * from another tab (see the `restoreDeviceDrafts` case).
    *
    * `setHasRestoredDeviceDrafts(true)` runs in every path — including a read
    * failure — because the flag gates the WRITE half below, and a device that
    * cannot be read from is not a reason to stop saving new drafts to it.
    */
   useEffect(() => {
-    if (!hasHydratedFromStorage) {
+    if (
+      !hasHydratedFromStorage ||
+      !draftSession ||
+      draftSessionRef.current !== draftSession
+    ) {
       return;
     }
 
     let cancelled = false;
     void (async () => {
       try {
-        const drafts = await listStoredTaskDrafts();
-        if (!cancelled && drafts.length > 0) {
+        const drafts = await listStoredTaskDrafts((_count, ids, excluded) => {
+          if (cancelled || draftSessionRef.current !== draftSession) return;
+          const waiting = new Set(ids);
+          const ignore = new Set(excluded);
+          const collect = (rows: WorkflowState["taskDrafts"]) => {
+            for (const row of rows) {
+              if (row.status === "pending") waiting.add(row.id);
+              else ignore.add(row.id);
+            }
+          };
+          collect(unassignedDraftsRef.current ?? []);
+          try {
+            const store = window.sessionStorage;
+            for (let i = 0; i < store.length; i++) {
+              const key = store.key(i);
+              if (key?.startsWith(STORAGE_KEY + ".unassigned."))
+                collect(JSON.parse(store.getItem(key) ?? "[]"));
+            }
+          } catch {
+            markDeviceStorageBlocked();
+          }
+          for (const id of ignore) waiting.delete(id);
+          setWaitingIds([...waiting]);
+        }, state.captureItems);
+        if (
+          !cancelled &&
+          draftSessionRef.current === draftSession &&
+          drafts.length > 0
+        ) {
           // Drafts minted in other tabs share this device's id space; keep
           // the next local id clear of them (bug hunt #12).
           raiseWorkflowIdCounterFromState({
@@ -3215,7 +3662,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         // half reports a device that cannot hold work, which is the state the
         // user actually needs to know about.
       } finally {
-        if (!cancelled) {
+        if (!cancelled && draftSessionRef.current === draftSession) {
           setHasRestoredDeviceDrafts(true);
         }
       }
@@ -3224,7 +3671,13 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [hasHydratedFromStorage, dispatch]);
+  }, [
+    hasHydratedFromStorage,
+    dispatch,
+    draftSession,
+    state.captureItems,
+    markDeviceStorageBlocked,
+  ]);
 
   /**
    * #737 C1 re-score GAP 3, write half — mirror the triage drafts to the
@@ -3250,7 +3703,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
    * user's work, and a draft they are editing is only in this tab.
    */
   useEffect(() => {
-    if (!hasRestoredDeviceDrafts) {
+    if (
+      !hasRestoredDeviceDrafts ||
+      !draftSession ||
+      draftSessionRef.current !== draftSession
+    ) {
       return;
     }
 
@@ -3258,12 +3715,28 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     // decision). A reject has no account write, so dropping it from the
     // device made a new tab offer the thought again as "not sorted yet",
     // while the banner said the drop was saved on this device.
+    const backupKey =
+      STORAGE_KEY + ".drafts." + JSON.stringify(draftSession.owner);
     void reconcileStoredTaskDrafts(
       withCaptureKeys(state.taskDrafts, stateRef.current.captureItems),
-    ).catch(() => {
-      markDeviceStorageBlocked();
-    });
-  }, [hasRestoredDeviceDrafts, state.taskDrafts, markDeviceStorageBlocked]);
+      draftSession.owner,
+    )
+      .then(() => {
+        if (
+          window.sessionStorage.getItem(backupKey) ===
+          JSON.stringify(state.taskDrafts)
+        )
+          window.sessionStorage.removeItem(backupKey);
+      })
+      .catch(() => {
+        markDeviceStorageBlocked();
+      });
+  }, [
+    hasRestoredDeviceDrafts,
+    state.taskDrafts,
+    markDeviceStorageBlocked,
+    draftSession,
+  ]);
 
   // #691: persist the area selection whenever it changes, gated on hydration
   // (like the state save above) so the pre-restore default never overwrites
@@ -3288,7 +3761,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   // a background sync writing a history entry with no user action behind it
   // is exactly the phantom Back-button step this slice exists to remove.
   useEffect(() => {
-    if (!hasHydratedFromStorage) {
+    if (!hasHydratedFromStorage || initialOwnerRef.current) {
       return;
     }
     storeSelectedAreaId(selectedAreaId);
@@ -3304,13 +3777,14 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         historyReplaceState(urlWithArea(window.location, selectedAreaId));
       }
     }
-  }, [hasHydratedFromStorage, selectedAreaId]);
+  }, [hasHydratedFromStorage, selectedAreaId, draftSession]);
 
   // Drain the offline queue to the spine when online. Idempotent (upsert on the
   // client_capture_id unique index), fault-isolated per item, and a failed item
   // stays queued for the next reconnect. Refreshes local rows after any sync so
   // the newly-synced captures reach triage.
   const syncOfflineQueue = useCallback(async () => {
+    if (captureDeliveryPaused.current) return;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     const client = createSupabaseBrowserClient();
     if (!client) return;
@@ -3325,6 +3799,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
 
     let syncedAny = false;
     for (const queued of pending) {
+      if (captureDeliveryPaused.current) return refreshUnsyncedCount();
       // W3-16 #1: a capture queued while another account was signed in waits
       // on this device for that account. It is never sent through this one.
       // Checked per item, so an account switch mid-drain holds the rest back.
@@ -3437,9 +3912,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   // mechanism that owns "replay the journal on mount" (see its own comment),
   // ordered strictly after the refs populate — so this effect no longer
   // REPLAYS on mount at all. It still owns the OTHER moment named in this
-  // comment's title: reconnect (`online`), which `runAccountSync` does not
-  // cover and which needs no such ordering (the refs are already long
-  // populated by the time a live tab goes offline and back online).
+  // comment's title: reconnect. A paused account needs the same ordered
+  // read as mount before either queue may send.
   //
   // `refreshPendingLocalChanges` stays HERE, unconditionally, alongside
   // `refreshJournalledDurableState` — it is not replay-specific cleanup.
@@ -3457,6 +3931,13 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     void refreshPendingLocalChanges();
     if (typeof window === "undefined") return;
     const onOnline = () => {
+      if (captureDeliveryPaused.current) {
+        // A successful area read also triggers the offline drain below.
+        if (accountSyncInFlightRef.current)
+          accountSyncRequestedRef.current = true;
+        else void runAccountSync({ replayAfter: true });
+        return;
+      }
       void syncOfflineQueue();
       const client = createSupabaseBrowserClient();
       if (!client) {
@@ -3861,7 +4342,17 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
 
     if (!client) {
       try {
-        window.sessionStorage.setItem(STORAGE_KEY, serializeTabSnapshot(next));
+        if (unassignedDraftsRef.current || tabBlockedRef.current) {
+          markDeviceStorageBlocked();
+          return { status: "failure" };
+        }
+        window.sessionStorage.setItem(
+          STORAGE_KEY,
+          serializeTabSnapshot({
+            ...tabSnapshot(next),
+            draftOwner: draftSessionRef.current?.owner,
+          }),
+        );
       } catch {
         markDeviceStorageBlocked();
         return { status: "failure" };
@@ -4074,7 +4565,35 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     [applyPersistedAreas, runAccountSync],
   );
 
+  function proposalFailureHandler(change: DecidedProposalChange) {
+    const submitted = stateRef.current;
+    const session = guardDeviceAccount();
+    return async (error: unknown) => {
+      if (!session.isCurrent() || !persistenceStillCurrent()) return false;
+      if (error instanceof ProposalAlreadyDecidedError) {
+        reportProposalDecision(submitted, change);
+        try {
+          await syncPersistedWorkflowRows(createSupabaseBrowserClient());
+        } catch (readError) {
+          if (session.isCurrent() && persistenceStillCurrent())
+            markPersistedLoadFailure(readError);
+        }
+      } else {
+        markPersistedSaveFailure(error);
+      }
+      return false;
+    };
+  }
+
   const value: WorkflowContextValue = {
+    captureDraftKey:
+      !hasHydratedFromStorage || (!draftSession && !areasReadbackSettled)
+        ? null
+        : draftSession?.owner &&
+            !syncStatus.signedOut &&
+            !captureDeliveryPaused.current
+          ? accountNoteKey(draftSession.owner)
+          : localNoteKey.current,
     state,
     selectedAreaId,
     setSelectedAreaId,
@@ -4086,7 +4605,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     // #967 manual retry: reuses `runAccountSync` end to end — the same
     // ordered hydration, serialized drain, identity recheck, and closed-day
     // handoff the mount effect and the sign-in listener already run
-    // through (NOT reconnect — that path calls `replayJournaledWrites`
+    // through (an unpaused reconnect calls `replayJournaledWrites`
     // directly, bypassing this hydration/identity/closed-day handling; see
     // the `online` handler's own comment). No new drain, no direct
     // `replayJournaledWrites` call, no change to `refreshPersistedWorkflow`
@@ -4281,26 +4800,43 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       }
       return Boolean(localBlock);
     },
-    rejectLocalProposal: (proposalId) => {
-      const previous = stateRef.current;
-      const proposal =
-        previous.timeBlockProposals.find((item) => item.id === proposalId) ??
-        null;
-      const next = rejectProposal(previous, proposalId);
-      applyWorkflowState(next);
-      recordWipRefusalIfNew(previous, next);
-
-      if (
-        proposal &&
-        next !== previous &&
-        !refusedByThisAction(previous, next)
-      ) {
-        void persistenceOps
+    rejectLocalProposal: async (proposalId) => {
+      const proposal = stateRef.current.timeBlockProposals.find(
+        (item) => item.id === proposalId,
+      );
+      if (!proposal || !["proposed", "edited"].includes(proposal.status))
+        return false;
+      const session = guardDeviceAccount();
+      // Demo tasks also have acceptance keys. There is no account to ask
+      // in that mode, and the next action must see this local decision.
+      const demo = !createSupabaseBrowserClient() && !session.account;
+      if (!demo) {
+        const saved = await persistenceOps
           .persistRejectedLocalProposal(proposal)
-          .catch((error) => {
-            markPersistedSaveFailure(error);
-          });
+          .catch(proposalFailureHandler({ id: proposalId, edit: null }));
+        if (!saved || !session.isCurrent() || !persistenceStillCurrent())
+          return false;
       }
+
+      // The account read may already have applied the rejection. Do not
+      // replace a placement or a newer draft that arrived during the write.
+      const current = stateRef.current;
+      const latest = current.timeBlockProposals.find(
+        (item) => item.id === proposalId,
+      );
+      if (!latest || latest.status === "rejected") return true;
+      if (
+        latest.status !== proposal.status ||
+        latest.proposed_start !== proposal.proposed_start ||
+        latest.proposed_end !== proposal.proposed_end
+      )
+        return false;
+      const next = rejectProposal(current, proposalId);
+      if (next === current) return false;
+      applyWorkflowState(next);
+      if (demo) demoRejection.current = stateRef.current;
+      recordWipRefusalIfNew(current, next);
+      return !refusedByThisAction(current, next);
     },
     editLocalProposal: (proposalId, changes) => {
       const previous = stateRef.current;
@@ -4317,17 +4853,27 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       ) {
         void persistenceOps
           .persistEditedLocalProposal(proposal)
-          .catch((error) => {
-            markPersistedSaveFailure(error);
-          });
+          .catch(proposalFailureHandler({ id: proposalId, edit: proposal }));
       }
     },
-    createLocalProposalForTask: ({
+    createLocalProposalForTask: async ({
       taskId,
       proposedStart,
       proposedEnd,
       rationale,
     }) => {
+      const paused =
+        captureDeliveryPaused.current && !!createSupabaseBrowserClient();
+      if (
+        paused &&
+        (getDeviceAccount() !== null ||
+          persistedIdForLocalId(taskId, persistedTaskIdByLocalIdRef.current))
+      ) {
+        markLocalOnly(
+          "Proposal not created. Confirm your account and try again.",
+        );
+        return false;
+      }
       const previous = stateRef.current;
       const next = createLocalProposalFromTask(previous, taskId, {
         proposed_start: proposedStart,
@@ -4343,12 +4889,50 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         ) ?? null;
       applyWorkflowState(next);
 
-      if (localProposal) {
-        void persistenceOps
-          .persistCreatedLocalProposal(localProposal)
-          .catch((error) => {
-            markPersistedSaveFailure(error);
+      if (!localProposal) return false;
+      if (paused) {
+        markLocalOnly(savedOnThisDeviceBanner("Your new proposal"));
+        return true;
+      }
+      const session = guardDeviceAccount();
+      try {
+        // A known task goes straight through the synchronous pause check.
+        // The toast confirms the local draft, not the network response.
+        const mapped = persistedIdForLocalId(
+          taskId,
+          persistedTaskIdByLocalIdRef.current,
+        );
+        const saving =
+          persistenceOps.persistCreatedLocalProposal(localProposal);
+        if (mapped) {
+          void saving.catch((error) => {
+            if (session.isCurrent() && persistenceStillCurrent())
+              markPersistedSaveFailure(error);
           });
+          return true;
+        }
+        const result = await saving;
+        if (!persistenceStillCurrent() || !session.isCurrent()) return false;
+        if (result !== "paused") return true;
+        // Only undo our own unchanged draft. Keep any intervening edits,
+        // including work on another proposal with the same task.
+        const current = stateRef.current;
+        if (!current.timeBlockProposals.includes(localProposal)) return false;
+        applyWorkflowState({
+          ...current,
+          timeBlockProposals: current.timeBlockProposals.filter(
+            (row) => row !== localProposal,
+          ),
+          reviewLog:
+            current.reviewLog === next.reviewLog
+              ? previous.reviewLog
+              : current.reviewLog,
+        });
+        return false;
+      } catch (error) {
+        if (session.isCurrent() && persistenceStillCurrent())
+          markPersistedSaveFailure(error);
+        return false;
       }
     },
     planTaskAtHour: planTaskAtHourWithPersistence,
@@ -4545,6 +5129,28 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     swapWipSlot: (slotTaskId) => {
       const previous = stateRef.current;
       const refusal = previous.wipRefusal;
+      // A different tab can start the selected task after this tab opened.
+      // Keep the waiting draft and the slot until the person finishes it.
+      const clock = readRunningSession();
+      if (
+        (clock &&
+          maySendAs(clock.ownerUserId) &&
+          sameClockTask(
+            clock.activeTaskId,
+            slotTaskId,
+            (id) =>
+              accountClockTask(
+                previous,
+                id,
+                persistedTaskIdByLocalIdRef.current,
+              ).id,
+          )) ||
+        previous.executionSessions.some(
+          (row) => row.task_id === slotTaskId && row.outcome === "in_progress",
+        )
+      ) {
+        return "clock-busy";
+      }
       const next = swapWipSlot(previous, slotTaskId);
       applyWorkflowState(next);
       if (refusal && next !== previous) {
@@ -4592,7 +5198,23 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         clearStoredTaskDrafts(),
         clearPendingWrites(),
       ]);
+      let resetBlocked = false;
+      try {
+        clearAccountTabBackups();
+      } catch {
+        resetBlocked = true;
+      }
+      tabCopiesRef.current.clear();
+      heldDraftsRef.current.clear();
+      unassignedDraftsRef.current = null;
+      initialOwnerRef.current = null;
+      unconfirmedOwnerRef.current = false;
+      tabBlockedRef.current = resetBlocked;
+      setWaitingIds([]);
+      setClosedProposal(false);
+      setCopyConflict(false);
       dispatch({ type: "reset" });
+      if (resetBlocked) markDeviceStorageBlocked();
       await refreshUnsyncedCount();
     },
     approveProposalGoogleWrite: calendarApprovalOps.approveProposalGoogleWrite,
@@ -4600,7 +5222,26 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <WorkflowContext.Provider value={value}>
+    <WorkflowContext.Provider key={tabGeneration} value={value}>
+      {closedProposal && (
+        <p role="status" data-testid="proposal-decision-notice">
+          This proposal was already decided in your account. Your change was
+          skipped.{" "}
+          <button type="button" onClick={() => setClosedProposal(false)}>
+            Dismiss
+          </button>
+        </p>
+      )}
+      {copyConflict && (
+        <p role="status">
+          A separate copy of unsent work is kept only while this tab is open.
+        </p>
+      )}
+      {waitingDrafts > 0 && (
+        <p role="status">
+          Drafts waiting on this device without an account: {waitingDrafts}.
+        </p>
+      )}
       {children}
     </WorkflowContext.Provider>
   );

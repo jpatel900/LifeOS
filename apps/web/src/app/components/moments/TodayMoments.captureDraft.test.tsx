@@ -26,6 +26,12 @@ vi.mock("@/lib/reEntry/briefView", async (importOriginal) => ({
 }));
 
 import { stubParseCaptureFetch } from "@/__tests__/helpers/parseCaptureFetch";
+import { workflowSeed } from "@/__tests__/helpers/workflowReachability";
+import {
+  STORAGE_KEY,
+  serializeTabSnapshot,
+} from "@/lib/workflowContext/reducerCore";
+import { bindSnapshotAccount } from "@/lib/workflowContext/snapshotOwnership";
 
 import {
   pressCaptureShortcut,
@@ -63,6 +69,77 @@ describe("TodayMoments — SP-5 capture draft preservation", () => {
     vi.unstubAllEnvs();
     window.localStorage.clear();
     window.sessionStorage.clear();
+  });
+
+  it.each(["usual", "storage full"] as const)(
+    "never restores the previous owner's Capture text to a guest (%s)",
+    async (condition) => {
+      const owner = "11111111-1111-4111-8111-111111111111";
+      const prior = "Pick the blue folder";
+      const primary = serializeTabSnapshot(
+        bindSnapshotAccount(workflowSeed(), owner),
+      );
+      window.sessionStorage.setItem(STORAGE_KEY, primary);
+      const legacy = "lifeos.moments.captureDraft";
+      window.sessionStorage.setItem(legacy, prior);
+      const write = Storage.prototype.setItem;
+      const denied = vi
+        .spyOn(Storage.prototype, "setItem")
+        .mockImplementation(function (
+          this: Storage,
+          key: string,
+          text: string,
+        ) {
+          if (condition === "storage full" && text === prior)
+            throw new DOMException("No space", "QuotaExceededError");
+          write.call(this, key, text);
+        });
+      const view = renderToday({ initialMoment: "start" });
+      try {
+        await pressCaptureShortcut();
+        expect(screen.getByTestId("capture-overlay-textarea")).toHaveValue("");
+        if (condition === "storage full") {
+          expect(window.sessionStorage.getItem(legacy)).toBe(prior);
+          expect(window.sessionStorage.getItem(STORAGE_KEY)).toBe(primary);
+        }
+      } finally {
+        denied.mockRestore();
+        view.unmount();
+      }
+      resetTodayMomentsMountTracking();
+      renderToday({ initialMoment: "start" });
+      await pressCaptureShortcut();
+      expect(screen.getByTestId("capture-overlay-textarea")).toHaveValue("");
+      expect(window.sessionStorage.getItem(legacy + ".owner." + owner)).toBe(
+        prior,
+      );
+    },
+  );
+
+  it.each(["{", "{}"])(
+    "never guesses a guest from an unreadable Capture owner (%s)",
+    async (broken) => {
+      const key = "lifeos.moments.captureDraft";
+      window.sessionStorage.setItem(STORAGE_KEY, broken);
+      window.sessionStorage.setItem(key, "Not assigned to the guest");
+      renderToday({ initialMoment: "start" });
+      await pressCaptureShortcut();
+      expect(screen.getByTestId("capture-overlay-textarea")).toHaveValue("");
+      expect(window.sessionStorage.getItem(key)).toBe(
+        "Not assigned to the guest",
+      );
+      expect(window.sessionStorage.getItem(STORAGE_KEY)).toBe(broken);
+    },
+  );
+
+  it("restores a signed-out Capture note when the client is unavailable", async () => {
+    const local = "lifeos.moments.captureDraft.local";
+    window.sessionStorage.setItem(local, "Return to the green folder");
+    renderToday({ initialMoment: "start" });
+    await pressCaptureShortcut();
+    expect(screen.getByTestId("capture-overlay-textarea")).toHaveValue(
+      "Return to the green folder",
+    );
   });
 
   it("preserves typed text through Esc/close and reopen, with the cursor at the end and a restored hint", async () => {

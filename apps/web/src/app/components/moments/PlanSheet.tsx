@@ -27,7 +27,12 @@ import { GoogleCalendarApprovalBridge } from "../GoogleCalendarApprovalBridge";
 // Reused, not re-derived: the same hour label, the same estimate fallback and
 // the same proposal-length maths the legacy Plan screen uses, so the ported
 // surface can never round or name a time differently from the one it replaces.
-import { formatHour, proposalMinutes } from "../cockpit/shared";
+import {
+  formatHour,
+  halfHourLater,
+  proposalDayPrefix,
+  proposalMinutes,
+} from "../cockpit/shared";
 import { deviceTaskMinutes } from "@/lib/planning/taskMinutes";
 import { formatClock } from "./formatTime";
 import { MomentSheet } from "./MomentSheet";
@@ -95,6 +100,7 @@ export interface PlanSheetProps {
   selectedAreaId: string | null;
   blocks: ScheduleBlockVM[];
   timeDisplay: "countdown" | "clock";
+  clockReady?: boolean;
   now: Date;
   onToast?(message: string): void;
 }
@@ -336,6 +342,7 @@ export function PlanSheet({
   selectedAreaId,
   blocks,
   timeDisplay,
+  clockReady = true,
   now,
   onToast,
 }: PlanSheetProps) {
@@ -646,7 +653,7 @@ export function PlanSheet({
     requestAnimationFrame(() => firstMoveInputRef.current?.focus());
   }
 
-  function draftBlock(taskId: string) {
+  async function draftBlock(taskId: string) {
     if (openHour === null) return;
     const task = state.tasks.find((item) => item.id === taskId);
     const baseMinutes = deviceTaskMinutes(task);
@@ -655,13 +662,13 @@ export function PlanSheet({
     const start = new Date(now);
     if (openHour !== start.getHours()) start.setHours(openHour, 0, 0, 0);
     const end = new Date(start.getTime() + minutes * 60 * 1000);
-    createLocalProposalForTask({
+    const drafted = await createLocalProposalForTask({
       taskId,
       proposedStart: start.toISOString(),
       proposedEnd: end.toISOString(),
       rationale: `Drafted a block for ${formatClock(start.toISOString())}.`,
     });
-    onToast?.("Block drafted");
+    if (drafted) onToast?.("Block drafted");
   }
 
   function moveProposalLater(proposalId: string) {
@@ -669,13 +676,8 @@ export function PlanSheet({
       (item) => item.id === proposalId,
     );
     if (!proposal) return;
-    const start = new Date(proposal.proposed_start);
-    const end = new Date(proposal.proposed_end);
-    start.setMinutes(start.getMinutes() + 30);
-    end.setMinutes(end.getMinutes() + 30);
     editLocalProposal(proposalId, {
-      proposed_start: start.toISOString(),
-      proposed_end: end.toISOString(),
+      ...halfHourLater(proposal),
       rationale: `${proposal.rationale} Moved later.`,
     });
     onToast?.("Moved 30 minutes later");
@@ -727,6 +729,7 @@ export function PlanSheet({
                               minutes — changed nothing a reader could see.
                               `formatClock` is the same wall-clock formatter
                               the schedule rows use. */}
+                {proposalDayPrefix(proposal.proposed_start, now)}
                 {formatClock(proposal.proposed_start)} ·{" "}
                 {proposalMinutes(proposal)} minutes
                 {/* The legacy card printed the raw status word
@@ -843,9 +846,9 @@ export function PlanSheet({
                   type="button"
                   size="sm"
                   variant="ghost"
-                  onClick={() => {
-                    rejectLocalProposal(proposal.id);
-                    onToast?.("Draft dropped");
+                  onClick={async () => {
+                    if (await rejectLocalProposal(proposal.id))
+                      onToast?.("Draft dropped");
                   }}
                   className={cn(
                     HIT_TARGET_MIN,
@@ -860,6 +863,18 @@ export function PlanSheet({
           );
         })}
       </ul>
+    );
+  }
+
+  // A direct link still opens the dialog in the server HTML. Only the
+  // time-dependent content needs to wait for the local clock.
+  if (!clockReady) {
+    return (
+      <MomentSheet open={open} title="Plan" onClose={onClose} width="wide">
+        <p role="status" className="text-sm text-muted-foreground">
+          Checking local time…
+        </p>
+      </MomentSheet>
     );
   }
 

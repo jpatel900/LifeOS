@@ -17,13 +17,20 @@ const STORAGE_KEY = "lifeos.phase2.workflow";
 
 // CalendarPage is an async Server Component (Next 15 `searchParams` is a
 // Promise) — resolve it before handing the element to `render`.
-async function renderCalendarWithStoredJourney() {
+async function renderCalendarWithStoredJourney(proposedStart?: string) {
   let state = workflowSeed();
   state = captureWorkflow(
     state,
     "Draft agenda for tomorrow's project check-in.",
   );
   state = acceptLatestDraft(state);
+  if (proposedStart) {
+    state.timeBlockProposals = state.timeBlockProposals.map((proposal) => ({
+      ...proposal,
+      proposed_start: proposedStart,
+      proposed_end: new Date(Date.parse(proposedStart) + 3600000).toISOString(),
+    }));
+  }
   window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state));
 
   const calendarPageElement = await CalendarPage({
@@ -62,6 +69,116 @@ const EMPTY_TEN_AM_ROW = /^10a\s*Drop here$/i;
 const PLACED_TEN_AM_ROW = /^10a\s*Draft agenda/i;
 
 describe("cockpit plan flow", () => {
+  it("names the local day of an older proposal before acceptance", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-09-16T00:01:00"));
+      const start = new Date("2026-09-15T23:59:00");
+      const view = await renderCalendarWithStoredJourney(start.toISOString());
+      expect(await screen.findByTestId("proposal-duration")).toHaveTextContent(
+        start.toLocaleDateString(undefined, {
+          month: "short",
+          day: "numeric",
+          year: "numeric",
+        }),
+      );
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves the duration when moving through the repeated hour", async () => {
+    const view = await renderCalendarWithStoredJourney(
+      "2026-11-01T05:45:00.000Z",
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Move later" }));
+    const snapshot = JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!);
+    expect(snapshot.timeBlockProposals[0]).toMatchObject({
+      proposed_start: "2026-11-01T06:15:00.000Z",
+      proposed_end: "2026-11-01T07:15:00.000Z",
+    });
+    view.unmount();
+  });
+
+  it("does not announce placement for an expired proposal", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-09-16T14:00:00Z"));
+      const view = await renderCalendarWithStoredJourney(
+        "2026-09-15T14:00:00.000Z",
+      );
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Accept local" }),
+      );
+      const snapshot = JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!);
+      expect(snapshot.calendarBlocks).toHaveLength(0);
+      expect(screen.getByTestId("cockpit-toast")).toHaveTextContent(
+        "That time has passed. Pick an open hour instead.",
+      );
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drafts the current minute instead of a passed hour in the afternoon", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const now = new Date("2026-09-16T16:55:00");
+      vi.setSystemTime(now);
+      const view = await renderCalendarWithStoredJourney();
+      fireEvent.click(await screen.findByRole("button", { name: "Reject" }));
+      fireEvent.click(screen.getByRole("button", { name: "Draft block" }));
+      const accept = await screen.findByRole("button", {
+        name: "Accept local",
+      });
+      const snapshot = JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!);
+      expect(snapshot.timeBlockProposals).toContainEqual(
+        expect.objectContaining({
+          proposed_start: now.toISOString(),
+          status: "proposed",
+        }),
+      );
+      fireEvent.click(accept);
+      expect(
+        await screen.findByRole("button", { name: "Start focusing" }),
+      ).toBeVisible();
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("offers no past draft when the last rail hour has ended", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-09-16T19:05:00"));
+      const view = await renderCalendarWithStoredJourney();
+      expect(
+        await screen.findByRole("button", { name: "Draft block" }),
+      ).toBeDisabled();
+      expect(screen.getByText("No open hours left today.")).toBeVisible();
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the minutes for a proposal between hour marks", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-09-16T16:55:00"));
+      const view = await renderCalendarWithStoredJourney();
+      expect(await screen.findByTestId("proposal-duration")).toHaveTextContent(
+        "5:55p",
+      );
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("schedules the only ready task from the hour rail without selecting it first", async () => {
     await renderCalendarWithStoredJourney();
 

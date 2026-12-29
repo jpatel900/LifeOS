@@ -358,10 +358,23 @@ export const SORTING_TIMED_OUT_NOT_SORTED = `Sorting took too long. ${THOUGHT_ST
 
 export const SORT_SIGN_IN_REQUIRED = `Sign in, then try sorting again. ${THOUGHT_STILL_SAVED_AFTER_SORT_FAILURE}`;
 
+type SortPresence = "loading" | "unconfigured" | "signed-out" | "signed-in";
+
 export function sortFailureMessage(
   message: string,
-  presence: "loading" | "unconfigured" | "signed-out" | "signed-in",
+  presence: SortPresence,
+  storageBlocked = false,
 ) {
+  const recovery = sortRecovery(message, presence);
+  return storageBlocked
+    ? recovery.replace(
+        THOUGHT_STILL_SAVED_AFTER_SORT_FAILURE,
+        "Copy your text before closing this tab.",
+      )
+    : recovery;
+}
+
+function sortRecovery(message: string, presence: SortPresence) {
   // Preserve useful specific errors, such as a missing area or an auth-check
   // failure. Only the shared generic messages offer basic sorting.
   if (

@@ -1,3 +1,4 @@
+import { ProposalAlreadyDecidedError } from "../../workflow/droppedProposal";
 import {
   CheckTimeBlockProposalConflictInputSchema,
   CreateGoogleCalendarEventInputSchema,
@@ -134,6 +135,57 @@ export async function createTimeBlockProposal(
   };
 }
 
+// Check the owner and open status in the update itself. A placement in
+// another tab can win after the last read, even during a direct send.
+async function updateOpenProposal(
+  client: MinimalSupabaseClient,
+  id: string,
+  owner: string,
+  patch: Record<string, unknown>,
+) {
+  interface Filter {
+    eq(column: string, value: string): Filter;
+    in(column: string, values: string[]): Filter;
+    select(columns: string): {
+      maybeSingle(): Promise<{ data: unknown; error: unknown }>;
+    };
+  }
+  interface StatusFilter {
+    eq(column: string, value: string): StatusFilter;
+    maybeSingle(): Promise<{
+      data: { id: string; user_id: string; status: string } | null;
+      error: unknown;
+    }>;
+  }
+  const table = client.from("time_block_proposals") as {
+    update(row: Record<string, unknown>): Filter;
+    select(columns: string): StatusFilter;
+  };
+  const result = await table
+    .update(patch)
+    .eq("id", id)
+    .eq("user_id", owner)
+    .in("status", ["proposed", "edited"])
+    .select(timeBlockProposalColumns)
+    .maybeSingle();
+  if (result.data || result.error) return result;
+
+  // A missing or invisible row gives no permission to retire queued work.
+  const { data, error } = await table
+    .select("id,user_id,status")
+    .eq("id", id)
+    .eq("user_id", owner)
+    .maybeSingle();
+  if (error) throw toPersistenceWriteError(error);
+  if (
+    data?.id !== id ||
+    data.user_id !== owner ||
+    !["accepted", "rejected", "superseded"].includes(data.status)
+  )
+    throw new Error("Could not confirm this proposed time in your account.");
+  throw new ProposalAlreadyDecidedError();
+}
+
 export async function editTimeBlockProposal(
   client: MinimalSupabaseClient | null,
   proposalId: string,
@@ -148,36 +200,22 @@ export async function editTimeBlockProposal(
     throw new Error("Mock proposal edits use the local workflow context.");
   }
 
-  await requireSupabaseUser(
+  const user = await requireSupabaseUser(
     client,
     "Sign in before editing planning proposals.",
   );
 
-  const query = client.from("time_block_proposals") as {
-    update: (row: Record<string, unknown>) => {
-      eq: (
-        column: string,
-        value: string,
-      ) => {
-        select: (columns: string) => {
-          single: () => Promise<{ data: unknown; error: unknown }>;
-        };
-      };
-    };
-  };
-
-  const { data, error } = await query
-    .update({
+  const { data, error } = await updateOpenProposal(
+    client,
+    proposalId,
+    user.id,
+    {
       proposed_start: parsedInput.proposed_start,
       proposed_end: parsedInput.proposed_end,
       status: "edited",
-    })
-    .eq("id", proposalId)
-    .select(timeBlockProposalColumns)
-    .single();
-  if (error) {
-    throw toPersistenceWriteError(error);
-  }
+    },
+  );
+  if (error) throw toPersistenceWriteError(error);
 
   const proposal = parseTimeBlockProposal(data);
   recordOverrideFireAndForget(client, {
@@ -209,32 +247,18 @@ export async function rejectTimeBlockProposal(
     throw new Error("Mock proposal rejection uses the local workflow context.");
   }
 
-  await requireSupabaseUser(
+  const user = await requireSupabaseUser(
     client,
     "Sign in before rejecting planning proposals.",
   );
 
-  const query = client.from("time_block_proposals") as {
-    update: (row: Record<string, unknown>) => {
-      eq: (
-        column: string,
-        value: string,
-      ) => {
-        select: (columns: string) => {
-          single: () => Promise<{ data: unknown; error: unknown }>;
-        };
-      };
-    };
-  };
-
-  const { data, error } = await query
-    .update({ status: "rejected" })
-    .eq("id", proposalId)
-    .select(timeBlockProposalColumns)
-    .single();
-  if (error) {
-    throw new Error(getSupabaseMessage(error));
-  }
+  const { data, error } = await updateOpenProposal(
+    client,
+    proposalId,
+    user.id,
+    { status: "rejected" },
+  );
+  if (error) throw new Error(getSupabaseMessage(error));
 
   const proposal = parseTimeBlockProposal(data);
   recordOverrideFireAndForget(client, {

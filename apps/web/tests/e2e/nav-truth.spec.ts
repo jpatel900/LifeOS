@@ -118,6 +118,17 @@ const REDIRECTED: Array<{
   },
 ];
 
+// The server can paint a sheet before the home writes its initial area and
+// moment. Read the address only once those controls and values are ready.
+async function expectReadyHome(page: Page) {
+  await expect(page.getByTestId("masthead-theme-toggle")).toBeEnabled();
+  await expect(page).toHaveURL(
+    (url) =>
+      url.searchParams.get("area") === "area-main-job" &&
+      /^(start|flow|close)$/.test(url.searchParams.get("moment") ?? ""),
+  );
+}
+
 for (const target of REDIRECTED) {
   test(`direct entry to ${target.path} redirects to the moments home surface`, async ({
     page,
@@ -136,11 +147,13 @@ for (const target of REDIRECTED) {
   }) => {
     await page.goto(target.path);
     await target.assertSurface(page);
+    await expectReadyHome(page);
     const beforeUrl = page.url();
 
     await page.reload();
 
     await target.assertSurface(page);
+    await expectReadyHome(page);
     if (target.path !== "/today") {
       await expectParam(page, target.param.key, target.param.value);
     }
@@ -1042,6 +1055,7 @@ test("Back closes the command palette (opened via Cmd+K) and restores the prior 
 }) => {
   await page.goto("/");
   await expect(page.getByTestId("today-moments")).toBeVisible();
+  await expectReadyHome(page);
   const beforeUrl = page.url();
 
   await page.keyboard.press("Meta+k");
@@ -1571,6 +1585,7 @@ test("area switcher: tapping a new area writes ?area=, and Back undoes the switc
 }) => {
   await page.goto("/");
   await expect(page.getByTestId("today-moments")).toBeVisible();
+  await expectReadyHome(page);
   const beforeUrl = page.url();
 
   await page.getByTestId("today-moments-area-switcher").click();

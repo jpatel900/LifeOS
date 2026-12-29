@@ -221,3 +221,32 @@ describe("FlowMoment — R4-B idle-canvas orientation", () => {
     expect(screen.getByTestId("drift-recovery-card")).toBeInTheDocument();
   });
 });
+
+it.each([true, false])(
+  "restores an older clock without a task or calendar block (running %s)",
+  (running) => {
+    const props = baseProps({
+      vm: { currentBlock: null, drift: null },
+      session: { running, activeTaskId: null, remaining: 720, total: 1500 },
+    });
+    render(<FlowMoment {...props} />);
+    const pause = screen.getByTestId("current-block-hero-pause");
+    expect(pause).toHaveTextContent(running ? "Pause" : "Resume");
+    fireEvent.click(pause);
+    expect(props.onPause).toHaveBeenCalledOnce();
+    const stop = screen.getByTestId("current-block-hero-done");
+    expect(stop).toHaveTextContent("Stop without logging");
+    fireEvent.click(stop);
+    expect(props.onDone).toHaveBeenCalledWith("stop-taskless");
+    expect(screen.queryByTestId("flow-moment-empty")).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("first-tiny-step-card"),
+    ).not.toBeInTheDocument();
+  },
+);
+
+it("does not offer the controls of another account's running clock", () => {
+  const session = { ...baseProps().session, ownerUserId: "other" };
+  render(<FlowMoment {...baseProps({ session })} />);
+  expect(screen.queryByTestId("current-block-hero")).not.toBeInTheDocument();
+});

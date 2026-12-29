@@ -503,6 +503,28 @@ describe("legacy Sort recovery follows current sign-in state", () => {
       ).not.toBeInTheDocument();
     },
   );
+  it("does not promise storage when Cockpit has only a tab copy", async () => {
+    const state: CaptureParseState = {
+      phase: "failed",
+      captureId: "synthetic-capture",
+      status: "ai_unavailable",
+      message: AI_SORTING_UNAVAILABLE_NOT_SORTED,
+      canRetryWithMock: true,
+    };
+    render(
+      <CaptureParseNotice
+        state={state}
+        storageBlocked
+        onRetryWithMock={() => {}}
+      />,
+    );
+    await screen.findByRole("button", { name: "Try basic sorting" });
+    const notice = screen.getByRole("status");
+    expect(notice).toHaveTextContent("AI sorting is unavailable");
+    expect(notice).not.toHaveTextContent(/saved/i);
+    expect(notice).toHaveTextContent(/copy.*tab/i);
+  });
+
   it("keeps useful missing-area recovery without an unavailable basic retry", () => {
     const state: CaptureParseState = {
       phase: "failed",

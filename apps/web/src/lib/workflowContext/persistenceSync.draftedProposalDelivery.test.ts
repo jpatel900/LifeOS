@@ -26,6 +26,15 @@ import { savedOnThisDeviceBanner } from "../statusVocabulary";
  * These specs pin the fix and the honest fallback it must NOT swallow.
  */
 
+const direct = vi.hoisted(() => ({
+  edit: vi.fn(),
+  reject: vi.fn(),
+  journal: vi.fn(),
+}));
+vi.mock("../durability/durableWrites", async (original) => ({
+  ...(await original<typeof import("../durability/durableWrites")>()),
+  journalProposalEditWrite: direct.journal,
+}));
 const createTimeBlockProposalMock = vi.hoisted(() => vi.fn());
 const createSupabaseBrowserClientMock = vi.hoisted(() => vi.fn());
 
@@ -34,6 +43,8 @@ vi.mock("../data/workflow", async (importOriginal) => {
   return {
     ...actual,
     createTimeBlockProposal: createTimeBlockProposalMock,
+    editTimeBlockProposal: direct.edit,
+    rejectTimeBlockProposal: direct.reject,
   };
 });
 
@@ -56,6 +67,7 @@ function localDraftedProposal(): Phase2TimeBlockProposal {
 }
 
 function makeSync(options: {
+  paused?: () => boolean;
   /** What `replayJournaledWrites` does to the task id map when it drains. */
   onReplay?: (taskIdMap: Map<string, string>) => void;
 }) {
@@ -90,6 +102,7 @@ function makeSync(options: {
   createSupabaseBrowserClientMock.mockReturnValue({ rpc: vi.fn() });
 
   const ops = createPersistenceSync({
+    captureDeliveryPaused: () => options.paused?.() ?? false,
     persistedAreasRef: { current: [] },
     persistedCaptureIdByLocalIdRef,
     persistedTaskIdByLocalIdRef,
@@ -195,4 +208,30 @@ describe("persistCreatedLocalProposal — the drafted block reaches the account"
       savedOnThisDeviceBanner("Your new proposal"),
     );
   });
+});
+
+it("checks the delivery pause after resolving a task and before rejection or a quota fallback", async () => {
+  let paused = false;
+  const { ops, persistedProposalIdByLocalIdRef, markLocalOnly } = makeSync({
+    paused: () => paused,
+    onReplay: (ids) => {
+      ids.set(LOCAL_TASK_ID, ACCOUNT_TASK_ID);
+      paused = true;
+    },
+  });
+  const proposal = localDraftedProposal();
+  createTimeBlockProposalMock.mockClear();
+  await expect(ops.persistCreatedLocalProposal(proposal)).resolves.toBe(
+    "paused",
+  );
+  expect(paused).toBe(true);
+  expect(createTimeBlockProposalMock).not.toHaveBeenCalled();
+  persistedProposalIdByLocalIdRef.current.set(proposal.id, ACCOUNT_PROPOSAL_ID);
+  await ops.persistRejectedLocalProposal(proposal);
+  expect(direct.reject).not.toHaveBeenCalled();
+  direct.journal.mockRejectedValueOnce(new Error("Quota"));
+  await ops.persistEditedLocalProposal(proposal);
+  expect(direct.journal).toHaveBeenCalledOnce();
+  expect(direct.edit).not.toHaveBeenCalled();
+  expect(markLocalOnly).toHaveBeenCalledTimes(3);
 });

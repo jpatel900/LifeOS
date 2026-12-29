@@ -8,7 +8,9 @@ import {
   GOOGLE_BACKED_BLOCK_CHANGE_REFUSED,
   SAVED_ON_THIS_DEVICE_SHORT,
 } from "@/lib/statusVocabulary";
+import { waitingSwap } from "@/lib/workflow/wipSwap";
 import { taskHasGoogleBackedOpenBlock } from "@/lib/workflow/shared";
+import { proposalTimeHasPassed } from "@/lib/workflow/planning";
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser";
 import {
   persistedAreaIdForWorkflowAreaId,
@@ -22,6 +24,7 @@ import {
   type CockpitStage,
 } from "@/lib/cockpit/viewModel";
 import { cn } from "@/lib/utils";
+import { firstOpenHour } from "./moments/planRail";
 import { useFocusSession } from "./moments/useFocusSession";
 import {
   runEndSessionPolicy,
@@ -32,7 +35,7 @@ import {
   SyncNotice,
   WipRefusalPanel,
 } from "./cockpit/StatusBanners";
-import { formatHour } from "./cockpit/shared";
+import { formatHour, halfHourLater } from "./cockpit/shared";
 import { TodayView } from "./cockpit/TodayView";
 import { CaptureView } from "./cockpit/CaptureView";
 import { TriageView } from "./cockpit/TriageView";
@@ -163,6 +166,7 @@ export function LifeOSCockpit({
     finish,
     reset,
   } = useFocusSession();
+  const swapOffer = waitingSwap(state);
   const vm = useMemo(
     () => buildCockpitViewModel(state, selectedAreaId, dark),
     [dark, selectedAreaId, state],
@@ -404,7 +408,7 @@ export function LifeOSCockpit({
     showToast("Side thought saved");
   }
 
-  function createProposalForSelectedTask(taskId: string, hour: number) {
+  async function createProposalForSelectedTask(taskId: string) {
     const task = state.tasks.find((item) => item.id === taskId);
     const baseMinutes =
       task?.estimated_minutes_high ?? task?.estimated_minutes_low ?? 45;
@@ -413,20 +417,35 @@ export function LifeOSCockpit({
     const minutes =
       appliedDurationForArea(task?.area_id ?? null, baseMinutes) ?? baseMinutes;
     const start = new Date();
-    start.setHours(hour, 0, 0, 0);
+    const hour = firstOpenHour(vm.planned, start);
+    if (hour === null) {
+      showToast("No open hours left today.");
+      return;
+    }
+    if (hour !== start.getHours()) start.setHours(hour, 0, 0, 0);
     const end = new Date(start.getTime() + minutes * 60 * 1000);
-    createLocalProposalForTask({
+    const drafted = await createLocalProposalForTask({
       taskId,
       proposedStart: start.toISOString(),
       proposedEnd: end.toISOString(),
-      rationale: `Drafted local proposal for ${formatHour(hour)}.`,
+      rationale: `Drafted local proposal for ${formatHour(hour, start.getMinutes())}.`,
     });
-    showToast("Proposal drafted locally");
+    if (drafted) showToast("Proposal drafted locally");
   }
 
   function acceptProposalWithFeedback(proposalId: string) {
-    acceptLocalProposal(proposalId);
-    showToast("Placed on the hour rail");
+    if (acceptLocalProposal(proposalId)) {
+      showToast("Placed on the hour rail");
+      return;
+    }
+    const proposal = state.timeBlockProposals.find(
+      (row) => row.id === proposalId,
+    );
+    showToast(
+      proposal && proposalTimeHasPassed(proposal, new Date())
+        ? "That time has passed. Pick an open hour instead."
+        : "Couldn’t place this task. Check Today and try again.",
+    );
   }
 
   function nudgeProposalLater(proposalId: string) {
@@ -434,13 +453,8 @@ export function LifeOSCockpit({
       (item) => item.id === proposalId,
     );
     if (!proposal) return;
-    const start = new Date(proposal.proposed_start);
-    const end = new Date(proposal.proposed_end);
-    start.setMinutes(start.getMinutes() + 30);
-    end.setMinutes(end.getMinutes() + 30);
     editLocalProposal(proposalId, {
-      proposed_start: start.toISOString(),
-      proposed_end: end.toISOString(),
+      ...halfHourLater(proposal),
       rationale: `${proposal.rationale} Shifted later locally.`,
     });
     showToast("Proposal moved later");
@@ -597,6 +611,7 @@ export function LifeOSCockpit({
             on every stage, including capture. In practice it reports the
             triage Sort action, the only thing that parses now. */}
         <CaptureParseNotice
+          storageBlocked={syncStatus.storage === "blocked"}
           state={captureParse}
           onRetryWithMock={retryCaptureParseWithMock}
         />
@@ -635,10 +650,14 @@ export function LifeOSCockpit({
         </nav>
 
         <section id="stage-content" tabIndex={-1} className="min-h-[560px]">
-          {state.wipRefusal ? (
+          {swapOffer ? (
             <WipRefusalPanel
-              refusal={state.wipRefusal}
-              onSwap={swapWipSlot}
+              refusal={swapOffer}
+              onSwap={(id) => {
+                if (swapWipSlot(id) === "clock-busy") {
+                  showToast("Finish the focus session first.");
+                }
+              }}
               onDismiss={clearWipRefusal}
             />
           ) : null}

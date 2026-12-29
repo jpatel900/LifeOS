@@ -44,12 +44,14 @@ export function UnsortedCaptures({
 }) {
   const {
     state,
+    syncStatus,
     captureParse,
     sortCaptureIntoDrafts,
     retryCaptureParseWithMock,
   } = useWorkflow();
 
   const { presence } = useAuthPresence();
+  const storageBlocked = syncStatus?.storage === "blocked";
   const signedIn = presence.status === "signed-in";
 
   // C1 Target Card 4: one definition of "not sorted yet", shared with every
@@ -117,8 +119,9 @@ export function UnsortedCaptures({
               <p className="text-sm font-medium">{item.raw_text}</p>
               <p className="text-xs text-muted-foreground">
                 {area ? `${area.name} · ` : ""}
-                Saved as you wrote it — sorting it into a task is the next step
-                here.
+                {storageBlocked
+                  ? "Your original text is here."
+                  : "Saved as you wrote it — sorting it into a task is the next step here."}
               </p>
 
               {failure ? (
@@ -130,14 +133,22 @@ export function UnsortedCaptures({
                 >
                   {/* Generic glance follows status and live auth. Specific details stay below. */}
                   <p className="font-semibold">
-                    {sortFailureMessage(failureHeadline, presence.status)}
+                    {sortFailureMessage(
+                      failureHeadline,
+                      presence.status,
+                      storageBlocked,
+                    )}
                   </p>
                   <details>
                     <summary className="cursor-pointer font-semibold underline-offset-2 hover:underline">
                       What happened?
                     </summary>
                     <p className="mt-1 font-normal">
-                      {sortFailureMessage(failure.message, presence.status)}
+                      {sortFailureMessage(
+                        failure.message,
+                        presence.status,
+                        storageBlocked,
+                      )}
                     </p>
                   </details>
                 </div>

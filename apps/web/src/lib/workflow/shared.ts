@@ -130,12 +130,32 @@ export interface AddAreaInput {
 
 let idCounter = startAfter(0);
 
+// Only the numeric high-water mark crosses a park. Never inspect another
+// account's held rows to allocate an id for this tab.
+export function tabSnapshot(state: WorkflowState) {
+  return {
+    ...state,
+    generatedIdThrough: Math.max(
+      idCounter,
+      maxWorkflowGeneratedIdSuffix(state),
+    ),
+  };
+}
+
 /** IDs produced by `nextId` use these prefixes; used to resync the counter after hydration. */
 const WORKFLOW_GENERATED_ID =
   /^(?:area|capture|task-draft|project-draft|proposal-draft|ambiguity|task|project|proposal|block|session)-(\d+)$/;
 
 function maxWorkflowGeneratedIdSuffix(state: WorkflowState): number {
-  let max = 0;
+  const through = (state as WorkflowState & { generatedIdThrough?: unknown })
+    .generatedIdThrough;
+  let max =
+    typeof through === "number" &&
+    Number.isSafeInteger(through) &&
+    through >= 0 &&
+    through < Number.MAX_SAFE_INTEGER - 1
+      ? through
+      : 0;
   const consider = (id: string | null | undefined) => {
     if (!id) return;
     const match = id.match(WORKFLOW_GENERATED_ID);

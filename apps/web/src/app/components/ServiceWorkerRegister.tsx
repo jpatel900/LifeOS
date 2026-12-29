@@ -16,6 +16,11 @@ export function ServiceWorkerRegister() {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
 
+    // Hydration can finish after load, particularly on a cold phone.
+    if (document.readyState === "complete") {
+      register();
+      return;
+    }
     window.addEventListener("load", register);
     return () => window.removeEventListener("load", register);
   }, []);

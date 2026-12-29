@@ -261,10 +261,47 @@ function readEventDateTime(
   return typeof dateTime === "string" ? dateTime : null;
 }
 
-function isSameInstant(actual: string | null, expected: string) {
-  if (actual === null) return false;
-  const actualMs = Date.parse(actual);
-  return !Number.isNaN(actualMs) && actualMs === Date.parse(expected);
+// A date alone or a time without an offset cannot identify an instant.
+// Date.parse also discards digits after milliseconds; keep those for equality.
+export function isSameCalendarInstant(actual: unknown, expected: unknown) {
+  if (typeof actual !== "string" || typeof expected !== "string") return false;
+  const parts = (value: string) => {
+    const match =
+      /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.(\d+))?(?:Z|[+-]\d\d:\d\d)$/i.exec(
+        value,
+      );
+    if (!match) return null;
+    // Validate the stated day before applying the offset. Date.parse rolls
+    // 29 February in a common year into 1 March without reporting an error.
+    const day = value.slice(0, 10);
+    const date = new Date(day);
+    return Number.isFinite(date.getTime()) &&
+      date.toISOString().slice(0, 10) === day
+      ? match
+      : null;
+  };
+  const left = parts(actual);
+  const right = parts(expected);
+  if (!left || !right || Date.parse(actual) !== Date.parse(expected))
+    return false;
+  return (
+    (left[1] ?? "").slice(3).replace(/0+$/, "") ===
+    (right[1] ?? "").slice(3).replace(/0+$/, "")
+  );
+}
+
+export function matchesApprovedGoogleEvent(
+  payload: Record<string, unknown> | null,
+  proposalId: string,
+  start: string,
+  end: string,
+) {
+  return (
+    readEventStatus(payload) !== "cancelled" &&
+    readPrivateExtendedProperty(payload, "lifeos_proposal_id") === proposalId &&
+    isSameCalendarInstant(readEventDateTime(payload, "start"), start) &&
+    isSameCalendarInstant(readEventDateTime(payload, "end"), end)
+  );
 }
 
 /**
@@ -311,10 +348,13 @@ async function confirmExistingApprovedEvent(params: {
     );
   }
   if (
-    readPrivateExtendedProperty(payload, "lifeos_proposal_id") !==
-      params.proposalId ||
-    !isSameInstant(readEventDateTime(payload, "start"), params.proposedStart) ||
-    !isSameInstant(readEventDateTime(payload, "end"), params.proposedEnd)
+    payload?.id !== params.eventId ||
+    !matchesApprovedGoogleEvent(
+      payload,
+      params.proposalId,
+      params.proposedStart,
+      params.proposedEnd,
+    )
   ) {
     throw new GoogleCalendarExistingEventMismatchError();
   }
