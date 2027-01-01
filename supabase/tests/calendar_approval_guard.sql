@@ -77,8 +77,13 @@ begin
   if first_claim->>'id' = retry_claim->>'id' then
     raise exception 'Each attempted provider write needs its own audit';
   end if;
+  -- An old writer's bare failure cannot prove the insert was refused.
   update public.external_write_events set result_status='failed'
     where id=(first_claim->>'id')::uuid;
+  if not exists (select 1 from public.external_write_events
+      where id=(first_claim->>'id')::uuid and result_status='pending') then
+    raise exception 'An ambiguous failure released a fresh insert';
+  end if;
   begin
     perform pg_temp.claim(u,sibling,t,c);
     raise exception 'Sibling bypassed durable winner after failed audit';
@@ -127,6 +132,39 @@ begin
   exception when sqlstate 'PCA01' then null; end;
   update public.external_write_events set result_status='succeeded'
     where id=(retry_claim->>'id')::uuid;
+  if (select result_status from public.external_write_events
+      where id=(first_claim->>'id')::uuid) is distinct from 'pending' then
+    raise exception 'An uncertain failure released the first sender';
+  end if;
+  -- Even both exact IDs cannot waive the first, still-pending attempt.
+  begin
+    perform public.claim_google_calendar_approval(u,sibling,t,
+      '2026-05-10T16:00:00Z','2026-05-10T17:00:00Z',c,
+      '2026-05-09T00:00:00Z','primary','{}',
+      array[(first_claim->>'id')::uuid,(retry_claim->>'id')::uuid]);
+    raise exception 'Absence evidence waived a pending insert';
+  exception when sqlstate 'PCA01' then null; end;
+
+  -- Age only the fixture. The trigger reads OLD.created_at, so the poll
+  -- result must be a separate update on the verified original connection.
+  update public.external_write_events
+    set created_at=statement_timestamp() - interval '61 minutes'
+    where id=(first_claim->>'id')::uuid;
+  update public.external_write_events
+    set result_status='failed',
+        result_summary_json='{"reconciled":true,"provider_event_id_present":false,"release_reason":"cancelled"}'
+    where id=(first_claim->>'id')::uuid;
+  if not exists (select 1 from public.external_write_events
+      where id=(first_claim->>'id')::uuid and result_status='failed') then
+    raise exception 'Verified cancellation did not settle a stale insert';
+  end if;
+  begin
+    perform public.claim_google_calendar_approval(u,sibling,t,
+      '2026-05-10T16:00:00Z','2026-05-10T17:00:00Z',c,
+      '2026-05-09T00:00:00Z','primary','{}',
+      array[(retry_claim->>'id')::uuid]);
+    raise exception 'Replacement skipped the cancelled attempt’s fresh check';
+  exception when sqlstate 'PCA01' then null; end;
   -- Both attempts finished and the route freshly checked their event.
   perform public.claim_google_calendar_approval(u,sibling,t,
     '2026-05-10T16:00:00Z','2026-05-10T17:00:00Z',c,

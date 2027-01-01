@@ -50,7 +50,11 @@ async function withApprovalFixture(
     ) => ReturnType<SupabaseClient["rpc"]>;
     finish: (id: string) => Promise<unknown>;
     evidence: () => Promise<string[]>;
-    addBlock: (status: string, eventId?: string) => Promise<unknown>;
+    addBlock: (
+      status: string,
+      eventId?: string | null,
+      times?: { p_start: string; p_end: string },
+    ) => Promise<unknown>;
   }) => Promise<void>,
 ) {
   const { client: userClient, userId } = await signInUserA();
@@ -81,7 +85,8 @@ async function withApprovalFixture(
   };
   const addBlock = (
     status: string,
-    eventId = "lifeos" + winner.replace(/-/g, ""),
+    eventId: string | null = "lifeos" + winner.replace(/-/g, ""),
+    times = { p_start: start, p_end: end },
   ) =>
     must(
       userClient.from("calendar_blocks").insert({
@@ -91,8 +96,8 @@ async function withApprovalFixture(
         task_id: taskId,
         proposal_id: winner,
         google_event_id: eventId,
-        start_at: start,
-        end_at: end,
+        start_at: times.p_start,
+        end_at: times.p_end,
         status,
       }),
     );
@@ -169,7 +174,7 @@ async function withApprovalFixture(
 }
 
 local("calendar approval recovery — exact evidence and origin", () => {
-  it("allows another time for the same task after an original-calendar 404 and an exact absence check", async () => {
+  it("keeps a late sender reserved across an old poller's 404 and another tab's absence check", async () => {
     await withApprovalFixture(async (f) => {
       const later = {
         p_start: "2026-05-10T18:00:00.000Z",
@@ -183,9 +188,8 @@ local("calendar approval recovery — exact evidence and origin", () => {
       );
       const first = (await must(f.claim(f.winner))) as { id: string };
       expect((await f.claim(f.sibling, later)).error?.code).toBe("PCA01");
-      // Persist exactly the result produced by reconciliation.test.ts for 404.
-      // This is not a definitive insert rejection. A fresh check is still required.
-      await must(
+      // Simulate an older server still running during deployment.
+      const polled = await must(
         f.service
           .from("external_write_events")
           .update({
@@ -195,6 +199,35 @@ local("calendar approval recovery — exact evidence and origin", () => {
               provider_event_id_present: false,
               reconciled: true,
             },
+          })
+          .eq("id", first.id)
+          .select("result_status")
+          .single(),
+      );
+      expect(polled).toMatchObject({ result_status: "pending" });
+      const blocked = await f.claim(f.sibling, {
+        ...later,
+        p_absent_attempt_ids: [first.id],
+      });
+      expect(blocked.error?.code).toBe("PCA01");
+      expect(blocked.error?.details ?? "").not.toContain("checkable-v2:");
+      expect(
+        await must(
+          f.service
+            .from("external_write_events")
+            .select("id")
+            .eq("target_id", f.sibling),
+        ),
+      ).toEqual([]);
+
+      // A sender response is one way out. A qualified stale poll is another.
+      // Both still require the later approval's own exact absence check.
+      await must(
+        f.service
+          .from("external_write_events")
+          .update({
+            result_status: "succeeded",
+            result_summary_json: { provider_event_id_present: true },
           })
           .eq("id", first.id),
       );
@@ -215,6 +248,328 @@ local("calendar approval recovery — exact evidence and origin", () => {
       )) as { id: string };
       expect(next.id).toBeTruthy();
       expect(next.id).not.toBe(first.id);
+    });
+  });
+
+  it.each([
+    "superseded",
+    "rejected",
+    "past",
+    "cancelled",
+    "linked",
+    "unplanned",
+  ])(
+    "requires a fresh check after releasing a stale %s approval",
+    async (reason) => {
+      await withApprovalFixture(async (f) => {
+        const times =
+          reason === "past"
+            ? { p_start: start, p_end: end }
+            : {
+                p_start: "2099-05-10T16:00:00.000Z",
+                p_end: "2099-05-10T17:00:00.000Z",
+              };
+        await must(
+          f.userClient
+            .from("time_block_proposals")
+            .update({
+              proposed_start: times.p_start,
+              proposed_end: times.p_end,
+            })
+            .eq("id", f.winner),
+        );
+        const { id } = (await must(f.claim(f.winner, times))) as { id: string };
+        const poll = (releaseReason: string) =>
+          must(
+            f.service
+              .from("external_write_events")
+              .update({
+                result_status: "failed",
+                result_summary_json: {
+                  provider_event_id_present: false,
+                  reconciled: true,
+                  release_reason: releaseReason,
+                },
+              })
+              .eq("id", id)
+              .select("result_status")
+              .single(),
+          );
+        // Even a fast application clock cannot release a young claim.
+        expect(await poll("cancelled")).toMatchObject({
+          result_status: "pending",
+        });
+        await must(
+          f.service
+            .from("external_write_events")
+            .update({ created_at: "2020-01-01T00:00:00Z" })
+            .eq("id", id),
+        );
+        if (reason !== "past") {
+          expect(await poll("not_retryable")).toMatchObject({
+            result_status: "pending",
+          });
+        }
+        if (reason === "superseded" || reason === "rejected") {
+          await must(
+            f.userClient
+              .from("time_block_proposals")
+              .update({ status: reason })
+              .eq("id", f.winner),
+          );
+        }
+        if (reason === "linked")
+          await f.addBlock("scheduled", undefined, times);
+        if (reason === "unplanned") {
+          await must(
+            f.userClient
+              .from("time_block_proposals")
+              .update({ status: "accepted" })
+              .eq("id", f.winner),
+          );
+          await f.addBlock("scheduled", null, times);
+          await must(
+            f.userClient.rpc("unplan_calendar_block", {
+              p_block_id: f.blockId,
+            }),
+          );
+          expect((await f.claim(f.winner, times)).error?.code).toBe("PCA01");
+        }
+        const release = reason === "cancelled" ? "cancelled" : "not_retryable";
+        expect(await poll(release)).toMatchObject({ result_status: "failed" });
+        expect(await f.evidence()).toEqual([id]);
+        expect(
+          (await f.claim(f.sibling, { p_absent_attempt_ids: [randomUUID()] }))
+            .error?.code,
+        ).toBe("PCA01");
+        expect(
+          (await f.claim(f.sibling, { p_absent_attempt_ids: [id] })).error,
+        ).toBeNull();
+      });
+    },
+  );
+
+  it("keeps a timed-out attempt pending and refuses to downgrade a late success", async () => {
+    await withApprovalFixture(async (f) => {
+      const first = (await must(f.claim(f.winner))) as { id: string };
+      const fail = () =>
+        f.service
+          .from("external_write_events")
+          .update({
+            result_status: "failed",
+            result_summary_json: { google_event_id_stored: false },
+          })
+          .eq("id", first.id)
+          .select("result_status")
+          .single();
+      expect(await must(fail())).toMatchObject({ result_status: "pending" });
+      const retry = (await must(f.claim(f.winner))) as { id: string };
+      expect(retry.id).not.toBe(first.id);
+      await f.finish(retry.id);
+      expect(
+        (
+          await f.claim(f.sibling, {
+            p_absent_attempt_ids: [first.id, retry.id],
+          })
+        ).error?.code,
+      ).toBe("PCA01");
+      await f.finish(first.id);
+      expect((await fail()).error?.code).toBe("PCA01");
+      expect(await f.evidence()).toHaveLength(2);
+    });
+  });
+
+  it.each([false, true])(
+    "rolls back a recent pre-upgrade miss, then rechecks an aged attempt (late success: %s)",
+    async (lateSuccess) => {
+      await withApprovalFixture(async (f) => {
+        const id = randomUUID();
+        await must(
+          f.service.from("external_write_events").insert({
+            id,
+            user_id: f.userId,
+            area_id: areaA,
+            provider: "google_calendar",
+            operation: "calendar.events.insert",
+            target_type: "time_block_proposal",
+            target_id: f.winner,
+            request_summary_json: {
+              claim_task_id: f.taskId,
+              claim_connection_id: f.connectionId,
+              claim_connected_at: connectedAt,
+              calendar_id: "primary",
+              proposed_start: start,
+              proposed_end: end,
+            },
+            result_status: "failed",
+            result_summary_json: {
+              reconciled: true,
+              google_event_id_stored: false,
+              provider_event_id_present: false,
+            },
+          }),
+        );
+        await f.addBlock("scheduled");
+        const proof = await f.evidence();
+        expect(proof).toEqual([id]);
+        const second = await f.claim(f.sibling, {
+          p_absent_attempt_ids: proof,
+        });
+        expect(second.error?.code).toBe("PCA01");
+        expect(
+          await must(
+            f.service
+              .from("external_write_events")
+              .select("id")
+              .in("target_id", [f.winner, f.sibling]),
+          ),
+        ).toEqual([{ id }]);
+        expect(
+          await must(
+            f.userClient
+              .from("calendar_blocks")
+              .select("status")
+              .eq("id", f.blockId)
+              .single(),
+          ),
+        ).toMatchObject({ status: "scheduled" });
+        // A client may still hold that same list of IDs when the old sender
+        // finally saves its result. Its pre-success read remains unsafe.
+        await must(
+          f.service
+            .from("external_write_events")
+            .update({ created_at: "2020-01-01T00:00:00Z" })
+            .eq("id", id),
+        );
+        if (!lateSuccess) {
+          const fresh = await f.evidence();
+          expect(fresh).toEqual([id]);
+          expect(
+            (await f.claim(f.sibling, { p_absent_attempt_ids: fresh })).error,
+          ).toBeNull();
+          return;
+        }
+        await must(
+          f.service
+            .from("external_write_events")
+            .update({
+              result_status: "succeeded",
+              result_summary_json: { provider_event_id_present: true },
+            })
+            .eq("id", id),
+        );
+        expect(
+          (await f.claim(f.sibling, { p_absent_attempt_ids: proof })).error
+            ?.code,
+        ).toBe("PCA01");
+      });
+    },
+  );
+
+  it("holds a cancellation when the original connection changes during the read", async () => {
+    await withApprovalFixture(async (f) => {
+      const { id } = (await must(f.claim(f.winner))) as { id: string };
+      await must(
+        f.service
+          .from("external_write_events")
+          .update({ created_at: "2020-01-01T00:00:00Z" })
+          .eq("id", id),
+      );
+      const newer = "2026-05-11T00:00:00Z";
+      await must(
+        f.service
+          .from("google_calendar_connections")
+          .update({ connected_at: newer, credential_verified_at: newer })
+          .eq("id", f.connectionId),
+      );
+      const saved = await must(
+        f.service
+          .from("external_write_events")
+          .update({
+            result_status: "failed",
+            result_summary_json: {
+              reconciled: true,
+              release_reason: "cancelled",
+              provider_event_id_present: false,
+            },
+          })
+          .eq("id", id)
+          .select("result_status")
+          .single(),
+      );
+      expect(saved).toMatchObject({ result_status: "pending" });
+      const sibling = await f.claim(f.sibling, {
+        p_connected_at: newer,
+        p_absent_attempt_ids: [id],
+      });
+      expect(sibling.error?.code).toBe("PCA01");
+    });
+  });
+
+  it("settles a stale shared audit after a retry without releasing a fresh sender", async () => {
+    await withApprovalFixture(async (f) => {
+      const first = (await must(f.claim(f.winner))) as { id: string };
+      const retry = (await must(f.claim(f.winner))) as { id: string };
+      await must(
+        f.service
+          .from("external_write_events")
+          .update({ created_at: "2020-01-01T00:00:00Z" })
+          .eq("id", first.id),
+      );
+      await must(
+        f.service
+          .from("external_write_events")
+          .update({
+            result_status: "succeeded",
+            result_summary_json: {
+              reconciled: true,
+              google_event_id_stored: true,
+              provider_event_id_present: true,
+            },
+          })
+          .eq("id", first.id),
+      );
+      expect((await f.claim(f.sibling)).error?.details ?? "").not.toContain(
+        "checkable-v2:",
+      );
+      await f.finish(retry.id);
+      const proof = await f.evidence();
+      expect(proof.sort()).toEqual([first.id, retry.id].sort());
+      expect(
+        (await f.claim(f.sibling, { p_absent_attempt_ids: proof })).error,
+      ).toBeNull();
+    });
+  });
+
+  it("does not mistake a shared event for proof that both tabs finished sending", async () => {
+    await withApprovalFixture(async (f) => {
+      const first = (await must(f.claim(f.winner))) as { id: string };
+      const retry = (await must(f.claim(f.winner))) as { id: string };
+      await f.finish(retry.id);
+      const confirm = (summary: Record<string, boolean>) =>
+        must(
+          f.service
+            .from("external_write_events")
+            .update({
+              result_status: "succeeded",
+              result_summary_json: summary,
+            })
+            .eq("id", first.id),
+        );
+      await confirm({ reconciled: true, provider_event_id_present: true });
+      const proof = [first.id, retry.id];
+      expect((await f.claim(f.sibling)).error?.details ?? "").not.toContain(
+        "checkable-v2:",
+      );
+      expect(
+        (await f.claim(f.sibling, { p_absent_attempt_ids: proof })).error?.code,
+      ).toBe("PCA01");
+      await confirm({ provider_event_id_present: true });
+      const checked = await f.evidence();
+      expect(checked.sort()).toEqual(proof.sort());
+      expect(
+        (await f.claim(f.sibling, { p_absent_attempt_ids: checked })).error,
+      ).toBeNull();
     });
   });
 
@@ -251,6 +606,20 @@ local("calendar approval recovery — exact evidence and origin", () => {
           .update({ result_status: "failed" })
           .eq("id", newer.id),
       );
+      expect(
+        (await f.claim(f.sibling, { p_absent_attempt_ids: oldProof })).error
+          ?.code,
+      ).toBe("PCA01");
+      // Neither the old proof nor both IDs settle a timeout. Once the newer
+      // sender confirms success, both exact IDs are still required.
+      expect(
+        (
+          await f.claim(f.sibling, {
+            p_absent_attempt_ids: [first.id, newer.id],
+          })
+        ).error?.code,
+      ).toBe("PCA01");
+      await f.finish(newer.id);
       expect(
         (await f.claim(f.sibling, { p_absent_attempt_ids: oldProof })).error
           ?.code,
@@ -436,6 +805,26 @@ local("calendar approval recovery — exact evidence and origin", () => {
       expect(
         (await other.rpc("claim_google_calendar_approval", args)).error,
       ).not.toBeNull();
+      const audit = (await must(f.claim(f.winner))) as { id: string };
+      expect(
+        await must(
+          other.from("external_write_events").select("id").eq("id", audit.id),
+        ),
+      ).toEqual([]);
+      // Even the owner must go through the server. A browser cannot certify
+      // a provider refusal to release the task.
+      expect(
+        (
+          await f.userClient
+            .from("external_write_events")
+            .update({
+              result_status: "failed",
+              result_summary_json: { provider_event_created: false },
+            })
+            .eq("id", audit.id)
+        ).error,
+      ).not.toBeNull();
+      expect((await f.claim(f.sibling)).error?.code).toBe("PCA01");
       expect(
         (
           await f.service.rpc("claim_google_calendar_approval", {
