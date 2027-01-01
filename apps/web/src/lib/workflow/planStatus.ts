@@ -39,11 +39,80 @@ export function isSameCalendarDay(value: string, now: Date): boolean {
 /** Block statuses that still hold a time for a task. */
 export const OPEN_BLOCK_STATUSES = ["scheduled", "running"];
 
-/** A block from this moment on still counts. An earlier day is history. */
-export function openPlacementSince(now: Date): Date {
+/**
+ * A block from this moment on still counts. An earlier day is history.
+ * The server runs on its own clock, so it names the person's time zone. For a
+ * zone it does not know, it uses the offset of a time the browser wrote.
+ */
+export function openPlacementSince(
+  now: Date,
+  timeZone?: string,
+  written = "",
+): Date {
+  if (timeZone && !isKnownTimeZone(timeZone))
+    return dayStartAtOffset(now, written);
+  if (timeZone) return midnightIn(timeZone, now.getTime());
   const midnight = new Date(now);
   midnight.setHours(0, 0, 0, 0);
   return midnight;
+}
+
+/**
+ * Midnight of the day that `now` is in, at the offset at the end of `written`:
+ * an approved time, or a day start such as `2026-05-08T00:00:00+05:30`.
+ * "Z", or no offset, is the day in UTC.
+ */
+function dayStartAtOffset(now: Date, written: string): Date {
+  const offset = /([+-])(\d\d):?(\d\d)$/.exec(written);
+  const minutes = offset
+    ? Number(`${offset[1]}1`) * (Number(offset[2]) * 60 + Number(offset[3]))
+    : 0;
+  const east = minutes * 60_000;
+  const day = new Date(now.getTime() + east).setUTCHours(0, 0, 0, 0);
+  return new Date(day - east);
+}
+
+/** A browser that cannot tell its time zone names it "Etc/Unknown". */
+export function isKnownTimeZone(timeZone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function midnightIn(timeZone: string, now: number): Date {
+  const clock = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric",
+  });
+  const offsetAt = (at: number) => {
+    const part = Object.fromEntries(
+      clock.formatToParts(at).map(({ type, value }) => [type, Number(value)]),
+    );
+    const wall = Date.UTC(
+      part.year,
+      part.month - 1,
+      part.day,
+      part.hour,
+      part.minute,
+      part.second,
+    );
+    return wall - Math.floor(at / 1000) * 1000;
+  };
+  const day = new Date(now + offsetAt(now)).setUTCHours(0, 0, 0, 0);
+  // The clock may have changed since midnight. Try the offset of now and the
+  // one from just before, and take the first moment that is already today.
+  const guess = day - offsetAt(now);
+  const starts = [guess, day - offsetAt(guess - 3_600_000)];
+  return new Date(Math.min(...starts.filter((at) => at + offsetAt(at) >= day)));
 }
 
 export function needsPlacement(

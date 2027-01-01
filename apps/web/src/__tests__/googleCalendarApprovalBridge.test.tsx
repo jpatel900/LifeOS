@@ -281,6 +281,30 @@ describe("Google Calendar approval bridge", () => {
     },
   );
 
+  it("announces the server refusal beside the affected approval", async () => {
+    const state = stateWithSyncedProposal();
+    const start = Date.parse(state.timeBlockProposals[0]!.proposed_start);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start - 60000);
+    const reason = "This task is already finished.";
+    stubFetch({
+      "/api/google-calendar/connection": connectedResponse,
+      "/api/google-calendar/create-event": () =>
+        jsonResponse(409, { ok: false, error: reason }),
+    });
+    try {
+      await renderPlanStage(state);
+      const approve = await screen.findByRole("button", {
+        name: `Approve Google event for ${TASK_TITLE}`,
+      });
+      await waitFor(() => expect(approve).toBeEnabled());
+      fireEvent.click(approve);
+      expect(await screen.findByText(reason)).toHaveAttribute("role", "alert");
+      expect(approve).toHaveAccessibleDescription(reason);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("refuses an expired draft without sending a Google event request", async () => {
     const calls = stubFetch({
       "/api/google-calendar/connection": connectedResponse,

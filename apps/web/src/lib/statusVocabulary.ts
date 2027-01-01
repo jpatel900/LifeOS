@@ -268,6 +268,15 @@ export const GOOGLE_CALENDAR_NOT_SET_UP =
 export const GOOGLE_EVENT_UNCONFIRMED =
   "LifeOS couldn’t confirm whether Google saved this event. In Plan, press “Approve Google event” again for the same time. This won’t add a second event.";
 
+/**
+ * LifeOS answered from its own records and did not ask Google. The way out
+ * works for a deleted event and for another connected account: cancelling
+ * frees the time in LifeOS. It promises no new Google event, because a
+ * reconnect can keep the task locked for Google.
+ */
+export const GOOGLE_EVENT_ALREADY_SAVED =
+  "LifeOS had already saved this event, so it did not send it again. If it is missing in Google Calendar, press “Cancel Google event”, then plan the task again.";
+
 export const GOOGLE_CANCEL_UNCONFIRMED =
   "LifeOS couldn’t confirm whether Google cancelled this event. Check Google Calendar, or press “Cancel Google event” again.";
 

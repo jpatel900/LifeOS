@@ -213,6 +213,8 @@ Acceptance criteria:
 - The event uses the start and end the user saw when approving; the server refuses when the account holds a different time (2026-10-17).
 - Once Google has created the event, the write is never reported as failed (2026-10-17).
 - A block placed on the hour rail can be sent to Google with the same explicit approve action (owner decision, 2026-10-17).
+- Refuse approval if the task is finished, dropped, archived, deleted or detached. A late Google reply must never reopen it (assumption of 2027-01-01, not yet confirmed by the owner).
+- An open time from an earlier day, without a Google event, does not stop an approval for today or later. Plan and the approval use one day rule, in the person's time zone (assumption of 2027-01-01, not yet confirmed by the owner).
 
 ---
 

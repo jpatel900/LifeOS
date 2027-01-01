@@ -508,6 +508,10 @@ export interface GoogleCalendarBridgeResult {
 export interface GoogleCalendarWriteRoutePayload {
   google_event_created?: boolean;
   google_event_gone?: boolean;
+  /** Nobody knows yet whether Google has the event of this approval. */
+  google_event_unconfirmed?: boolean;
+  /** LifeOS had saved this event before. Google was not asked this time. */
+  google_event_already_saved?: boolean;
   ok?: boolean;
   error?: string;
   first_write_warning_required?: boolean;
