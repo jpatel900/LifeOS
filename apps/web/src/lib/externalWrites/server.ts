@@ -8,6 +8,7 @@ import {
   requireSupabaseServiceRoleClient,
   requireSupabaseServerUser,
 } from "@/lib/supabase/server";
+import { readEarlierConnectionHold } from "./heldByEarlierConnection";
 
 const externalWriteEventColumns =
   "id,user_id,area_id,provider,operation,target_type,target_id,request_summary_json,result_summary_json,result_status,error_message,created_at";
@@ -72,6 +73,18 @@ function parseExternalWriteEvent(row: unknown): ExternalWriteEvent {
   return ExternalWriteEventSchema.parse(row);
 }
 
+// A missing reply is a service failure, but not proof the event is absent.
+// Fresh claims have no marker and must not count as failed requests.
+const incidentFailure = z.union([
+  z.object({ result_status: z.literal("failed") }),
+  z.object({
+    result_status: z.literal("pending"),
+    result_summary_json: z.object({
+      provider_reply_uncertain: z.literal(true),
+    }),
+  }),
+]);
+
 async function applyExternalWriteFailureIncidentRule(row: ExternalWriteEvent) {
   const client = requireSupabaseServiceRoleClient();
   const incidentCode = `${row.provider}:${row.operation}:repeated_failure`;
@@ -106,7 +119,7 @@ async function applyExternalWriteFailureIncidentRule(row: ExternalWriteEvent) {
     return;
   }
 
-  if (row.result_status !== "failed") return;
+  if (!incidentFailure.safeParse(row).success) return;
 
   const windowStart = new Date(
     new Date(row.created_at).getTime() -
@@ -128,7 +141,7 @@ async function applyExternalWriteFailureIncidentRule(row: ExternalWriteEvent) {
     select: (columns: string) => HistoryQueryChain;
   };
   const { data, error } = await historyQuery
-    .select("id,result_status,created_at")
+    .select("id,result_status,result_summary_json,created_at")
     .eq("user_id", row.user_id)
     .eq("provider", row.provider)
     .eq("operation", row.operation)
@@ -140,12 +153,7 @@ async function applyExternalWriteFailureIncidentRule(row: ExternalWriteEvent) {
   const rows = Array.isArray(data) ? data : [];
   let consecutiveFailures = 0;
   for (const item of rows) {
-    const status =
-      item && typeof item === "object" && "result_status" in item
-        ? item.result_status
-        : null;
-
-    if (status !== "failed") break;
+    if (!incidentFailure.safeParse(item).success) break;
     consecutiveFailures += 1;
   }
 
@@ -268,9 +276,17 @@ export async function claimGoogleCalendarApprovalForAccessToken(
         "details" in error && typeof error.details === "string"
           ? error.details
           : "";
+      const checkableAttempts = parseCalendarAbsenceAttempts(details);
       throw Object.assign(new Error("Calendar approval conflict."), {
         code: "CALENDAR_APPROVAL_CONFLICT",
-        checkableAttempts: parseCalendarAbsenceAttempts(details),
+        checkableAttempts,
+        // Null means this could not be read, so nobody may promise a wait.
+        heldByEarlierConnection: checkableAttempts.length
+          ? false
+          : await readEarlierConnectionHold(client, row).catch((cause) => {
+              console.error("Earlier calendar approval check failed:", cause);
+              return null;
+            }),
       });
     }
     throw new Error(getSupabaseMessage(error));
@@ -283,7 +299,7 @@ export async function updateExternalWriteEventResultForAccessToken(
   auditEventId: string,
   row: {
     errorMessage: string | null;
-    resultStatus: "succeeded" | "failed";
+    resultStatus: "succeeded" | "failed" | "pending";
     resultSummary: Record<string, unknown>;
   },
 ) {
@@ -295,14 +311,22 @@ export async function updateExternalWriteEventResultForAccessToken(
     update: (values: Record<string, unknown>) => ExternalWriteUpdateChain;
   };
 
-  const { data, error } = await query
+  const update = query
     .update({
       error_message: row.errorMessage,
       result_status: row.resultStatus,
       result_summary_json: row.resultSummary,
     })
     .eq("id", auditEventId)
-    .eq("user_id", user.id)
+    .eq("user_id", user.id);
+  // A delayed claim may already have been settled by reconciliation.
+  const pendingOnly =
+    row.resultStatus === "pending" ||
+    (row.resultStatus === "failed" &&
+      row.resultSummary.provider_event_created === false);
+  const { data, error } = await (
+    pendingOnly ? update.eq("result_status", "pending") : update
+  )
     .select(externalWriteEventColumns)
     .single();
 

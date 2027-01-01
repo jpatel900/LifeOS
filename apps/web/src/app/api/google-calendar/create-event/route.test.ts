@@ -1,3 +1,5 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -151,6 +153,23 @@ function request(
     },
     body: JSON.stringify(body),
   });
+}
+
+/** The account half runs in Postgres, so these tests read its source. */
+function latestPlacementFunction() {
+  const folder = resolve(__dirname, "../../../../../../../supabase/migrations");
+  const sql = readdirSync(folder)
+    .filter((file) => file.endsWith(".sql"))
+    .sort()
+    .map((file) => readFileSync(resolve(folder, file), "utf8"))
+    .join("\n")
+    .replace(/--[^\n]*/g, " ")
+    .replace(/\s+/g, " ");
+  return sql.slice(
+    sql.lastIndexOf(
+      "create or replace function public.record_google_calendar_placement(",
+    ),
+  );
 }
 
 describe("google-calendar create-event route", () => {
@@ -325,6 +344,7 @@ describe("google-calendar create-event route", () => {
 
     it.each([
       { connectedAt: "2026-05-08T00:00:00.000Z" },
+      { connectedAt: "2026-05-09T00:00:00.000001Z" },
       { calendarId: "different-calendar" },
       { connectionId: "550e8400-e29b-41d4-a716-446655440999" },
     ])("never probes a different origin: %j", async (differentOrigin) => {
@@ -341,6 +361,7 @@ describe("google-calendar create-event route", () => {
       mocks.isProposalEventGoneFromGoogle.mockResolvedValue(true);
       const response = await approve();
       expect(response.status).toBe(409);
+      expect((await response.json()).error).toContain("stays locked");
       expect(mocks.isProposalEventGoneFromGoogle).not.toHaveBeenCalled();
       expect(
         mocks.insertGoogleCalendarEventForConnection,
@@ -402,7 +423,7 @@ describe("google-calendar create-event route", () => {
         }),
       );
 
-    it("approves a later time after reconciling a crashed insert and rechecking its 404", async () => {
+    it("keeps a second tab from reserving a later time after the first insert's 404", async () => {
       const {
         reconcilePendingGoogleCalendarInsertAuditsForAccessToken: reconcile,
       } = await import("@/lib/externalWrites/reconciliation");
@@ -451,8 +472,8 @@ describe("google-calendar create-event route", () => {
       // Model the claim RPC boundary. Pending attempts cannot be vouched absent.
       mocks.claimGoogleCalendarApprovalForAccessToken.mockImplementation(
         async (_, claim) => {
-          if (audit.result_status !== "failed")
-            throw new Error("insert pending");
+          if (audit.result_status === "pending")
+            throw Object.assign(conflict(), { checkableAttempts: [] });
           if (!claim.absentAttemptIds?.includes(auditId)) throw conflict();
           return { id: "550e8400-e29b-41d4-a716-446655440701" };
         },
@@ -474,12 +495,17 @@ describe("google-calendar create-event route", () => {
           await reconcile("synthetic", {
             now: () => new Date("2026-05-09T12:00:00Z"),
           }),
-        ).toEqual({ checked: 1, failed: 1, leftPending: 0, succeeded: 0 });
-        expect((await approve()).status).toBe(200);
-        expect(read).toHaveBeenCalledTimes(2);
+        ).toEqual({ checked: 1, failed: 0, leftPending: 1, succeeded: 0 });
+        expect(audit.result_status).toBe("pending");
+        expect((await approve()).status).toBe(409);
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(mocks.isProposalEventGoneFromGoogle).not.toHaveBeenCalled();
+        expect(
+          mocks.claimGoogleCalendarApprovalForAccessToken,
+        ).toHaveBeenCalledTimes(1);
         expect(
           mocks.insertGoogleCalendarEventForConnection,
-        ).toHaveBeenCalledTimes(1);
+        ).not.toHaveBeenCalled();
       } finally {
         vi.unstubAllGlobals();
       }
@@ -515,6 +541,9 @@ describe("google-calendar create-event route", () => {
       mocks.isProposalEventGoneFromGoogle.mockResolvedValue(false);
       const response = await approve();
       expect(response.status).toBe(409);
+      expect((await response.json()).error).toContain(
+        "cancel that event first",
+      );
       expect(
         mocks.claimGoogleCalendarApprovalForAccessToken,
       ).toHaveBeenCalledTimes(1);
@@ -615,6 +644,73 @@ describe("google-calendar create-event route", () => {
     expect(mocks.insertGoogleCalendarEventForConnection).not.toHaveBeenCalled();
   });
 
+  it("reports a late success without recommending another approval for a closed plan", async () => {
+    mocks.recordGoogleCalendarPlacementForAccessToken.mockRejectedValueOnce(
+      Object.assign(new Error("Placement closed"), { code: "PCA01" }),
+    );
+    const response = await POST(
+      request({
+        proposal_id: proposal.id,
+        approved: true,
+        approved_start: proposal.proposed_start,
+        approved_end: proposal.proposed_end,
+      }),
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      ok: false,
+      google_event_created: true,
+      error: expect.stringContaining("check Google Calendar"),
+    });
+    expect(mocks.insertGoogleCalendarEventForConnection).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(
+      mocks.updateExternalWriteEventResultForAccessToken,
+    ).toHaveBeenCalledExactlyOnceWith(
+      "supabase-access-token",
+      "550e8400-e29b-41d4-a716-446655440701",
+      expect.objectContaining({
+        resultStatus: "succeeded",
+        resultSummary: expect.objectContaining({
+          follow_up: "proposal_closed",
+          google_event_id_stored: false,
+        }),
+      }),
+    );
+  });
+
+  it.each([
+    ["rejected", 409, "created after this plan closed"],
+    ["superseded", 409, "created after this plan closed"],
+    ["accepted", 502, "Approve it again to finish"],
+  ])(
+    "only suggests approving again if the draft is still there (%s)",
+    async (status, expectedStatus, words) => {
+      // The draft changes while Google answers. The account then refuses with
+      // the code that the placement function in the newest migration gives.
+      const refusal =
+        latestPlacementFunction().match(
+          new RegExp(
+            `status in \\([^)]*'${status}'[^)]*\\) then raise exception using errcode = '(\\w+)'`,
+          ),
+        )?.[1] ?? "P0001";
+      mocks.recordGoogleCalendarPlacementForAccessToken.mockRejectedValueOnce(
+        Object.assign(new Error("Placement refused"), { code: refusal }),
+      );
+      const response = await POST(
+        request({
+          proposal_id: proposal.id,
+          approved: true,
+          approved_start: proposal.proposed_start,
+          approved_end: proposal.proposed_end,
+        }),
+      );
+      expect(response.status).toBe(expectedStatus);
+      expect((await response.json()).error).toContain(words);
+    },
+  );
+
   it("fails closed before Google if the durable claim cannot be saved", async () => {
     mocks.claimGoogleCalendarApprovalForAccessToken.mockRejectedValue(
       new Error("database unavailable"),
@@ -633,6 +729,54 @@ describe("google-calendar create-event route", () => {
       mocks.updateExternalWriteEventResultForAccessToken,
     ).not.toHaveBeenCalled();
   });
+
+  it.each(["approval expired", "start passed"])(
+    "does not dispatch a delayed claim after the %s",
+    async (reason) => {
+      const elapsed = vi.spyOn(performance, "now").mockReturnValue(0);
+      try {
+        mocks.claimGoogleCalendarApprovalForAccessToken.mockImplementationOnce(
+          async () => {
+            if (reason === "approval expired") {
+              elapsed.mockReturnValue(60 * 60 * 1000);
+            } else {
+              vi.mocked(Date.now).mockReturnValue(
+                Date.parse(proposal.proposed_start),
+              );
+            }
+            return { id: "550e8400-e29b-41d4-a716-446655440701" };
+          },
+        );
+        const response = await POST(
+          request({
+            proposal_id: proposal.id,
+            approved: true,
+            approved_start: proposal.proposed_start,
+            approved_end: proposal.proposed_end,
+          }),
+        );
+        expect(response.status).toBe(409);
+        expect((await response.json()).error).toContain("took too long");
+        expect(
+          mocks.insertGoogleCalendarEventForConnection,
+        ).not.toHaveBeenCalled();
+        expect(
+          mocks.updateExternalWriteEventResultForAccessToken,
+        ).toHaveBeenCalledWith(
+          "supabase-access-token",
+          "550e8400-e29b-41d4-a716-446655440701",
+          expect.objectContaining({
+            resultStatus: "failed",
+            resultSummary: expect.objectContaining({
+              provider_event_created: false,
+            }),
+          }),
+        );
+      } finally {
+        elapsed.mockRestore();
+      }
+    },
+  );
 
   // Review fix: a Google sign-in that cannot be refreshed means no request
   // reached Google. Reserving the approval first would keep the task blocked
@@ -682,16 +826,23 @@ describe("google-calendar create-event route", () => {
         }),
       );
       expect(response.status).toBe(502);
-      const [, , result] =
-        mocks.updateExternalWriteEventResultForAccessToken.mock.calls[0]!;
-      expect(result.resultStatus).toBe("failed");
       if (definitive) {
+        const [, , result] =
+          mocks.updateExternalWriteEventResultForAccessToken.mock.calls[0]!;
+        expect(result.resultStatus).toBe("failed");
         expect(result.resultSummary).toMatchObject({
           provider_event_created: false,
         });
       } else {
-        expect(result.resultSummary).not.toHaveProperty(
-          "provider_event_created",
+        expect(
+          mocks.updateExternalWriteEventResultForAccessToken,
+        ).toHaveBeenCalledExactlyOnceWith(
+          "supabase-access-token",
+          "550e8400-e29b-41d4-a716-446655440701",
+          expect.objectContaining({
+            resultStatus: "pending",
+            resultSummary: { provider_reply_uncertain: true },
+          }),
         );
       }
     },
@@ -853,7 +1004,7 @@ describe("google-calendar create-event route", () => {
     );
   });
 
-  it("logs a failed external write and preserves the local proposal", async () => {
+  it("keeps the original claim pending when Google might have received the write", async () => {
     mocks.insertGoogleCalendarEventForConnection.mockRejectedValue(
       new Error("Google Calendar event insert failed."),
     );
@@ -870,22 +1021,18 @@ describe("google-calendar create-event route", () => {
 
     expect(response.status).toBe(502);
     expect(body.ok).toBe(false);
-    expect(body.error).toBe(
-      "Google Calendar write failed. Local proposal data is unchanged. Review connection status and retry.",
-    );
+    expect(body.error).toContain("couldn’t confirm");
+    expect(body.error).toContain("Approve Google event");
+    expect(body.error).toContain("same time");
     expect(
       mocks.recordGoogleCalendarPlacementForAccessToken,
     ).not.toHaveBeenCalled();
     expect(
       mocks.updateExternalWriteEventResultForAccessToken,
-    ).toHaveBeenCalledWith(
+    ).toHaveBeenCalledExactlyOnceWith(
       "supabase-access-token",
       "550e8400-e29b-41d4-a716-446655440701",
-      expect.objectContaining({
-        errorMessage:
-          "Google Calendar write failed. Local proposal data is unchanged. Review connection status and retry.",
-        resultStatus: "failed",
-      }),
+      expect.objectContaining({ resultStatus: "pending" }),
     );
   });
 
@@ -963,6 +1110,37 @@ describe("google-calendar create-event route", () => {
     );
   });
 
+  it.each(["cancelled", "completed", "missed"])(
+    "refuses a stale tab's approval after a local block is %s",
+    async (status) => {
+      mocks.getTimeBlockProposalForAccessToken.mockResolvedValue({
+        ...proposal,
+        status: "accepted",
+      });
+      mocks.getCalendarBlockForProposalForAccessToken.mockResolvedValue({
+        ...block,
+        google_event_id: null,
+        status,
+      });
+      const response = await POST(
+        request({
+          proposal_id: proposal.id,
+          approved: true,
+          approved_start: proposal.proposed_start,
+          approved_end: proposal.proposed_end,
+        }),
+      );
+      expect(response.status).toBe(409);
+      expect((await response.json()).error).toContain("no longer on your plan");
+      expect(
+        mocks.claimGoogleCalendarApprovalForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.insertGoogleCalendarEventForConnection,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
   it("blocks duplicate event creation when a google_event_id already exists", async () => {
     mocks.getCalendarBlockForProposalForAccessToken.mockResolvedValue(block);
 
@@ -1001,11 +1179,56 @@ describe("google-calendar create-event route", () => {
 
     expect(response.status).toBe(409);
     expect(body.error).toContain("conflicts with an earlier approval");
+    expect(body.error).toContain("Approve Google event");
+    expect(body.error).toContain("Drop it");
+    expect(body.error).toContain("reopen Plan an hour");
     expect(
       mocks.claimGoogleCalendarApprovalForAccessToken,
     ).toHaveBeenCalledTimes(1);
     expect(mocks.insertGoogleCalendarEventForConnection).not.toHaveBeenCalled();
   });
+
+  it.each([
+    [
+      "finished",
+      ["stays locked", "before you last reconnected", "second event"],
+    ],
+    [
+      "pending",
+      ["may stay locked", "before you last reconnected", "hasn’t confirmed"],
+    ],
+    [null, ["couldn’t check an earlier approval", "nothing was sent"]],
+  ])(
+    "does not promise that waiting helps after a reconnect (%s)",
+    async (heldByEarlierConnection, words) => {
+      mocks.claimGoogleCalendarApprovalForAccessToken.mockRejectedValue(
+        Object.assign(new Error("Calendar approval conflict"), {
+          code: "CALENDAR_APPROVAL_CONFLICT",
+          checkableAttempts: [],
+          heldByEarlierConnection,
+        }),
+      );
+      const response = await POST(
+        request({
+          proposal_id: proposal.id,
+          approved: true,
+          approved_start: proposal.proposed_start,
+          approved_end: proposal.proposed_end,
+        }),
+      );
+      const { error } = await response.json();
+      expect(response.status).toBe(409);
+      for (const word of words) expect(error).toContain(word);
+      expect(error).toContain("You can still plan this task in LifeOS");
+      expect(error).not.toMatch(/hour/);
+      expect(
+        mocks.insertGoogleCalendarEventForConnection,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).not.toHaveBeenCalled();
+    },
+  );
 
   it("refuses when the approved time is not the time the account holds (calendar hunt #4)", async () => {
     const response = await POST(

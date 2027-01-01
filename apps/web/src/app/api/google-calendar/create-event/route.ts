@@ -10,8 +10,14 @@ import {
   GoogleCalendarInsertRejectedError,
   insertGoogleCalendarEventForConnection,
   isProposalEventGoneFromGoogle,
+  isSameCalendarInstant,
   resolveGoogleCalendarWriteAccessToken,
 } from "@/lib/googleCalendar/events";
+import {
+  EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS,
+  isClosedLocalBlock,
+  isEligibleProposalStatus,
+} from "@/lib/externalWrites/calendarApproval";
 import {
   claimGoogleCalendarApprovalForAccessToken,
   type CalendarAbsenceAttempt,
@@ -28,6 +34,7 @@ import {
   isRequestValidationError,
   logGoogleCalendarRouteFailure,
 } from "@/lib/googleCalendar/routeErrors";
+import { GOOGLE_EVENT_UNCONFIRMED } from "@/lib/statusVocabulary";
 import { requireSupabaseServerUser } from "@/lib/supabase/server";
 
 function readBearerToken(request: Request) {
@@ -60,10 +67,31 @@ function mapCreateEventFailure(error: unknown) {
     "code" in error &&
     error.code === "CALENDAR_APPROVAL_CONFLICT"
   ) {
+    const held =
+      "heldByEarlierConnection" in error
+        ? error.heldByEarlierConnection
+        : false;
+    if (held === "finished" || held === "pending") {
+      const lock =
+        held === "finished"
+          ? "This task stays locked for Google Calendar. It was approved before you last reconnected, so approving it again could add a second event."
+          : "This task may stay locked for Google Calendar. It was approved before you last reconnected, and LifeOS hasn’t confirmed that event yet.";
+      return {
+        status: 409,
+        error: `${lock} You can still plan this task in LifeOS. To have it in Google Calendar, check there first, then add it yourself.`,
+      };
+    }
+    if (held === null) {
+      return {
+        status: 409,
+        error:
+          "LifeOS couldn’t check an earlier approval for this task, so nothing was sent to Google Calendar. Try again in a moment. You can still plan this task in LifeOS.",
+      };
+    }
     return {
       status: 409,
       error:
-        "This calendar approval conflicts with an earlier approval or its saved details changed. Review the earlier event on its original Google Calendar. Reconnecting does not clear an unresolved approval. Local planning remains available.",
+        "This time conflicts with an earlier approval or the saved details changed. To retry the same time, press “Approve Google event” in Plan. To switch, check the original Google Calendar and choose “Drop it” on the old draft if shown. Then reopen Plan an hour after the last attempt and approve the new time.",
     };
   }
   // W3-16 #2: approving again after "on Google, not saved here" found the
@@ -117,14 +145,21 @@ function mapCreateEventFailure(error: unknown) {
   };
 }
 
-function sameInstant(left: string, right: string) {
-  const a = new Date(left).getTime();
-  const b = new Date(right).getTime();
-  return Number.isFinite(a) && a === b;
-}
-
-function isEligibleProposalStatus(status: string) {
-  return status === "proposed" || status === "edited" || status === "accepted";
+// Only this attempt is known not to have created an event. Earlier attempts
+// still require their own evidence before another time can be approved.
+async function closeUnsentAttempt(
+  accessToken: string,
+  auditId: string,
+  errorMessage: string,
+) {
+  await updateExternalWriteEventResultForAccessToken(accessToken, auditId, {
+    errorMessage,
+    resultStatus: "failed",
+    resultSummary: {
+      google_event_id_stored: false,
+      provider_event_created: false,
+    },
+  }).catch(() => null);
 }
 
 export async function POST(request: Request) {
@@ -152,6 +187,7 @@ export async function POST(request: Request) {
   }
 
   let auditEventId: string | null = null;
+  let awaitingInsert = false;
 
   try {
     const { user } = await requireSupabaseServerUser(accessToken);
@@ -185,7 +221,10 @@ export async function POST(request: Request) {
     if (
       !connection.connected_at ||
       !connection.credential_verified_at ||
-      !sameInstant(connection.credential_verified_at, connection.connected_at)
+      !isSameCalendarInstant(
+        connection.credential_verified_at,
+        connection.connected_at,
+      )
     ) {
       return NextResponse.json(
         {
@@ -232,8 +271,8 @@ export async function POST(request: Request) {
     // A local "Move later" that has not reached the account yet would
     // otherwise send the account's older time.
     if (
-      !sameInstant(input.approved_start, proposal.proposed_start) ||
-      !sameInstant(input.approved_end, proposal.proposed_end)
+      !isSameCalendarInstant(input.approved_start, proposal.proposed_start) ||
+      !isSameCalendarInstant(input.approved_end, proposal.proposed_end)
     ) {
       return NextResponse.json(
         {
@@ -261,6 +300,17 @@ export async function POST(request: Request) {
       proposal.id,
     );
 
+    if (isClosedLocalBlock(existingBlock)) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "This time is no longer on your plan. Choose a new time in Plan, then press “Approve Google event”.",
+        },
+        { status: 409 },
+      );
+    }
+
     if (existingBlock?.google_event_id) {
       return NextResponse.json(
         {
@@ -278,6 +328,16 @@ export async function POST(request: Request) {
     const task = proposal.task_id
       ? await getTaskForAccessToken(accessToken, proposal.task_id)
       : null;
+    if (task && ["done", "dropped", "archived"].includes(task.status)) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "This task is closed. Reopen it before approving a calendar event.",
+        },
+        { status: 409 },
+      );
+    }
     const title = task?.title ?? "LifeOS time block";
 
     if (
@@ -319,6 +379,7 @@ export async function POST(request: Request) {
       },
       userId: user.id,
     };
+    const claimStarted = performance.now();
     let auditEvent;
     try {
       auditEvent = await claimGoogleCalendarApprovalForAccessToken(
@@ -345,10 +406,15 @@ export async function POST(request: Request) {
             attempt.connectionId !== connection.id ||
             attempt.calendarId !== connection.calendar_id ||
             !connection.connected_at ||
-            !sameInstant(attempt.connectedAt, connection.connected_at),
+            !isSameCalendarInstant(
+              attempt.connectedAt,
+              connection.connected_at,
+            ),
         )
       )
-        throw error;
+        throw Object.assign(error as Error, {
+          heldByEarlierConnection: "finished",
+        });
       for (const siblingId of new Set(
         checkable.map((attempt) => attempt.proposalId),
       )) {
@@ -358,7 +424,16 @@ export async function POST(request: Request) {
           providerAccessToken,
           supabaseAccessToken: accessToken,
         });
-        if (!gone) throw error;
+        if (!gone) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error:
+                "Check the original Google Calendar. If the earlier event is still there and you want to change times, cancel that event first. Then press “Approve Google event” for the new time in Plan.",
+            },
+            { status: 409 },
+          );
+        }
       }
       auditEvent = await claimGoogleCalendarApprovalForAccessToken(
         accessToken,
@@ -370,6 +445,21 @@ export async function POST(request: Request) {
     }
     auditEventId = auditEvent.id;
 
+    // A stalled claim reply can arrive after reconciliation has released it.
+    // Never start a POST that late, or after the approved start has passed.
+    if (
+      !recoverOnly &&
+      (performance.now() - claimStarted >=
+        EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS ||
+        Date.parse(proposal.proposed_start) <= Date.now())
+    ) {
+      const error =
+        "This approval took too long. Reopen Plan, choose a future time and press “Approve Google event” again.";
+      await closeUnsentAttempt(accessToken, auditEventId, error);
+      return NextResponse.json({ ok: false, error }, { status: 409 });
+    }
+
+    awaitingInsert = !recoverOnly;
     const insertResult = await insertGoogleCalendarEventForConnection({
       recoverOnly,
       connection,
@@ -383,6 +473,7 @@ export async function POST(request: Request) {
       timezone: input.timezone,
       title,
     });
+    awaitingInsert = false;
 
     // Calendar hunt #6: from here on the Google write HAS happened. Nothing
     // below may log it as failed or tell the person their calendar is
@@ -399,7 +490,9 @@ export async function POST(request: Request) {
         proposal.id,
         insertResult.googleEventId,
       );
-    } catch {
+    } catch (error) {
+      const closed =
+        error instanceof Error && "code" in error && error.code === "PCA01";
       await updateExternalWriteEventResultForAccessToken(
         accessToken,
         auditEvent.id,
@@ -407,7 +500,7 @@ export async function POST(request: Request) {
           errorMessage: null,
           resultStatus: "succeeded",
           resultSummary: {
-            follow_up: "account_record_failed",
+            follow_up: closed ? "proposal_closed" : "account_record_failed",
             google_event_etag: insertResult.googleEventEtag,
             google_event_id_stored: false,
             google_event_snapshot: insertResult.eventSnapshot,
@@ -420,10 +513,11 @@ export async function POST(request: Request) {
         {
           ok: false,
           google_event_created: true,
-          error:
-            "The event is on your Google Calendar, but LifeOS couldn't finish saving it here. Approve it again to finish — that won't add a second event.",
+          error: closed
+            ? "The event was created after this plan closed. Please check Google Calendar and remove it there if you no longer need it."
+            : "The event is on your Google Calendar, but LifeOS couldn't finish saving it here. Approve it again to finish — that won't add a second event.",
         },
-        { status: 502 },
+        { status: closed ? 409 : 502 },
       );
     }
 
@@ -458,21 +552,27 @@ export async function POST(request: Request) {
   } catch (error) {
     const failure = mapCreateEventFailure(error);
 
-    if (auditEventId) {
+    // The pending claim is already durable. A lost response, timeout, 5xx
+    // or inconclusive recovery read cannot establish that Google refused it.
+    const gone =
+      error instanceof GoogleCalendarExistingEventMismatchError && error.gone;
+    if (
+      auditEventId &&
+      (error instanceof GoogleCalendarInsertRejectedError || gone)
+    ) {
+      await closeUnsentAttempt(accessToken, auditEventId, failure.error);
+    } else if (
+      auditEventId &&
+      awaitingInsert &&
+      !(error instanceof GoogleCalendarExistingEventMismatchError)
+    ) {
       await updateExternalWriteEventResultForAccessToken(
         accessToken,
         auditEventId,
         {
-          errorMessage: failure.error,
-          resultStatus: "failed",
-          resultSummary: {
-            google_event_id_stored: false,
-            // Only a definitive Google refusal proves no event exists. The
-            // claim RPC then stops reserving the task for this attempt.
-            ...(error instanceof GoogleCalendarInsertRejectedError
-              ? { provider_event_created: false }
-              : {}),
-          },
+          errorMessage: "Google Calendar did not confirm the write.",
+          resultStatus: "pending",
+          resultSummary: { provider_reply_uncertain: true },
         },
       ).catch(() => null);
     }
@@ -480,11 +580,13 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         ok: false,
-        ...(error instanceof GoogleCalendarExistingEventMismatchError &&
-        error.gone
-          ? { google_event_gone: true }
-          : {}),
-        error: failure.error,
+        ...(gone ? { google_event_gone: true } : {}),
+        error:
+          auditEventId &&
+          failure.status === 502 &&
+          !(error instanceof GoogleCalendarInsertRejectedError)
+            ? GOOGLE_EVENT_UNCONFIRMED
+            : failure.error,
       },
       { status: failure.status },
     );

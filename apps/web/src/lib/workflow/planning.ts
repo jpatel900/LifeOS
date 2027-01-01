@@ -354,13 +354,19 @@ export function applyGoogleCalendarWriteResult(
   state: WorkflowState,
   proposalId: string,
   googleEventId: string,
+  approved?: Phase2TimeBlockProposal,
 ): WorkflowState {
   const proposal = state.timeBlockProposals.find(
     (item) => item.id === proposalId,
   );
   if (
     !proposal ||
-    !["proposed", "edited", "accepted"].includes(proposal.status)
+    !["proposed", "edited", "accepted"].includes(proposal.status) ||
+    (approved &&
+      (approved.user_id !== proposal.user_id ||
+        approved.task_id !== proposal.task_id ||
+        approved.proposed_start !== proposal.proposed_start ||
+        approved.proposed_end !== proposal.proposed_end))
   ) {
     return state;
   }
@@ -370,6 +376,15 @@ export function applyGoogleCalendarWriteResult(
   const existingBlock = state.calendarBlocks.find(
     (block) => block.proposal_id === proposal.id,
   );
+  // The response may outlive an unplan, a completion or another tab's save.
+  // Mirroring it twice must not supersede proposals made since that save.
+  if (
+    (task && ["done", "dropped", "archived"].includes(task.status)) ||
+    existingBlock?.google_event_id ||
+    (existingBlock && !["scheduled", "running"].includes(existingBlock.status))
+  ) {
+    return state;
+  }
   const block: Phase2MockCalendarBlock = existingBlock
     ? {
         ...existingBlock,

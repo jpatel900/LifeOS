@@ -758,6 +758,26 @@ Statuses:
 Purpose: audit log for attempted or completed external writes. Phase 7B creates
 the table but does not add Google API calls.
 
+For Google event inserts, a lost response keeps the audit `pending`. Only a
+definite refusal records `provider_event_created: false`. Retrying the same
+approval reuses its Google event ID. A verified live event can repair a
+missing placement. A closed proposal, block or task stays closed.
+
+After one hour, a matching cancellation or a missing event for a time that
+can no longer be approved can make the attempt `failed` with a
+`release_reason`. This requires the original verified connection and
+calendar. After a reconnect, a missing event cannot be told apart from an
+event on the earlier calendar. The task then stays reserved, and the approval
+route says so instead of asking the person to wait. A different approval must
+check Google again and present the exact
+finished attempt IDs to the
+[claim transaction](../supabase/migrations/20261025130000_bind_calendar_absence_evidence.sql).
+Its existing exception for completed or missed Google blocks still applies.
+The [insert guard](../supabase/migrations/20270101090000_guard_uncertain_calendar_inserts.sql)
+checks the window on the database clock and rejects stale changes to a
+confirmed result. A very late provider request can still arrive after both
+negative reads.
+
 | Column               | Type          |
 | -------------------- | ------------- |
 | id                   | uuid pk       |

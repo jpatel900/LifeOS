@@ -4,6 +4,8 @@ import {
   applyGoogleCalendarCancelResult,
   applyGoogleCalendarWriteResult,
   rejectProposal,
+  unplanTask,
+  updateProposal,
 } from "@/lib/workflow";
 import {
   acceptLatestDraft,
@@ -65,6 +67,61 @@ describe("applyGoogleCalendarWriteResult", () => {
     expect(blocks).toHaveLength(1);
     expect(blocks[0].id).toBe(localBlock?.id);
     expect(blocks[0].google_event_id).toBe(GOOGLE_EVENT_ID);
+  });
+
+  it("keeps an unplanned block off the rail when a successful answer reaches the tab late", () => {
+    const state = stateWithOpenProposal();
+    const proposal = state.timeBlockProposals[0];
+    const placed = acceptProposal(state, proposal.id);
+    const block = placed.calendarBlocks.find(
+      (item) => item.proposal_id === proposal.id,
+    )!;
+    const current = unplanTask(placed, block.id);
+    expect(
+      current.calendarBlocks.find((item) => item.id === block.id)?.status,
+    ).toBe("cancelled");
+    expect(
+      applyGoogleCalendarWriteResult(current, proposal.id, GOOGLE_EVENT_ID),
+    ).toBe(current);
+  });
+
+  it("does not apply an earlier answer to a newly edited time", () => {
+    const state = stateWithOpenProposal();
+    const proposal = state.timeBlockProposals[0];
+    const edited = updateProposal(state, proposal.id, {
+      proposed_start: "2099-01-01T10:00:00Z",
+      proposed_end: "2099-01-01T11:00:00Z",
+      rationale: "A later time",
+    });
+    expect(edited.timeBlockProposals[0].status).toBe("edited");
+    expect(
+      applyGoogleCalendarWriteResult(
+        edited,
+        proposal.id,
+        GOOGLE_EVENT_ID,
+        proposal,
+      ),
+    ).toBe(edited);
+  });
+
+  it("treats a repeat answer as a receipt, even after the block was cancelled", () => {
+    const state = stateWithOpenProposal();
+    const proposal = state.timeBlockProposals[0];
+    const placed = applyGoogleCalendarWriteResult(
+      state,
+      proposal.id,
+      GOOGLE_EVENT_ID,
+    );
+    expect(
+      applyGoogleCalendarWriteResult(placed, proposal.id, GOOGLE_EVENT_ID),
+    ).toBe(placed);
+    const cancelled = applyGoogleCalendarCancelResult(
+      placed,
+      placed.calendarBlocks[0].id,
+    );
+    expect(
+      applyGoogleCalendarWriteResult(cancelled, proposal.id, GOOGLE_EVENT_ID),
+    ).toBe(cancelled);
   });
 
   it("leaves state unchanged for rejected or unknown proposals", () => {

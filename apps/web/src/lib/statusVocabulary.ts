@@ -261,6 +261,17 @@ export const GOOGLE_CALENDAR_NOT_SET_UP =
   "Google Calendar isn't set up on LifeOS yet. Local planning still works without it.";
 
 /**
+ * An approved Google request whose answer never arrived or could not be read.
+ * Google may have carried it out, so neither text may say it failed. The
+ * route and the browser share the first one: either can lose the answer.
+ */
+export const GOOGLE_EVENT_UNCONFIRMED =
+  "LifeOS couldn’t confirm whether Google saved this event. In Plan, press “Approve Google event” again for the same time. This won’t add a second event.";
+
+export const GOOGLE_CANCEL_UNCONFIRMED =
+  "LifeOS couldn’t confirm whether Google cancelled this event. Check Google Calendar, or press “Cancel Google event” again.";
+
+/**
  * The two Google blockers that are really the SAVED_ON_THIS_DEVICE state in
  * disguise (#692 Slice B, `workflowContext/calendarApproval.ts`).
  *

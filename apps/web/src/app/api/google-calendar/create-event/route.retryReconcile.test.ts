@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   getTimeBlockProposalForAccessToken: vi.fn(),
   recordGoogleCalendarPlacementForAccessToken: vi.fn(),
   requireSupabaseServerUser: vi.fn(),
+  requireSupabaseServiceRoleClient: vi.fn(),
   resolveGoogleCalendarAccessToken: vi.fn(),
   updateExternalWriteEventResultForAccessToken: vi.fn(),
 }));
@@ -63,8 +64,10 @@ vi.mock("@/lib/planning/server", () => ({
 
 vi.mock("@/lib/supabase/server", () => ({
   requireSupabaseServerUser: mocks.requireSupabaseServerUser,
+  requireSupabaseServiceRoleClient: mocks.requireSupabaseServiceRoleClient,
 }));
 
+import { reconcilePendingGoogleCalendarInsertAuditsForAccessToken } from "@/lib/externalWrites/reconciliation";
 import { POST } from "./route";
 
 const user = { id: "550e8400-e29b-41d4-a716-446655440001" };
@@ -116,8 +119,15 @@ type FakeEvent = {
   extendedProperties: { private: Record<string, string> };
 };
 
-/** In-memory Google Calendar: insert and read only, like the real API. */
-function fakeGoogleCalendar() {
+/**
+ * In-memory Google Calendar: insert and read only, like the real API. It keeps
+ * whole seconds, so a test cannot pass only because its own time came back.
+ */
+function fakeGoogleCalendar(toSecond: "floor" | "round" = "floor") {
+  const stored = (time: string) =>
+    new Date(Math[toSecond](Date.parse(time) / 1000) * 1000)
+      .toISOString()
+      .replace(".000Z", "Z");
   const events = new Map<string, FakeEvent>();
   const requests: Array<{ method: string; url: string }> = [];
   let revision = 1;
@@ -146,8 +156,8 @@ function fakeGoogleCalendar() {
         id: body.id,
         etag: `"etag-${revision++}"`,
         status: "confirmed",
-        start: { dateTime: body.start.dateTime },
-        end: { dateTime: body.end.dateTime },
+        start: { dateTime: stored(body.start.dateTime) },
+        end: { dateTime: stored(body.end.dateTime) },
         extendedProperties: body.extendedProperties,
       };
       events.set(event.id, event);
@@ -170,8 +180,8 @@ function fakeGoogleCalendar() {
       events.set(EVENT_ID, {
         ...event,
         etag: `"etag-${revision++}"`,
-        start: { dateTime: start },
-        end: { dateTime: end },
+        start: { dateTime: stored(start) },
+        end: { dateTime: stored(end) },
       });
     },
     cancel() {
@@ -185,7 +195,7 @@ function fakeGoogleCalendar() {
   };
 }
 
-function approveRequest() {
+function approveRequest(approved = proposal) {
   return new Request("http://localhost/api/google-calendar/create-event", {
     method: "POST",
     headers: {
@@ -193,10 +203,10 @@ function approveRequest() {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      proposal_id: proposal.id,
+      proposal_id: approved.id,
       approved: true,
-      approved_start: T1_START,
-      approved_end: T1_END,
+      approved_start: approved.proposed_start,
+      approved_end: approved.proposed_end,
       timezone: "America/Toronto",
     }),
   });
@@ -238,7 +248,7 @@ describe("create-event retry after a partial success (W3-16 #2)", () => {
   let google: ReturnType<typeof fakeGoogleCalendar>;
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     const clock = vi
       .spyOn(Date, "now")
       .mockReturnValue(Date.parse(T1_START) - 60_000);
@@ -277,6 +287,7 @@ describe("create-event retry after a partial success (W3-16 #2)", () => {
     );
     return () => {
       clock.mockRestore();
+      vi.unstubAllGlobals();
     };
   });
 
@@ -286,6 +297,12 @@ describe("create-event retry after a partial success (W3-16 #2)", () => {
       await firstApprovalWithAccountSaveFailure();
       if (change === "cancelled") google.cancel();
       else google.moveTo(T2_START, T2_END);
+      const retryId = "550e8400-e29b-41d4-a716-446655440702";
+      mocks.claimGoogleCalendarApprovalForAccessToken.mockResolvedValueOnce({
+        id: retryId,
+      });
+      const update = mocks.updateExternalWriteEventResultForAccessToken;
+      update.mockClear();
       const request = approveRequest();
       request.headers.set("X-LifeOS-Recover-Only", "1");
       const response = await POST(request);
@@ -293,10 +310,65 @@ describe("create-event retry after a partial success (W3-16 #2)", () => {
       expect((await response.json()).google_event_gone === true).toBe(
         change === "cancelled",
       );
+      if (change === "cancelled") {
+        expect(update).toHaveBeenCalledTimes(1);
+        expect(update).toHaveBeenCalledWith(
+          expect.any(String),
+          retryId,
+          expect.objectContaining({
+            resultStatus: "failed",
+            resultSummary: expect.objectContaining({
+              provider_event_created: false,
+            }),
+          }),
+        );
+      } else {
+        expect(update).not.toHaveBeenCalled();
+      }
       expect(google.requests.map(({ method }) => method)).toEqual([
         "POST",
         "GET",
       ]);
+    },
+  );
+
+  it("sends just one insert for one approval even if its successful answer is lost", async () => {
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      await google.fetchImpl(url, init);
+      throw new Error("Reply lost");
+    });
+    expect((await POST(approveRequest())).status).toBe(502);
+    expect(google.requests.map(({ method }) => method)).toEqual(["POST"]);
+    expect([...google.events.keys()]).toEqual([EVENT_ID]);
+    expect(
+      mocks.claimGoogleCalendarApprovalForAccessToken,
+    ).toHaveBeenCalledTimes(1);
+    // The lost reply is marked for the health rule. The claim stays pending.
+    expect(
+      mocks.updateExternalWriteEventResultForAccessToken,
+    ).toHaveBeenCalledExactlyOnceWith(
+      "supabase-access-token",
+      "550e8400-e29b-41d4-a716-446655440701",
+      expect.objectContaining({
+        resultStatus: "pending",
+        resultSummary: { provider_reply_uncertain: true },
+      }),
+    );
+  });
+
+  it.each(["done", "dropped", "archived"])(
+    "does not dispatch a stale approval when task status is %s",
+    async (status) => {
+      mocks.getTaskForAccessToken.mockResolvedValue({
+        id: proposal.task_id,
+        status,
+        title: "Fixture",
+      });
+      expect((await POST(approveRequest())).status).toBe(409);
+      expect(google.requests).toEqual([]);
+      expect(
+        mocks.claimGoogleCalendarApprovalForAccessToken,
+      ).not.toHaveBeenCalled();
     },
   );
 
@@ -317,6 +389,264 @@ describe("create-event retry after a partial success (W3-16 #2)", () => {
       mocks.recordGoogleCalendarPlacementForAccessToken,
     ).toHaveBeenLastCalledWith("supabase-access-token", proposal.id, EVENT_ID);
   });
+
+  describe.each(["floor", "round"] as const)(
+    "a planned time with milliseconds that Google keeps in whole seconds (%s)",
+    (toSecond) => {
+      const planned = {
+        ...proposal,
+        proposed_start: "2026-05-10T16:03:27.618Z",
+        proposed_end: "2026-05-10T17:03:27.618Z",
+      };
+      const pendingAudit = {
+        id: "550e8400-e29b-41d4-a716-446655440701",
+        user_id: user.id,
+        area_id: planned.area_id,
+        provider: "google_calendar",
+        operation: "calendar.events.insert",
+        target_type: "time_block_proposal",
+        target_id: planned.id,
+        request_summary_json: {
+          claim_connection_id: connection.id,
+          claim_connected_at: connection.connected_at,
+          calendar_id: connection.calendar_id,
+          proposed_start: planned.proposed_start,
+          proposed_end: planned.proposed_end,
+        },
+        result_summary_json: {},
+        result_status: "pending",
+        error_message: null,
+        created_at: "2026-05-10T14:00:00Z",
+      };
+      const poll = () =>
+        reconcilePendingGoogleCalendarInsertAuditsForAccessToken("synthetic");
+
+      beforeEach(async () => {
+        google = fakeGoogleCalendar(toSecond);
+        vi.stubGlobal("fetch", google.fetchImpl);
+        mocks.getTimeBlockProposalForAccessToken.mockResolvedValue(planned);
+        mocks.updateExternalWriteEventResultForAccessToken.mockImplementation(
+          async (_token, _id, result) => ({
+            result_status: result.resultStatus,
+          }),
+        );
+        mocks.requireSupabaseServiceRoleClient.mockReturnValue({
+          from: vi.fn().mockReturnThis(),
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          lte: vi.fn().mockReturnThis(),
+          order: async () => ({ data: [pendingAudit], error: null }),
+        });
+      });
+
+      it("accepts the first answer and a retry", async () => {
+        expect((await POST(approveRequest(planned))).status).toBe(200);
+        expect(google.events.get(EVENT_ID)?.start.dateTime).toBe(
+          toSecond === "floor"
+            ? "2026-05-10T16:03:27Z"
+            : "2026-05-10T16:03:28Z",
+        );
+        expect((await POST(approveRequest(planned))).status).toBe(200);
+        expect(google.requests.map(({ method }) => method)).toEqual([
+          "POST",
+          "POST",
+          "GET",
+        ]);
+        expect(google.events.size).toBe(1);
+      });
+
+      it("lets the poller settle a lost reply", async () => {
+        vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+          await google.fetchImpl(url, init);
+          throw new Error("Reply lost");
+        });
+        expect((await POST(approveRequest(planned))).status).toBe(502);
+        vi.stubGlobal("fetch", google.fetchImpl);
+        expect(await poll()).toEqual({
+          checked: 1,
+          failed: 0,
+          leftPending: 0,
+          succeeded: 1,
+        });
+      });
+
+      it("still sees a real move by one minute", async () => {
+        expect((await POST(approveRequest(planned))).status).toBe(200);
+        google.moveTo("2026-05-10T16:04:27.618Z", "2026-05-10T17:04:27.618Z");
+        const retry = await POST(approveRequest(planned));
+        expect(retry.status).toBe(409);
+        expect((await retry.json()).error).toContain("moved or cancelled");
+        expect(await poll()).toMatchObject({ leftPending: 1, succeeded: 0 });
+      });
+    },
+  );
+
+  it("reuses the approved ID when a timed-out POST arrives after the person's retry", async () => {
+    let sendLate!: () => Promise<Response>;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        sendLate = () => google.fetchImpl(url, init);
+        return new Response(null, { status: 408 });
+      }),
+    );
+    const first = await POST(approveRequest());
+    expect(first.status).toBe(502);
+    expect(google.events.size).toBe(0);
+    expect(
+      mocks.recordGoogleCalendarPlacementForAccessToken,
+    ).not.toHaveBeenCalled();
+    expect(
+      mocks.updateExternalWriteEventResultForAccessToken,
+    ).toHaveBeenCalledExactlyOnceWith(
+      "supabase-access-token",
+      "550e8400-e29b-41d4-a716-446655440701",
+      expect.objectContaining({ resultStatus: "pending" }),
+    );
+
+    vi.stubGlobal("fetch", google.fetchImpl);
+    mocks.claimGoogleCalendarApprovalForAccessToken.mockResolvedValueOnce({
+      id: "550e8400-e29b-41d4-a716-446655440702",
+    });
+    expect((await POST(approveRequest())).status).toBe(200);
+    expect((await sendLate()).status).toBe(409);
+    expect([...google.events.keys()]).toEqual([EVENT_ID]);
+    expect(
+      mocks.recordGoogleCalendarPlacementForAccessToken,
+    ).toHaveBeenCalledExactlyOnceWith(
+      "supabase-access-token",
+      proposal.id,
+      EVENT_ID,
+    );
+  });
+
+  it.each(["lost reply", "503", "408"])(
+    "blocks a new time after a %s and checks Google again after the old time is superseded",
+    async (failure) => {
+      const later = {
+        ...proposal,
+        id: "550e8400-e29b-41d4-a716-446655440502",
+        proposed_start: T2_START,
+        proposed_end: T2_END,
+      };
+      const audit = {
+        id: "550e8400-e29b-41d4-a716-446655440701",
+        user_id: user.id,
+        area_id: proposal.area_id,
+        provider: "google_calendar",
+        operation: "calendar.events.insert",
+        target_type: "time_block_proposal",
+        target_id: proposal.id,
+        request_summary_json: {
+          claim_task_id: proposal.task_id,
+          claim_connection_id: connection.id,
+          claim_connected_at: connection.connected_at,
+          calendar_id: connection.calendar_id,
+          proposed_start: T1_START,
+          proposed_end: T1_END,
+        },
+        result_summary_json: {},
+        result_status: "pending",
+        error_message: null,
+        created_at: "2026-05-10T15:59:00Z",
+      };
+      let superseded = false;
+      mocks.getTimeBlockProposalForAccessToken.mockImplementation(
+        async (_, id) =>
+          id === later.id
+            ? later
+            : { ...proposal, status: superseded ? "superseded" : "proposed" },
+      );
+      mocks.requireSupabaseServiceRoleClient.mockReturnValue({
+        from: vi.fn().mockReturnThis(),
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        lte: vi.fn().mockReturnThis(),
+        order: async () => ({ data: [audit], error: null }),
+      });
+      // Model the RPC using the actual result saved by the route or poll.
+      // A pending claim has no voucher. A finished claim requires its own ID.
+      mocks.updateExternalWriteEventResultForAccessToken.mockImplementation(
+        async (_, id, result) => {
+          if (id === audit.id) audit.result_status = result.resultStatus;
+          return { result_status: result.resultStatus };
+        },
+      );
+      mocks.claimGoogleCalendarApprovalForAccessToken.mockImplementation(
+        async (_, claim) => {
+          if (claim.proposalId === proposal.id) return audit;
+          if (
+            audit.result_status === "pending" ||
+            !claim.absentAttemptIds?.includes(audit.id)
+          ) {
+            throw Object.assign(new Error("Calendar approval conflict"), {
+              code: "CALENDAR_APPROVAL_CONFLICT",
+              checkableAttempts:
+                audit.result_status === "pending"
+                  ? []
+                  : [
+                      {
+                        auditId: audit.id,
+                        proposalId: proposal.id,
+                        connectionId: connection.id,
+                        connectedAt: connection.connected_at,
+                        calendarId: connection.calendar_id,
+                      },
+                    ],
+            });
+          }
+          return { id: "550e8400-e29b-41d4-a716-446655440702" };
+        },
+      );
+      let sendLate!: () => Promise<Response>;
+      vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+        sendLate = () => google.fetchImpl(url, init);
+        if (failure === "lost reply") throw new Error("connection lost");
+        return new Response(null, { status: Number(failure) });
+      });
+      expect((await POST(approveRequest())).status).toBe(502);
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).toHaveBeenCalledExactlyOnceWith(
+        "supabase-access-token",
+        audit.id,
+        expect.objectContaining({
+          resultStatus: "pending",
+          resultSummary: { provider_reply_uncertain: true },
+        }),
+      );
+      vi.stubGlobal("fetch", google.fetchImpl);
+      expect((await POST(approveRequest(later))).status).toBe(409);
+      expect(google.requests).toEqual([]);
+
+      superseded = true;
+      vi.mocked(Date.now).mockReturnValue(Date.parse(T1_END));
+      expect(
+        await reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
+          "supabase-access-token",
+        ),
+      ).toEqual({ checked: 1, failed: 1, leftPending: 0, succeeded: 0 });
+      expect(audit.result_status).toBe("failed");
+      expect((await sendLate()).status).toBe(200);
+      expect((await POST(approveRequest(later))).status).toBe(409);
+      expect([...google.events.keys()]).toEqual([EVENT_ID]);
+      expect(google.requests.map(({ method }) => method)).toEqual([
+        "GET",
+        "POST",
+        "GET",
+      ]);
+
+      google.cancel();
+      expect((await POST(approveRequest(later))).status).toBe(200);
+      expect(google.requests.slice(-2).map(({ method }) => method)).toEqual([
+        "GET",
+        "POST",
+      ]);
+      expect(
+        [...google.events.values()].filter((e) => e.status === "confirmed"),
+      ).toMatchObject([{ start: { dateTime: "2026-05-10T19:00:00Z" } }]);
+    },
+  );
 
   // W3-16 #2: on 409 the adapter reads the existing event and refuses
   // plainly when it no longer holds the approved time.

@@ -17,6 +17,8 @@ import { createSupabaseBrowserClient } from "../supabase/browser";
 import {
   BLOCK_NOT_IN_ACCOUNT_FOR_GOOGLE,
   GOOGLE_CALENDAR_UNAVAILABLE_HERE,
+  GOOGLE_CANCEL_UNCONFIRMED,
+  GOOGLE_EVENT_UNCONFIRMED,
   PROPOSAL_NOT_IN_ACCOUNT_FOR_GOOGLE,
 } from "../statusVocabulary";
 import { isLifeOsOwnedGoogleEventIdShape } from "../cockpit/googleCalendarBridge";
@@ -46,6 +48,13 @@ export interface CalendarApprovalDeps {
     client: MinimalSupabaseClient | null,
   ) => Promise<void>;
   markPersistedLoadFailure: (error: unknown) => void;
+}
+
+// Only the server's own words can say what happened. A gateway can answer
+// with no JSON, or with an error that is not text.
+function readRouteError(payload: GoogleCalendarWriteRoutePayload | null) {
+  const error: unknown = payload?.error;
+  return typeof error === "string" && error.trim() ? error : null;
 }
 
 export function createCalendarApproval(deps: CalendarApprovalDeps) {
@@ -102,6 +111,7 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
     path: string,
     accessToken: string,
     body: Record<string, unknown>,
+    unconfirmedMessage: string,
     recoverOnly = false,
   ): Promise<
     | {
@@ -126,13 +136,10 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
         .catch(() => null)) as GoogleCalendarWriteRoutePayload | null;
       return { ok: true, response, payload };
     } catch {
+      // The request may have left before the connection dropped.
       return {
         ok: false,
-        result: {
-          outcome: "failed",
-          message:
-            "The Google Calendar request could not be sent. Local plan data is unchanged.",
-        },
+        result: { outcome: "failed", message: unconfirmedMessage },
       };
     }
   }
@@ -202,6 +209,7 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
         approved_start: proposal.proposed_start,
         approved_end: proposal.proposed_end,
       },
+      GOOGLE_EVENT_UNCONFIRMED,
       recoverOnly,
     );
     if (!sent.ok) {
@@ -258,9 +266,7 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
     ) {
       return {
         outcome: "failed",
-        message:
-          payload?.error ??
-          "Google Calendar write failed. The local proposal is unchanged.",
+        message: readRouteError(payload) ?? GOOGLE_EVENT_UNCONFIRMED,
       };
     }
 
@@ -269,6 +275,7 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
       previous,
       proposalId,
       payload.google_event_id,
+      proposal,
     );
     const localBlock =
       next.calendarBlocks.find(
@@ -333,6 +340,7 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
         calendar_block_id: persistedBlockId,
         approved: true,
       },
+      GOOGLE_CANCEL_UNCONFIRMED,
     );
     if (!sent.ok) {
       return sent.result;
@@ -344,9 +352,7 @@ export function createCalendarApproval(deps: CalendarApprovalDeps) {
       return {
         outcome: "failed",
         eventNotFound: payload?.event_not_found,
-        message:
-          payload?.error ??
-          "Google Calendar cancel failed. Local block data is unchanged.",
+        message: readRouteError(payload) ?? GOOGLE_CANCEL_UNCONFIRMED,
       };
     }
 

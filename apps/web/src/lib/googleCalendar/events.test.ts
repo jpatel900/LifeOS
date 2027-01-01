@@ -180,6 +180,12 @@ describe("Google Calendar event insert helper", () => {
 
   it.each([
     ["not found", new Response("", { status: 404 }), true],
+    ["gone", new Response(null, { status: 410 }), true],
+    [
+      "a different event's tombstone",
+      new Response(JSON.stringify({ id: "other", status: "cancelled" })),
+      false,
+    ],
     [
       "a cancelled tombstone",
       new Response(
@@ -219,21 +225,24 @@ describe("Google Calendar event insert helper", () => {
     },
   );
 
-  it("keeps a Google 5xx insert failure ambiguous", async () => {
-    vi.mocked(fetch).mockResolvedValue(new Response("", { status: 503 }));
-    const error = await insertGoogleCalendarEventForConnection({
-      connection,
-      description: null,
-      proposalId: "550e8400-e29b-41d4-a716-446655440501",
-      proposedEnd: "2026-05-10T17:00:00.000Z",
-      proposedStart: "2026-05-10T16:00:00.000Z",
-      supabaseAccessToken: "supabase-access-token",
-      timezone: "America/Toronto",
-      title: "Call dentist tomorrow",
-    }).catch((failure: unknown) => failure);
-    expect(error).toBeInstanceOf(Error);
-    expect(error).not.toBeInstanceOf(GoogleCalendarInsertRejectedError);
-  });
+  it.each([408, 503])(
+    "keeps a Google %s insert failure ambiguous",
+    async (status) => {
+      vi.mocked(fetch).mockResolvedValue(new Response("", { status }));
+      const error = await insertGoogleCalendarEventForConnection({
+        connection,
+        description: null,
+        proposalId: "550e8400-e29b-41d4-a716-446655440501",
+        proposedEnd: "2026-05-10T17:00:00.000Z",
+        proposedStart: "2026-05-10T16:00:00.000Z",
+        supabaseAccessToken: "supabase-access-token",
+        timezone: "America/Toronto",
+        title: "Call dentist tomorrow",
+      }).catch((failure: unknown) => failure);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(GoogleCalendarInsertRejectedError);
+    },
+  );
 
   // W3-16 #2: a 409 for the deterministic id is idempotent ONLY after the
   // existing event is read and still matches the approval.
@@ -277,6 +286,27 @@ describe("Google Calendar event insert helper", () => {
     timezone: "America/Toronto",
     title: "Call dentist tomorrow",
   };
+
+  it.each([
+    { id: "lifeos550e8400e29b41d4a716446655440502" },
+    { status: "cancelled" },
+    { start: { dateTime: "2026-05-10T16:30:00Z" } },
+    { end: { dateTime: "2026-05-10T17:30:00Z" } },
+    { extendedProperties: { private: { lifeos_proposal_id: "different" } } },
+  ])(
+    "keeps an inconsistent successful insert answer uncertain (%o)",
+    async (change) => {
+      vi.mocked(fetch).mockResolvedValueOnce(
+        new Response(JSON.stringify(existingEvent(change)), { status: 200 }),
+      );
+      const result = await insertGoogleCalendarEventForConnection(
+        conflictInsert,
+      ).catch((error: unknown) => error);
+      expect(result).toBeInstanceOf(Error);
+      expect(result).not.toBeInstanceOf(GoogleCalendarInsertRejectedError);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([404, 410])(
     "distinguishes an invisible event from a gone event (%s)",

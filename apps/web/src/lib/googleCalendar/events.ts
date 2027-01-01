@@ -73,7 +73,7 @@ export class GoogleCalendarMissingEtagError extends Error {
 
 /**
  * Google answered the insert with a definitive client error (4xx other than
- * 409). The request was refused, so no event exists. Timeouts, network
+ * 408 or 409). This attempt did not create an event. Timeouts, network
  * errors and 5xx stay plain errors: Google may have created the event.
  */
 export class GoogleCalendarInsertRejectedError extends Error {
@@ -162,7 +162,7 @@ export function isLifeOsOwnedGoogleEventId(eventId: string) {
   return /^lifeos[0-9a-f]{32}$/.test(eventId);
 }
 
-function buildDeterministicGoogleEventId(proposalId: string) {
+export function buildDeterministicGoogleEventId(proposalId: string) {
   const compactId = proposalId.replace(/-/g, "").toLowerCase();
 
   if (!/^[0-9a-f]{32}$/.test(compactId)) {
@@ -183,13 +183,17 @@ export async function isProposalEventGoneFromGoogle(params: {
   providerAccessToken?: string;
   supabaseAccessToken: string;
 }): Promise<boolean> {
+  const eventId = buildDeterministicGoogleEventId(params.proposalId);
   const read = await getGoogleCalendarEventForConnection({
     connection: params.connection,
-    eventId: buildDeterministicGoogleEventId(params.proposalId),
+    eventId,
     providerAccessToken: params.providerAccessToken,
     supabaseAccessToken: params.supabaseAccessToken,
   });
-  return !read.exists || read.status === "cancelled";
+  return (
+    !read.exists ||
+    (read.status === "cancelled" && read.googleEventId === eventId)
+  );
 }
 
 export async function getGoogleCalendarEventForConnection(
@@ -262,32 +266,47 @@ function readEventDateTime(
 }
 
 // A date alone or a time without an offset cannot identify an instant.
-// Date.parse also discards digits after milliseconds; keep those for equality.
-export function isSameCalendarInstant(actual: unknown, expected: unknown) {
-  if (typeof actual !== "string" || typeof expected !== "string") return false;
-  const parts = (value: string) => {
-    const match =
-      /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.(\d+))?(?:Z|[+-]\d\d:\d\d)$/i.exec(
-        value,
-      );
-    if (!match) return null;
-    // Validate the stated day before applying the offset. Date.parse rolls
-    // 29 February in a common year into 1 March without reporting an error.
-    const day = value.slice(0, 10);
-    const date = new Date(day);
-    return Number.isFinite(date.getTime()) &&
-      date.toISOString().slice(0, 10) === day
-      ? match
-      : null;
+function readInstant(value: unknown) {
+  if (typeof value !== "string") return null;
+  const match =
+    /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.(\d+))?(?:Z|[+-]\d\d:\d\d)$/i.exec(
+      value,
+    );
+  if (!match) return null;
+  // Validate the stated day before applying the offset. Date.parse rolls
+  // 29 February in a common year into 1 March without reporting an error.
+  const day = value.slice(0, 10);
+  const date = new Date(day);
+  if (
+    !Number.isFinite(date.getTime()) ||
+    date.toISOString().slice(0, 10) !== day
+  )
+    return null;
+  // Date.parse discards digits after milliseconds.
+  return {
+    ms: Date.parse(value),
+    finer: (match[1] ?? "").slice(3).replace(/0+$/, ""),
   };
-  const left = parts(actual);
-  const right = parts(expected);
-  if (!left || !right || Date.parse(actual) !== Date.parse(expected))
-    return false;
-  return (
-    (left[1] ?? "").slice(3).replace(/0+$/, "") ===
-    (right[1] ?? "").slice(3).replace(/0+$/, "")
+}
+
+/** Exact equality, for times that LifeOS saved itself. */
+export function isSameCalendarInstant(actual: unknown, expected: unknown) {
+  const left = readInstant(actual);
+  const right = readInstant(expected);
+  return Boolean(
+    left && right && left.ms === right.ms && left.finer === right.finer,
   );
+}
+
+/**
+ * For a time that Google sent back, and nothing else. A plan can start at
+ * 14:03:27.418. Google may keep whole seconds, cut or rounded, and that is
+ * still the approved time. A full second of difference is a real move.
+ */
+export function isApprovedGoogleTime(fromGoogle: unknown, approved: unknown) {
+  const left = readInstant(fromGoogle);
+  const right = readInstant(approved);
+  return Boolean(left && right && Math.abs(left.ms - right.ms) < 1000);
 }
 
 export function matchesApprovedGoogleEvent(
@@ -299,8 +318,8 @@ export function matchesApprovedGoogleEvent(
   return (
     readEventStatus(payload) !== "cancelled" &&
     readPrivateExtendedProperty(payload, "lifeos_proposal_id") === proposalId &&
-    isSameCalendarInstant(readEventDateTime(payload, "start"), start) &&
-    isSameCalendarInstant(readEventDateTime(payload, "end"), end)
+    isApprovedGoogleTime(readEventDateTime(payload, "start"), start) &&
+    isApprovedGoogleTime(readEventDateTime(payload, "end"), end)
   );
 }
 
@@ -439,7 +458,13 @@ export async function insertGoogleCalendarEventForConnection(
     });
   }
 
-  if (response.status >= 400 && response.status < 500) {
+  // A timeout response, like a dropped connection, is not an acknowledgement
+  // that the provider refused this write. Keep its task reserved.
+  if (
+    response.status >= 400 &&
+    response.status < 500 &&
+    response.status !== 408
+  ) {
     throw new GoogleCalendarInsertRejectedError(response.status);
   }
 
@@ -447,11 +472,33 @@ export async function insertGoogleCalendarEventForConnection(
     throw new Error("Google Calendar event insert failed.");
   }
 
+  // A partial response may contain only the deterministic ID. If Google
+  // echoed other fields, never link a result that contradicts the approval.
+  // This is still an uncertain send, so leave it for reconciliation.
+  if (
+    payload?.id !== eventId ||
+    readEventStatus(payload) === "cancelled" ||
+    ("extendedProperties" in payload &&
+      readPrivateExtendedProperty(payload, "lifeos_proposal_id") !==
+        params.proposalId) ||
+    ("start" in payload &&
+      !isApprovedGoogleTime(
+        readEventDateTime(payload, "start"),
+        params.proposedStart,
+      )) ||
+    ("end" in payload &&
+      !isApprovedGoogleTime(
+        readEventDateTime(payload, "end"),
+        params.proposedEnd,
+      ))
+  ) {
+    throw new Error(
+      "Google Calendar insert response did not match the requested event.",
+    );
+  }
+
   return {
-    googleEventId: requireNonEmptyText(
-      payload?.id,
-      "Google Calendar event insert returned no event id.",
-    ),
+    googleEventId: eventId,
     googleEventEtag: readEtag(payload),
     eventSnapshot: payload,
   };
