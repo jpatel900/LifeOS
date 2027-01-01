@@ -1,4 +1,5 @@
 import { startAfter } from "./idSequence";
+import { NUMBERED_LOCAL_ID } from "./localIds";
 import type {
   Phase2AmbiguityAssessmentResponse,
   Phase2CaptureItem,
@@ -142,10 +143,6 @@ export function tabSnapshot(state: WorkflowState) {
   };
 }
 
-/** IDs produced by `nextId` use these prefixes; used to resync the counter after hydration. */
-const WORKFLOW_GENERATED_ID =
-  /^(?:area|capture|task-draft|project-draft|proposal-draft|ambiguity|task|project|proposal|block|session)-(\d+)$/;
-
 function maxWorkflowGeneratedIdSuffix(state: WorkflowState): number {
   const through = (state as WorkflowState & { generatedIdThrough?: unknown })
     .generatedIdThrough;
@@ -158,7 +155,7 @@ function maxWorkflowGeneratedIdSuffix(state: WorkflowState): number {
       : 0;
   const consider = (id: string | null | undefined) => {
     if (!id) return;
-    const match = id.match(WORKFLOW_GENERATED_ID);
+    const match = id.match(NUMBERED_LOCAL_ID);
     if (!match) return;
     const n = Number.parseInt(match[1] ?? "0", 10);
     if (!Number.isNaN(n)) max = Math.max(max, n);

@@ -7,7 +7,14 @@ import {
   SIGNED_OUT_SAVING_ON_THIS_DEVICE,
   SOME_WORK_ON_THIS_DEVICE,
 } from "./statusVocabulary";
+import type { ProposalSkipReason } from "./workflow/droppedProposal";
 import type { WorkflowSyncStatus } from "./workflowContext/types";
+
+const PROPOSAL_SKIPPED: Record<ProposalSkipReason, string> = {
+  dropped: "was dropped",
+  finished: "is already finished",
+  placed: "already has a time on your plan",
+};
 
 export const ACCOUNT_SAVED_WORK_NEEDS_REPAIR =
   "Your account cannot save some changes as written. They stay on this device. Download a copy in Health.";
@@ -102,6 +109,7 @@ export const UNFOUND_WORK_WAITS_HERE =
 export type DeviceSaveTone = "calm" | "alarm";
 
 export interface DeviceSaveNotice {
+  onShown?: () => void;
   tone: DeviceSaveTone;
   /** The canonical sentence to show on every save-status surface. */
   message: string;
@@ -312,5 +320,54 @@ export function resolveDeviceSaveNotice(
     };
   }
 
+  if (status.proposalAlreadyDecided)
+    return {
+      onShown: status.onNoticeShown,
+      tone: "calm",
+      signedOut: false,
+      message:
+        "This time was already accepted, rejected or replaced. Your change wasn’t applied.",
+    };
+  if (status.proposalSkipped) {
+    const { reason, taskTitle } = status.proposalSkipped;
+    return {
+      onShown: status.onNoticeShown,
+      tone: "calm",
+      message: `Skipped ${
+        taskTitle ? `the proposed time for “${taskTitle}”` : "a proposed time"
+      } because the task ${PROPOSAL_SKIPPED[reason]}.`,
+      signedOut: false,
+    };
+  }
+  if (status.account !== "synced") return null;
+  const messages: string[] = [];
+  if (status.dailyCloseDifferenceDays?.length) {
+    messages.push(
+      `Your account already had a different summary for ${status.dailyCloseDifferenceDays.join(", ")}. LifeOS kept the one already in your account.`,
+    );
+  }
+  if (status.replayRefusals?.includes("rollup"))
+    messages.push(
+      "Your account already has a summary for this period. We kept that version.",
+    );
+  const actions = [];
+  if (status.replayRefusals?.includes("plan_unplacement"))
+    actions.push("unplan a block");
+  if (status.replayRefusals?.includes("task_drop")) actions.push("drop a task");
+  if (status.replayRefusals?.includes("task_review"))
+    actions.push("change a task’s review status");
+  if (actions.length)
+    messages.push(
+      "LifeOS couldn’t " +
+        actions.join(" or ") +
+        " because of a linked Google Calendar event. Check the block in Plan.",
+    );
+  if (messages.length)
+    return {
+      tone: "calm",
+      message: messages.join(" "),
+      signedOut: false,
+      onShown: status.onNoticeShown,
+    };
   return null;
 }

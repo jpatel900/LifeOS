@@ -53,14 +53,56 @@ import {
   DURATION_RECALIBRATION_POLICY_ID,
   type MinimalSupabaseClient,
 } from "./workflow";
-import { findPlacedCalendarBlockIdByClientWriteId } from "./workflow/calendar";
-import { ProposalAlreadyDecidedError } from "../workflow/droppedProposal";
+import {
+  findPlacedCalendarBlockIdByClientWriteId,
+  rejectQueuedProposal,
+} from "./workflow/calendar";
 import {
   PersistenceWriteError,
   getPersistenceFailureKind,
 } from "../persistenceFailureKind";
+import { ProposalAlreadyDecidedError } from "../workflow/droppedProposal";
 
 const userId = "550e8400-e29b-41d4-a716-446655440001";
+
+it("delayed rejection checks identity after auth and never overwrites a placed proposal", async () => {
+  const query = {
+    update: vi.fn().mockReturnThis(),
+    eq: vi.fn().mockReturnThis(),
+    in: vi.fn().mockReturnThis(),
+    select: vi.fn().mockReturnThis(),
+    maybeSingle: vi
+      .fn()
+      .mockResolvedValueOnce({ data: null, error: null })
+      .mockResolvedValueOnce({
+        data: { id: "proposal", user_id: userId, status: "accepted" },
+        error: null,
+      }),
+  };
+  const client = {
+    auth: {
+      getUser: async () => ({ data: { user: { id: userId } }, error: null }),
+    },
+    from: () => query,
+  } as unknown as MinimalSupabaseClient;
+  await expect(
+    rejectQueuedProposal(client, "proposal", "another", () => true),
+  ).rejects.toThrow();
+  await expect(
+    rejectQueuedProposal(client, "proposal", userId, () => false),
+  ).rejects.toThrow();
+  expect(query.update).not.toHaveBeenCalled();
+  await expect(
+    rejectQueuedProposal(client, "proposal", userId, () => true),
+  ).resolves.toMatchObject({ decided: true });
+  expect(query.eq.mock.calls).toEqual([
+    ["id", "proposal"],
+    ["user_id", userId],
+    ["id", "proposal"],
+    ["user_id", userId],
+  ]);
+  expect(query.in).toHaveBeenCalledWith("status", ["proposed", "edited"]);
+});
 const areaId = "550e8400-e29b-41d4-a716-446655440101";
 const taskId = "550e8400-e29b-41d4-a716-446655440301";
 const proposalId = "550e8400-e29b-41d4-a716-446655440501";
@@ -155,6 +197,16 @@ const reviewRow = {
   },
   created_at: "2026-05-08T23:00:00.000Z",
 };
+
+function pagedResult(result: { data: unknown[]; error: null }) {
+  return {
+    gt: () => ({ range: async () => ({ data: [], error: null }) }),
+    range: async (first: number, last: number) => ({
+      ...result,
+      data: result.data.slice(first, last + 1),
+    }),
+  };
+}
 
 function authenticatedClient(from: MinimalSupabaseClient["from"]) {
   return {
@@ -1522,18 +1574,20 @@ describe("workflow data provider", () => {
   });
 
   it("lists persisted planning tasks, proposals, and local blocks", async () => {
-    const tasksEq = vi.fn().mockResolvedValue({ data: [taskRow], error: null });
+    const tasksEq = vi
+      .fn()
+      .mockReturnValue(pagedResult({ data: [taskRow], error: null }));
     const tasksOrder = vi.fn().mockReturnValue({ eq: tasksEq });
     const tasksSelect = vi.fn().mockReturnValue({ order: tasksOrder });
 
     const proposalsOrder = vi
       .fn()
-      .mockResolvedValue({ data: [proposalRow], error: null });
+      .mockReturnValue(pagedResult({ data: [proposalRow], error: null }));
     const proposalsSelect = vi.fn().mockReturnValue({ order: proposalsOrder });
 
     const blocksOrder = vi
       .fn()
-      .mockResolvedValue({ data: [blockRow], error: null });
+      .mockReturnValue(pagedResult({ data: [blockRow], error: null }));
     const blocksSelect = vi.fn().mockReturnValue({ order: blocksOrder });
 
     const from = vi.fn((table: string) => {
@@ -1556,44 +1610,50 @@ describe("workflow data provider", () => {
   });
 
   it("normalizes Supabase offset timestamps across persisted planning rows", async () => {
-    const tasksEq = vi.fn().mockResolvedValue({
-      data: [
-        {
-          ...taskRow,
-          created_at: "2026-05-07T00:00:00.000-04:00",
-          updated_at: "2026-05-07T00:00:00.000-04:00",
-        },
-      ],
-      error: null,
-    });
+    const tasksEq = vi.fn().mockReturnValue(
+      pagedResult({
+        data: [
+          {
+            ...taskRow,
+            created_at: "2026-05-07T00:00:00.000-04:00",
+            updated_at: "2026-05-07T00:00:00.000-04:00",
+          },
+        ],
+        error: null,
+      }),
+    );
     const tasksOrder = vi.fn().mockReturnValue({ eq: tasksEq });
     const tasksSelect = vi.fn().mockReturnValue({ order: tasksOrder });
 
-    const proposalsOrder = vi.fn().mockResolvedValue({
-      data: [
-        {
-          ...proposalRow,
-          proposed_start: "2026-05-08T12:00:00.000-04:00",
-          proposed_end: "2026-05-08T13:00:00.000-04:00",
-          created_at: "2026-05-08T11:00:00.000-04:00",
-        },
-      ],
-      error: null,
-    });
+    const proposalsOrder = vi.fn().mockReturnValue(
+      pagedResult({
+        data: [
+          {
+            ...proposalRow,
+            proposed_start: "2026-05-08T12:00:00.000-04:00",
+            proposed_end: "2026-05-08T13:00:00.000-04:00",
+            created_at: "2026-05-08T11:00:00.000-04:00",
+          },
+        ],
+        error: null,
+      }),
+    );
     const proposalsSelect = vi.fn().mockReturnValue({ order: proposalsOrder });
 
-    const blocksOrder = vi.fn().mockResolvedValue({
-      data: [
-        {
-          ...blockRow,
-          start_at: "2026-05-08T12:00:00.000-04:00",
-          end_at: "2026-05-08T13:00:00.000-04:00",
-          created_at: "2026-05-08T11:05:00.000-04:00",
-          updated_at: "2026-05-08T11:05:00.000-04:00",
-        },
-      ],
-      error: null,
-    });
+    const blocksOrder = vi.fn().mockReturnValue(
+      pagedResult({
+        data: [
+          {
+            ...blockRow,
+            start_at: "2026-05-08T12:00:00.000-04:00",
+            end_at: "2026-05-08T13:00:00.000-04:00",
+            created_at: "2026-05-08T11:05:00.000-04:00",
+            updated_at: "2026-05-08T11:05:00.000-04:00",
+          },
+        ],
+        error: null,
+      }),
+    );
     const blocksSelect = vi.fn().mockReturnValue({ order: blocksOrder });
 
     const from = vi.fn((table: string) => {
@@ -1674,6 +1734,98 @@ describe("workflow data provider", () => {
     warn.mockRestore();
   });
 
+  it("refuses a dropped task before inserting a journalled proposal", async () => {
+    const insert = vi.fn();
+    const noRow = {
+      select: () => noRow,
+      eq: () => noRow,
+      maybeSingle: async () => ({ data: null, error: null }),
+    };
+    const client = authenticatedClient((table: string) =>
+      table === "tasks"
+        ? {
+            select: () => ({
+              eq: () => ({
+                single: async () => ({
+                  data: { ...taskRow, status: "dropped" },
+                  error: null,
+                }),
+              }),
+            }),
+          }
+        : { insert, ...noRow },
+    );
+    await expect(
+      createTimeBlockProposal(client, {
+        task_id: taskId,
+        proposed_start: start,
+        proposed_end: end,
+        client_write_id: proposalId,
+      }),
+    ).rejects.toThrow("The task was dropped");
+    expect(insert).not.toHaveBeenCalled();
+  });
+
+  it("recovers a journalled proposal by its stable row id without overwriting a later edit", async () => {
+    const insert = vi.fn(() => ({
+      select: () => ({
+        single: async () => ({
+          data: null,
+          error: { code: "23505", message: "duplicate" },
+        }),
+      }),
+    }));
+    const filters: Record<string, string> = {};
+    const read = {
+      eq(column: string, value: string) {
+        filters[column] = value;
+        return read;
+      },
+      // Not there yet when asked first: another tab's send lands in between.
+      maybeSingle: async () => ({ data: null, error: null }),
+      single: async () => ({
+        data: { ...proposalRow, status: "edited" },
+        error: null,
+      }),
+    };
+    const noBlock = {
+      select: () => noBlock,
+      eq: () => noBlock,
+      in: () => noBlock,
+      gte: () => noBlock,
+      limit: () => noBlock,
+      maybeSingle: async () => ({ data: null, error: null }),
+    };
+    const client = authenticatedClient((table: string) =>
+      table === "calendar_blocks"
+        ? noBlock
+        : table === "tasks"
+          ? {
+              select: () => ({
+                eq: () => ({
+                  single: async () => ({ data: taskRow, error: null }),
+                }),
+              }),
+            }
+          : { insert, select: () => read },
+    );
+    const result = await createTimeBlockProposal(client, {
+      task_id: taskId,
+      proposed_start: start,
+      proposed_end: end,
+      client_write_id: proposalId,
+    });
+    expect(insert).toHaveBeenCalledWith(
+      expect.objectContaining({ id: proposalId, client_write_id: proposalId }),
+    );
+    expect(filters).toEqual({
+      user_id: userId,
+      task_id: taskId,
+      id: proposalId,
+    });
+    expect(result.proposal.status).toBe("edited");
+  });
+
   it("creates a local time_block_proposal from a persisted task", async () => {
     const taskSingle = vi
       .fn()
@@ -1718,16 +1870,15 @@ describe("workflow data provider", () => {
     expect(result.proposal.status).toBe("proposed");
   });
 
-  it.each(["edit", "reject"])(
-    "keeps a %s retryable without proof of a decision on this proposal",
+  it.each(["edit", "reject", "queued rejection"])(
+    "does not retire a %s without proof of a decision on this account",
     async (action) => {
-      const closed = { id: proposalId, user_id: userId, status: "accepted" };
       for (const row of [
         null,
-        { ...closed, status: "edited" },
-        { ...closed, status: "unknown" },
-        { ...closed, user_id: "another" },
-        { ...closed, id: "another" },
+        { id: proposalId, user_id: userId, status: "edited" },
+        { id: proposalId, user_id: userId, status: "unknown" },
+        { id: "another", user_id: userId, status: "accepted" },
+        { id: proposalId, user_id: "another", status: "accepted" },
       ]) {
         const query = {
           update: vi.fn().mockReturnThis(),
@@ -1746,7 +1897,9 @@ describe("workflow data provider", () => {
                 proposed_start: start,
                 proposed_end: end,
               })
-            : rejectTimeBlockProposal(client, proposalId)
+            : action === "reject"
+              ? rejectTimeBlockProposal(client, proposalId)
+              : rejectQueuedProposal(client, proposalId, userId, () => true)
         ).catch((error: unknown) => error);
         expect(result).toBeInstanceOf(Error);
         expect(result).not.toBeInstanceOf(ProposalAlreadyDecidedError);
@@ -2252,19 +2405,19 @@ describe("workflow data provider", () => {
   it("lists persisted tasks, blocks, sessions, and review entries for review", async () => {
     const tasksOrder = vi
       .fn()
-      .mockResolvedValue({ data: [taskRow], error: null });
+      .mockReturnValue(pagedResult({ data: [taskRow], error: null }));
     const tasksSelect = vi.fn().mockReturnValue({ order: tasksOrder });
     const blocksOrder = vi
       .fn()
-      .mockResolvedValue({ data: [blockRow], error: null });
+      .mockReturnValue(pagedResult({ data: [blockRow], error: null }));
     const blocksSelect = vi.fn().mockReturnValue({ order: blocksOrder });
     const sessionsOrder = vi
       .fn()
-      .mockResolvedValue({ data: [runningSessionRow], error: null });
+      .mockReturnValue(pagedResult({ data: [runningSessionRow], error: null }));
     const sessionsSelect = vi.fn().mockReturnValue({ order: sessionsOrder });
     const reviewsOrder = vi
       .fn()
-      .mockResolvedValue({ data: [reviewRow], error: null });
+      .mockReturnValue(pagedResult({ data: [reviewRow], error: null }));
     const reviewsSelect = vi.fn().mockReturnValue({ order: reviewsOrder });
 
     const from = vi.fn((table: string) => {
@@ -2477,7 +2630,19 @@ describe("workflow data provider", () => {
             }
           : null,
       });
-      const from = vi.fn().mockReturnValue({ upsert });
+      const match = vi.fn().mockReturnValue({
+        maybeSingle: async () => ({
+          data: {
+            user_id: userId,
+            review_type: "daily",
+            period_start: "2026-05-08",
+            summary_json: {},
+          },
+          error: null,
+        }),
+      });
+      const select = vi.fn().mockReturnValue({ match });
+      const from = vi.fn().mockReturnValue({ upsert, select });
       const result = await syncJournaledReviewEntry(authenticatedClient(from), {
         client_write_id: "receipt-owner",
         area_id: null,
@@ -2486,13 +2651,72 @@ describe("workflow data provider", () => {
         period_end: "2026-05-08",
         summary_json: {},
       });
-      expect(result).toEqual({ provider: "supabase", userId });
+      expect(result).toEqual({
+        provider: "supabase",
+        userId,
+        ...(conflict ? { summaryComparison: "same" } : {}),
+      });
+      if (conflict) {
+        expect(match).toHaveBeenCalledWith({
+          user_id: userId,
+          review_type: "daily",
+          period_start: "2026-05-08",
+        });
+      } else {
+        expect(select).not.toHaveBeenCalled();
+      }
       expect(upsert).toHaveBeenCalledWith(
         expect.objectContaining({ user_id: userId }),
         expect.anything(),
       );
     },
   );
+
+  it("retains a duplicate close for retry until the original account day can be compared", async () => {
+    const day = "2026-05-08";
+    const saved = {
+      user_id: userId,
+      review_type: "daily",
+      period_start: day,
+      summary_json: { wins: 2 },
+    };
+    const maybeSingle = vi
+      .fn()
+      .mockResolvedValueOnce({ data: null, error: { message: "offline" } })
+      .mockResolvedValueOnce({ data: null, error: null })
+      .mockResolvedValueOnce({
+        data: { ...saved, user_id: "another-account" },
+        error: null,
+      })
+      .mockResolvedValueOnce({
+        data: { ...saved, period_start: "2026-05-07" },
+        error: null,
+      })
+      .mockResolvedValueOnce({ data: saved, error: null });
+    const from = vi.fn().mockReturnValue({
+      upsert: async () => ({
+        error: { message: "review_entries_user_daily_close_key" },
+      }),
+      select: () => ({ match: () => ({ maybeSingle }) }),
+    });
+    const retry = () =>
+      syncJournaledReviewEntry(authenticatedClient(from), {
+        client_write_id: "close-original",
+        area_id: null,
+        review_type: "daily",
+        period_start: day,
+        period_end: day,
+        summary_json: { wins: 1 },
+      });
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await expect(retry()).rejects.toThrow("could not yet be compared");
+    }
+    await expect(retry()).resolves.toEqual({
+      provider: "supabase",
+      userId,
+      summaryComparison: "different",
+    });
+  });
 
   it("W7-16: an unrelated duplicate cannot produce a delivery receipt", async () => {
     const upsert = vi.fn().mockResolvedValue({

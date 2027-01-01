@@ -1,3 +1,4 @@
+import { readWorkflowRows } from "../workflowPages";
 import {
   CreateProjectInputSchema,
   CreateTaskInputSchema,
@@ -219,57 +220,28 @@ export async function listPlanningItems(
 
   // Intentionally returns only active tasks. Planned-block joins MUST use
   // listExecutionReviewItems' task list; see KNOWN_ISSUES row 11.
-  const tasksQuery = client.from("tasks") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => {
-        eq: (
-          column: string,
-          value: string,
-        ) => Promise<{ data: unknown; error: unknown }>;
-      };
-    };
-  };
-  const proposalsQuery = client.from("time_block_proposals") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => Promise<{ data: unknown; error: unknown }>;
-    };
-  };
-  const blocksQuery = client.from("calendar_blocks") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => Promise<{ data: unknown; error: unknown }>;
-    };
-  };
-
-  const { data: tasks, error: tasksError } = await tasksQuery
-    .select(taskColumns)
-    .order("updated_at", { ascending: false })
-    .eq("status", "active");
-  if (tasksError) {
-    throw new Error(getSupabaseMessage(tasksError));
-  }
-
-  const { data: proposals, error: proposalsError } = await proposalsQuery
-    .select(timeBlockProposalColumns)
-    .order("proposed_start", { ascending: true });
-  if (proposalsError) {
-    throw new Error(getSupabaseMessage(proposalsError));
-  }
-
-  const { data: blocks, error: blocksError } = await blocksQuery
-    .select(calendarBlockColumns)
-    .order("start_at", { ascending: true });
-  if (blocksError) {
-    throw new Error(getSupabaseMessage(blocksError));
-  }
+  const tasks = await readWorkflowRows(
+    client,
+    "tasks",
+    taskColumns,
+    "updated_at",
+    false,
+    { status: "active" },
+  );
+  const proposals = await readWorkflowRows(
+    client,
+    "time_block_proposals",
+    timeBlockProposalColumns,
+    "proposed_start",
+    true,
+  );
+  const blocks = await readWorkflowRows(
+    client,
+    "calendar_blocks",
+    calendarBlockColumns,
+    "start_at",
+    true,
+  );
 
   return {
     provider: "supabase",

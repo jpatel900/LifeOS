@@ -77,9 +77,12 @@ describe("raw capture area resolution", () => {
     const from = vi.fn(() => ({
       upsert,
       select: () => ({
-        order: async () => ({
-          data: storedRow ? [storedRow] : [],
-          error: null,
+        order: () => ({
+          gt: () => ({ range: async () => ({ data: [], error: null }) }),
+          range: async (first: number) => ({
+            data: first === 0 && storedRow ? [storedRow] : [],
+            error: null,
+          }),
         }),
       }),
     }));

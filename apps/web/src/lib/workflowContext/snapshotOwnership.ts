@@ -1,3 +1,4 @@
+import { isLocalId } from "../workflow/localIds";
 import { createEmptyWorkflowState } from "../workflow/shared";
 import type { AccountIdAliasFamily, WorkflowState } from "../workflow/shared";
 import {
@@ -197,9 +198,17 @@ export function bindSnapshotAccount(
     const kept = rows(state, collection).filter((row) => {
       const key = keys.get(row.id) ?? row.id;
       const owner = group[key];
+      // Nothing else says whose tab this was, so the name on a drafted time
+      // counts: another person's time never enters this account.
+      const strangersTime =
+        collection === "timeBlockProposals" &&
+        typeof row.user_id === "string" &&
+        row.user_id !== MOCK_USER_ID &&
+        row.user_id !== userId;
       const undelivered =
         owner?.creation?.pending &&
-        /^(area|capture|task|proposal|block|session)-\d+$/.test(key) &&
+        !strangersTime &&
+        isLocalId(key) &&
         accountId(state, collection, key) === key;
       // Older snapshots may have valid edits but no account marker. Their
       // row identity can prove a same-account first binding, never empty B.
@@ -563,6 +572,18 @@ export function trackSnapshotChanges(
   };
 }
 
+/** The newest edit of one field that this device still keeps track of. */
+export function snapshotStamp(
+  state: WorkflowState,
+  collection: SnapshotCollection,
+  id: string,
+  field: string,
+): SnapshotStamp | undefined {
+  return state.snapshotOwnership?.rows[collection]?.[
+    ownerId(state, collection, id)
+  ]?.fields[field];
+}
+
 export function snapshotReceipt(
   state: WorkflowState,
   collection: SnapshotCollection,
@@ -658,13 +679,27 @@ export function retireMissingSuggestion(
   const { id, start, end } = receipt;
   const row = state.timeBlockProposals.find((item) => item.id === id);
   if (
-    !row ||
-    row.status !== "proposed" ||
-    !row.task_id ||
+    row?.status !== "proposed" ||
+    row.proposed_start !== start ||
+    row.proposed_end !== end
+  )
+    return state;
+  return retireUnsentProposal(state, taskId, id);
+}
+
+/** Take a proposal the account never held off the screen, together with the
+ * mark that says it still has to be sent. A draft the person dropped stays in
+ * this tab's history. */
+export function retireUnsentProposal(
+  state: WorkflowState,
+  taskId: string,
+  id: string,
+) {
+  const row = state.timeBlockProposals.find((item) => item.id === id);
+  if (
+    !row?.task_id ||
     accountId(state, "tasks", row.task_id) !==
       accountId(state, "tasks", taskId) ||
-    row.proposed_start !== start ||
-    row.proposed_end !== end ||
     accountId(state, "timeBlockProposals", id) !== id ||
     !state.snapshotOwnership?.rows.timeBlockProposals?.[id]?.creation?.pending
   )
@@ -676,7 +711,7 @@ export function retireMissingSuggestion(
     ...next,
     snapshotOwnership: metadata,
     timeBlockProposals: next.timeBlockProposals.filter(
-      (item) => item.id !== id,
+      (item) => item.id !== id || item.status === "rejected",
     ),
   };
 }
@@ -826,6 +861,38 @@ export function reconcileSnapshotRead(
         !owner.base ||
         !remoteVersion ||
         !(Date.parse(remoteVersion) <= Date.parse(owner.base));
+      // A peer can deliver the move and decide it before our first read.
+      // The account owns the verdict only for this exact draft and range.
+      // Even an end-only edit after this read began owns the new range.
+      const finalDecision =
+        collection === "timeBlockProposals" &&
+        ["accepted", "rejected", "superseded"].includes(String(remote.status));
+      const confirmedMove =
+        collection === "timeBlockProposals" &&
+        !owner.inferredIdentity &&
+        local.status === "edited" &&
+        (finalDecision ||
+          remote.status === "proposed" ||
+          remote.status === "edited") &&
+        ["status", "proposed_start", "proposed_end"].every((field) => {
+          const stamp = owner.fields[field];
+          return (
+            (!stamp || watermark(stamp) <= cursor.revision) &&
+            (field === "status" ||
+              Date.parse(String(local[field])) ===
+                Date.parse(String(remote[field])))
+          );
+        });
+      // Drop supersedes earlier queued moves. The account can therefore
+      // close the draft at its original time. Only release revisions that
+      // belonged to this rejection before the read started.
+      const rejection = owner.fields.status;
+      const confirmedDrop =
+        finalDecision &&
+        !owner.inferredIdentity &&
+        local.status === "rejected" &&
+        rejection &&
+        watermark(rejection) <= cursor.revision;
       for (const [field, stamp] of Object.entries(owner.fields)) {
         const localValue = canonical(before, field, local[field]);
         const remoteValue = canonical(before, field, remote[field]);
@@ -847,9 +914,31 @@ export function reconcileSnapshotRead(
             (localValue === "skipped" &&
               remoteValue === "missed" &&
               local.outcome === "skipped"));
-        if (!protect && (sameVerdict || equal(localValue, remoteValue)))
+        const moveField =
+          (confirmedMove ||
+            (confirmedDrop && stamp.revision <= rejection.revision)) &&
+          ["status", "proposed_start", "proposed_end"].includes(field);
+        if (
+          !protect &&
+          (moveField || sameVerdict || equal(localValue, remoteValue))
+        )
           acknowledge(stamp);
         if (stamp.pending || protect) resolved[field] = localValue;
+      }
+      // Moving an already edited row can change just its end, with no new
+      // status stamp. Keep that newer range together until it settles.
+      if (
+        finalDecision &&
+        local.status === "edited" &&
+        !confirmedMove &&
+        ["proposed_start", "proposed_end"].some((field) => {
+          const stamp = owner.fields[field];
+          return stamp && (stamp.pending || stamp.revision > cursor.revision);
+        })
+      ) {
+        resolved.status = local.status;
+        resolved.proposed_start = local.proposed_start;
+        resolved.proposed_end = local.proposed_end;
       }
       // A late read may protect the field value while still carrying older
       // version evidence. Saving that older base would lose the edit on reload.
@@ -1064,18 +1153,10 @@ export function restoreSnapshotOwnership(state: WorkflowState): WorkflowState {
   for (const collection of collections) {
     for (const row of rows(recovered, collection)) {
       if (hasDemoSeedId(row.id)) continue;
-      if (
-        collection === "areas" &&
-        !/^area-\d+$/.test(row.id) &&
-        !/^[0-9a-f]{8}-/i.test(row.id)
-      )
-        continue;
       // Only a row that never reached the account carries delivery debt.
       // Account-held rows get no stamps, so the next read is authoritative.
       if (
-        /^(area|capture|task-draft|project-draft|proposal-draft|project|task|proposal|block|session)-\d+$/.test(
-          row.id,
-        ) &&
+        isLocalId(row.id) &&
         accountId(recovered, collection, row.id) === row.id
       ) {
         (metadata.rows[collection] ??= {})[row.id] = {
@@ -1086,6 +1167,41 @@ export function restoreSnapshotOwnership(state: WorkflowState): WorkflowState {
     }
   }
   return { ...recovered, snapshotOwnership: metadata };
+}
+
+/** Nothing of this field waits for the account any more. Every edit marks its
+ * fields first, and only an account read or receipt takes that mark away. */
+export function accountConfirmed(
+  state: WorkflowState,
+  collection: SnapshotCollection,
+  id: string,
+  field: string,
+): boolean {
+  return (
+    state.snapshotOwnership !== undefined &&
+    !snapshotStamp(state, collection, id, field)?.pending
+  );
+}
+
+/** `row` with a refused change put back, or `null` when it has moved on. An
+ * account read replaces a row without changing what it says, so values count
+ * here and not the object. A task must still say all that the change left. A
+ * block only what the change wrote: its time or Google link can be newer. */
+export function takeBackEdit<T extends { id: string }>(
+  collection: "tasks" | "calendarBlocks",
+  row: T,
+  before: T,
+  edited: T,
+): T | null {
+  if (row === edited) return before;
+  const [now, was, wrote]: Row[] = [row, before, edited];
+  const fields = accountFields[collection];
+  const written = fields.filter((field) => !equal(was[field], wrote[field]));
+  const compared = collection === "tasks" ? fields : written;
+  if (compared.some((field) => !equal(now[field], wrote[field]))) return null;
+  const back: Row = { ...row };
+  for (const field of written) back[field] = was[field];
+  return back as T;
 }
 
 /** A refused optimistic transition restores its previous ownership too. Keep
@@ -1100,8 +1216,11 @@ export function restoreSnapshotChanges(
   for (const collection of collections) {
     for (const row of rows(restored, collection)) {
       const old = rows(current, collection).find((item) => item.id === row.id);
+      // A read can have given the row its account id since.
       const prior = rows(previous, collection).find(
-        (item) => item.id === row.id,
+        (item) =>
+          item.id === row.id ||
+          accountId(current, collection, item.id) === row.id,
       );
       if (!old || !prior) continue;
       const key = ownerId(tracked, collection, row.id);
@@ -1112,7 +1231,7 @@ export function restoreSnapshotChanges(
           continue;
         const priorStamp =
           previous.snapshotOwnership?.rows[collection]?.[
-            ownerId(previous, collection, row.id)
+            ownerId(previous, collection, prior.id)
           ]?.fields[field];
         owner.fields[field] = {
           revision: metadata.revision,

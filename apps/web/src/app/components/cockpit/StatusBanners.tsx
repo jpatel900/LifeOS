@@ -1,3 +1,4 @@
+import { useNoticeShown } from "../useNoticeShown";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { cn } from "@/lib/utils";
@@ -38,6 +39,7 @@ import { HIT_TARGET_MIN } from "../moments/hitTarget";
 export function SyncNotice({ status }: { status: WorkflowSyncStatus }) {
   const pathname = usePathname();
   const notice = resolveDeviceSaveNotice(status);
+  useNoticeShown(notice?.onShown);
 
   if (!notice) return null;
 
@@ -45,8 +47,6 @@ export function SyncNotice({ status }: { status: WorkflowSyncStatus }) {
 
   return (
     <div
-      role="status"
-      aria-live="polite"
       data-testid={notice.signedOut ? "sync-notice-signed-out" : "sync-notice"}
       data-tone={notice.tone}
       className={cn(
@@ -56,7 +56,10 @@ export function SyncNotice({ status }: { status: WorkflowSyncStatus }) {
           : "border-[var(--ln)] bg-[var(--sf)] text-[var(--mut)]",
       )}
     >
-      <span>{notice.message}</span>
+      {/* Only the sentence is announced, never the link beside it. */}
+      <span role="status" aria-live="polite">
+        {notice.message}
+      </span>
       {/* #688: the door back in, on the one state that has one. */}
       {notice.signedOut ? (
         <Link
@@ -107,8 +110,6 @@ export function CaptureParseNotice({
 
   return (
     <div
-      role="status"
-      aria-live="polite"
       data-testid="capture-parse-notice"
       className={cn(
         "flex flex-wrap items-center justify-between gap-3 rounded-[var(--cockpit-radius)] border px-4 py-3 text-sm font-semibold",
@@ -117,7 +118,9 @@ export function CaptureParseNotice({
           : "border-[var(--ln)] bg-[var(--sf)] text-[var(--mut)]",
       )}
     >
-      <span>{message}</span>
+      <span role="status" aria-live="polite">
+        {message}
+      </span>
       {state.phase === "failed" && state.canRetryWithMock && signedIn ? (
         <button
           type="button"

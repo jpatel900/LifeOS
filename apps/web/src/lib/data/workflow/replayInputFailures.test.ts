@@ -5,6 +5,10 @@ import {
 } from "../../persistenceFailureKind";
 import { editTimeBlockProposal } from "./calendar";
 import {
+  syncJournaledTaskDraftAccept,
+  type SyncJournaledTaskDraftAcceptInput,
+} from "./draftAccept";
+import {
   syncJournaledExecutionSession,
   syncJournaledReviewEntry,
 } from "./execution";
@@ -56,6 +60,26 @@ const sessionInput = {
   defer_task: false,
 };
 const proposalInput = { proposed_start: start, proposed_end: end };
+const draftAcceptInput: SyncJournaledTaskDraftAcceptInput = {
+  client_write_id: "journal-accept-input",
+  area_id: areaId,
+  source_capture_item_id: null,
+  draft_id: "draft-1",
+  title: "A synthetic accepted task",
+  description: privateInput,
+  confidence: 0.8,
+  task_type: "task",
+  is_reversible: null,
+  due_at: null,
+  estimated_minutes_low: 10,
+  estimated_minutes_high: 20,
+  first_tiny_step: null,
+  is_commitment: false,
+  person_mentions: [],
+  task_status: "backlog",
+  accepted_at: start,
+  proposal: null,
+};
 
 function accountClient(result: { data: unknown; error: unknown }) {
   const upsert = vi.fn().mockResolvedValue(result);
@@ -88,6 +112,17 @@ interface ReplayAdapterCase {
 }
 
 const replayAdapters: ReplayAdapterCase[] = [
+  {
+    name: "syncJournaledTaskDraftAccept",
+    invalid: (client) =>
+      syncJournaledTaskDraftAccept(client, { ...draftAcceptInput, title: " " }),
+    valid: (client) => syncJournaledTaskDraftAccept(client, draftAcceptInput),
+    missingWriteId: (client) =>
+      syncJournaledTaskDraftAccept(client, {
+        ...draftAcceptInput,
+        client_write_id: "",
+      }),
+  },
   {
     name: "syncJournaledWin",
     invalid: (client) =>
@@ -150,6 +185,34 @@ const replayAdapters: ReplayAdapterCase[] = [
 ];
 
 describe("replay adapter input failures", () => {
+  it.each<[string, Partial<SyncJournaledTaskDraftAcceptInput>]>([
+    [
+      "an invalid mention",
+      {
+        // A persisted row can predate the TypeScript input contract.
+        // @ts-expect-error Exercise an invalid role from a stored journal.
+        person_mentions: [{ name: privateInput, role: "unsupported" }],
+      },
+    ],
+    ["an invalid acceptance timestamp", { accepted_at: privateInput }],
+  ])("rejects %s before looking up the account", async (_label, patch) => {
+    const account = accountClient({ data: null, error: null });
+    const failure = await syncJournaledTaskDraftAccept(account.client, {
+      ...draftAcceptInput,
+      ...patch,
+    }).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(PersistenceWriteError);
+    expect(getPersistenceFailureKind(failure)).toBe("invalid-write");
+    expect(failure).not.toHaveProperty("issues");
+    expect(failure).not.toHaveProperty("cause");
+    expect((failure as Error).message).not.toContain(privateInput);
+    expect(JSON.stringify(failure)).not.toContain(privateInput);
+    expect(account.getUser).not.toHaveBeenCalled();
+    expect(account.rpc).not.toHaveBeenCalled();
+    expect(account.from).not.toHaveBeenCalled();
+  });
+
   it.each(replayAdapters)(
     "$name classifies invalid input before any request and keeps other failures unknown",
     async (adapter) => {

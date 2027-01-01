@@ -35,6 +35,10 @@ import { WorkflowProvider, useWorkflow } from "@/lib/WorkflowContext";
 import {
   clearPendingWrites,
   listPendingWrites,
+  markPendingWriteSynced,
+  subscribePendingWriteChanges,
+  visiblePendingWriteCount,
+  withPendingWriteReplayLock,
 } from "@/lib/durability/pendingWriteJournal";
 import {
   journalPlanUnplacementWrite,
@@ -46,6 +50,7 @@ import {
   ACCOUNT_SAVE_FAILED,
   SIGNED_OUT_SAVING_ON_THIS_DEVICE,
   savedOnThisDeviceBanner,
+  savedOnThisDeviceAndSendingBanner,
 } from "@/lib/statusVocabulary";
 import { STORAGE_KEY } from "@/lib/workflowContext/reducerCore";
 import {
@@ -261,6 +266,8 @@ vi.mock("@/lib/durability/pendingWriteJournal", async () => {
   return {
     ...actual,
     listPendingWrites: mockListPendingWrites,
+    subscribePendingWriteChanges: vi.fn(actual.subscribePendingWriteChanges),
+    visiblePendingWriteCount: vi.fn(actual.visiblePendingWriteCount),
   };
 });
 
@@ -533,6 +540,72 @@ it("keeps an unassigned draft hidden and intact when a second copy exceeds quota
   }
 });
 
+it("settles first sync and a new device save while a peer holds replay indefinitely", async () => {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "locks");
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let admitted = false;
+  const request = vi.fn(
+    async (
+      _name: string,
+      _options: LockOptions,
+      start: () => Promise<unknown>,
+    ) => {
+      await held;
+      admitted = true;
+      return start();
+    },
+  );
+  let unmount: (() => void) | undefined;
+  Object.defineProperty(navigator, "locks", {
+    configurable: true,
+    value: { request },
+  });
+  try {
+    mockListAreas.mockResolvedValue({
+      provider: "supabase",
+      areas: [PERSISTED_AREA],
+    });
+    ({ unmount } = render(
+      <WorkflowProvider>
+        <Harness />
+      </WorkflowProvider>,
+    ));
+    await waitFor(() => expect(request).toHaveBeenCalled());
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("sync-account")).toHaveTextContent("synced");
+        // Only the caller's wait ends. The lock request must keep its turn.
+        expect(request.mock.calls[0]?.[1].signal?.aborted).not.toBe(true);
+        expect(admitted).toBe(false);
+      },
+      { timeout: 3500 },
+    );
+    fireEvent.click(screen.getByText("Confirm win"));
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("notice-message")).toHaveTextContent(
+          savedOnThisDeviceAndSendingBanner("Your win"),
+        );
+      },
+      { timeout: 3500 },
+    );
+    expect(await listPendingWrites("win")).toHaveLength(1);
+    expect(mockSyncJournaledWin).not.toHaveBeenCalled();
+  } finally {
+    unmount?.();
+    if (previous) Object.defineProperty(navigator, "locks", previous);
+    else Reflect.deleteProperty(navigator, "locks");
+    // A never-resolved mock leaves the module-wide replayTail stuck across
+    // every subsequent sign-in test. Drain it even on assertion failure.
+    release();
+    await withPendingWriteReplayLock(async () => undefined);
+  }
+  expect(admitted).toBe(true);
+}, 10_000);
+
 it.each([
   "online edit",
   "direct rejection",
@@ -631,9 +704,13 @@ it.each([
           rationale: "Later",
         };
         const second = { ...first, proposed_end: "2027-01-01T16:00:00.000Z" };
-        act(() => observedWorkflow.editLocalProposal(proposal.id, first));
+        act(() => {
+          void observedWorkflow.editLocalProposal(proposal.id, first);
+        });
         await waitFor(() => expect(edit).toHaveBeenCalledTimes(1));
-        act(() => observedWorkflow.editLocalProposal(proposal.id, second));
+        act(() => {
+          void observedWorkflow.editLocalProposal(proposal.id, second);
+        });
         await waitFor(async () =>
           expect(await listPendingWrites("proposal_edit")).toHaveLength(2),
         );
@@ -658,13 +735,13 @@ it.each([
         return;
       }
       if (path === "online edit") {
-        act(() =>
-          observedWorkflow.editLocalProposal(proposal.id, {
+        act(() => {
+          void observedWorkflow.editLocalProposal(proposal.id, {
             proposed_start: "2027-01-01T14:00:00.000Z",
             proposed_end: "2027-01-01T15:00:00.000Z",
             rationale: "Later",
-          }),
-        );
+          });
+        });
         await waitFor(async () => {
           expect(current()?.status).toBe("edited");
           expect(edit).toHaveBeenCalled();
@@ -695,9 +772,9 @@ it.each([
           proposed_end: proposal.proposed_end,
         });
         expect(observedWorkflow.syncStatus.pendingLocalChanges).toBeFalsy();
-        expect(
-          screen.getByTestId("proposal-decision-notice"),
-        ).toHaveTextContent("already decided");
+        expect(screen.getByTestId("notice-message")).toHaveTextContent(
+          "This time was already accepted, rejected or replaced. Your change wasn’t applied.",
+        );
       });
       expect(await listPendingWrites()).toEqual([]);
     } finally {
@@ -708,7 +785,13 @@ it.each([
   },
 );
 
-it.each(["immediate", "online", "other tab", "old undo"] as const)(
+it.each([
+  "immediate",
+  "online",
+  "overlapping counts",
+  "other tab",
+  "old undo",
+] as const)(
   "S1: the mounted provider clears a refused placement and keeps Done after reload (%s)",
   async (path) => {
     seedSessionStorageWithPresyncedTask();
@@ -732,6 +815,9 @@ it.each(["immediate", "online", "other tab", "old undo"] as const)(
     read("active");
     const api = await import("@/lib/data/workflow");
     const place = vi.spyOn(api, "placeTimeBlock");
+    const heldCounts: Array<() => void> = [];
+    const count = vi.mocked(visiblePendingWriteCount);
+    const countReal = count.getMockImplementation()!;
     let offline = path !== "immediate";
     place.mockImplementation(async () => {
       if (offline) throw new Error("offline");
@@ -781,6 +867,19 @@ it.each(["immediate", "online", "other tab", "old undo"] as const)(
             (await listPendingWrites("plan_placement"))[0]?.last_attempt_failed,
           ).toBe(true),
         );
+        if (path === "overlapping counts") {
+          await waitFor(() => {
+            expect(observedWorkflow.areasReadbackSettled).toBe(true);
+            expect(observedWorkflow.syncStatus.account).toBe("local-only");
+            expect(observedWorkflow.syncStatus.pendingLocalChanges).toBe(true);
+          });
+          count.mockImplementation(async () => {
+            const value = await countReal();
+            if (!value)
+              await new Promise<void>((resolve) => heldCounts.push(resolve));
+            return value;
+          });
+        }
         place.mockClear();
         offline = false;
         if (path === "other tab" || path === "old undo") {
@@ -819,6 +918,30 @@ it.each(["immediate", "online", "other tab", "old undo"] as const)(
             window.dispatchEvent(new Event("online"));
           });
           await waitFor(() => expect(place).toHaveBeenCalledTimes(1));
+          if (path === "overlapping counts") {
+            await waitFor(() => expect(heldCounts.length).toBeGreaterThan(0));
+            const first = heldCounts.length;
+            act(() => {
+              window.dispatchEvent(new Event("focus"));
+            });
+            await waitFor(() =>
+              expect(heldCounts.length).toBeGreaterThan(first),
+            );
+            await act(async () => {
+              for (const release of heldCounts.slice(0, first)) release();
+            });
+            await waitFor(() =>
+              expect(
+                observedWorkflow.state.tasks.find(
+                  (row) => row.id === PRESYNCED_TASK_ID,
+                )?.status,
+              ).toBe("done"),
+            );
+            count.mockImplementation(countReal);
+            await act(async () => {
+              for (const release of heldCounts) release();
+            });
+          }
         }
       }
       await check();
@@ -832,6 +955,8 @@ it.each(["immediate", "online", "other tab", "old undo"] as const)(
       await check();
       expect(place).toHaveBeenCalledTimes(1);
     } finally {
+      count.mockImplementation(countReal);
+      for (const release of heldCounts) release();
       place.mockRestore();
     }
   },
@@ -1298,7 +1423,7 @@ describe("#960 defects 1+2: a session arriving without a remount drains the jour
     expect(mockListAreas.mock.calls.length - before).toBe(2);
   });
 
-  it("keeps account proposals unchanged when direct delivery is paused", async () => {
+  it("queues account proposals and rejections for the known owner when direct delivery is paused", async () => {
     seedSessionStorageWithPresyncedTask();
     const seed = JSON.parse(window.sessionStorage.getItem(STORAGE_KEY)!);
     seed.tasks[0].first_tiny_step = "Open notes";
@@ -1326,12 +1451,15 @@ describe("#960 defects 1+2: a session arriving without a remount drains the jour
     );
     const rows = observedWorkflow.state.timeBlockProposals;
     expect(rows).toMatchObject([{ id: proposal.id, status: "proposed" }]);
+    expect(getDeviceAccount()).toBe(PERSISTED_AREA.user_id);
     await act(async () => {
       expect(await observedWorkflow.rejectLocalProposal(proposal.id)).toBe(
-        false,
+        true,
       );
     });
-    expect(observedWorkflow.state.timeBlockProposals).toEqual(rows);
+    expect(observedWorkflow.state.timeBlockProposals[0].status).toBe(
+      "rejected",
+    );
     await act(async () => {
       expect(
         await observedWorkflow.createLocalProposalForTask({
@@ -1340,12 +1468,14 @@ describe("#960 defects 1+2: a session arriving without a remount drains the jour
           proposedEnd: proposal.proposed_end,
           rationale: "New time",
         }),
-      ).toBe(false);
+      ).toBe(true);
     });
-    expect(observedWorkflow.state.timeBlockProposals).toEqual(rows);
-    expect(observedWorkflow.syncStatus.message).toContain(
-      "Confirm your account",
-    );
+    expect(observedWorkflow.state.timeBlockProposals).toHaveLength(2);
+    for (const entity of ["proposal_reject", "proposal_create"] as const) {
+      expect(await listPendingWritesActual(entity)).toMatchObject([
+        { owner_user_id: PERSISTED_AREA.user_id },
+      ]);
+    }
   });
   it("leaves area-free journal work untouched during a signed-out reconnect", async () => {
     render(
@@ -2930,7 +3060,93 @@ describe("#960 defects 1+2: a session arriving without a remount drains the jour
     // #967 root/independent review, finding 2's own required test: the
     // failure-only refresh must not touch any of the four legacy journal
     // arrays, even as some of their own entries actually drain this pass.
+    it.each([false, true])(
+      "keeps the delivered win visible after the journal's own notification (old read last %s)",
+      async (last) => {
+        const heldDay = "2026-09-17";
+        await journalReviewWrite({
+          workflowAreaId: null,
+          persistedAreaId: null,
+          reviewType: "daily",
+          periodStart: heldDay,
+          periodEnd: heldDay,
+          summaryJson: {},
+        });
+        const win = {
+          source_task_id: PRESYNCED_TASK_ID,
+          title: "Finished a checklist",
+          occurred_at: "2026-09-16T00:00:00.000Z",
+        };
+        await journalWinWrite({
+          workflowTaskId: PRESYNCED_TASK_ID,
+          persistedTaskId: PRESYNCED_TASK_ID,
+          persistedAreaId: PERSISTED_AREA.id,
+          title: win.title,
+          detail: null,
+          occurredAt: win.occurred_at,
+        });
+        mockListAreas.mockResolvedValue({
+          provider: "supabase",
+          areas: [PERSISTED_AREA],
+        });
+        mockSyncJournaledReviewEntry.mockRejectedValue(new Error("Offline"));
+        let delivered = false;
+        mockListWinRecords.mockImplementation(async () => ({
+          provider: "supabase",
+          winRecords: delivered ? [win] : [],
+        }));
+        let releaseOld!: () => void;
+        if (last) {
+          mockListWinRecords.mockImplementationOnce(async () => {
+            await new Promise<void>((resolve) => {
+              releaseOld = resolve;
+            });
+            return { provider: "supabase", winRecords: [] };
+          });
+        }
+        mockSyncJournaledWin.mockImplementation(async () => {
+          delivered = true;
+          return { provider: "supabase" };
+        });
+        render(
+          <WorkflowProvider>
+            <Harness />
+          </WorkflowProvider>,
+        );
+        await waitFor(() =>
+          expect(observedWorkflow.areasReadbackSettled).toBe(true),
+        );
+        expect(await listPendingWrites("win")).toEqual([]);
+        // Wait for the journal's own notification. A synthetic focus event
+        // would let this pass if the delivery stopped notifying this tab.
+        await waitFor(() =>
+          expect(observedWorkflow.journalledLoggedWins).toHaveLength(0),
+        );
+        expect(observedWorkflow.journalledClosedDays).toContain(heldDay);
+        expect(observedWorkflow.syncStatus.pendingSaveFailed).toBe(true);
+        await waitFor(() =>
+          expect(observedWorkflow.accountLoggedWins).toMatchObject([
+            { taskId: PRESYNCED_TASK_ID, title: win.title },
+          ]),
+        );
+        if (last) {
+          await act(async () => {
+            releaseOld();
+          });
+          expect(observedWorkflow.accountLoggedWins).toMatchObject([
+            { taskId: PRESYNCED_TASK_ID, title: win.title },
+          ]);
+        }
+        expect(mockSyncJournaledWin).toHaveBeenCalledTimes(1);
+      },
+    );
+
     it("the failure-only post-replay refresh preserves all four legacy journal arrays, even as some of their own entries actually drain", async () => {
+      // Isolate this refresh from full reads scheduled by a journal change.
+      // The test above exercises the real subscription and account handoff.
+      vi.mocked(subscribePendingWriteChanges).mockImplementationOnce(
+        () => () => {},
+      );
       const closedDay = "2026-09-16";
       const failedDay = "2026-09-17";
 
@@ -4693,6 +4909,223 @@ describe("W3-16 #4: reconnect keeps a closed day closed until the account confir
     };
   }
 
+  it("peer journal notifications retain the owner's unconfirmed close and discard an older win snapshot", async () => {
+    const peer = new EventTarget();
+    class TestChannel {
+      addEventListener = peer.addEventListener.bind(peer);
+      removeEventListener = peer.removeEventListener.bind(peer);
+      postMessage() {}
+      close() {}
+    }
+    vi.stubGlobal("BroadcastChannel", TestChannel);
+    const signal = () =>
+      peer.dispatchEvent(new MessageEvent("message", { data: null }));
+    let release: (() => void) | undefined;
+    try {
+      setDeviceAccount(PERSISTED_AREA.user_id);
+      await mountWithUndeliveredClose();
+      await journalWinWrite({
+        workflowTaskId: PRESYNCED_TASK_ID,
+        persistedTaskId: PRESYNCED_TASK_ID,
+        persistedAreaId: null,
+        title: "Synthetic peer win",
+        detail: null,
+        occurredAt: day,
+      });
+      act(() => {
+        signal();
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("journalled-logged-wins")).toHaveTextContent(
+          PRESYNCED_TASK_ID,
+        ),
+      );
+      const snapshot = await listPendingWritesActual();
+      mockListPendingWrites.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = () => resolve(snapshot);
+          }),
+      );
+      act(() => {
+        signal();
+      });
+      await waitFor(() => expect(release).toBeTypeOf("function"));
+      for (const write of snapshot)
+        await markPendingWriteSynced(write.client_write_id);
+      act(() => {
+        signal();
+      });
+      await waitFor(() =>
+        expect(
+          screen.getByTestId("journalled-logged-wins"),
+        ).toBeEmptyDOMElement(),
+      );
+      expect(closedDayTiers().account).not.toContain(day);
+      expect(closedDayTiers().journalled).toContain(day);
+      await act(async () => {
+        release!();
+      });
+      expect(
+        screen.getByTestId("journalled-logged-wins"),
+      ).toBeEmptyDOMElement();
+      expect(closedDayTiers().journalled).toContain(day);
+    } finally {
+      release?.();
+      setDeviceAccount(undefined);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["delivered", "newer read failed", "A to B to A"] as const)(
+    "a held read is the sole witness to an owned close: %s",
+    async (scenario) => {
+      const peer = new EventTarget();
+      class TestChannel {
+        addEventListener = peer.addEventListener.bind(peer);
+        removeEventListener = peer.removeEventListener.bind(peer);
+        postMessage() {}
+        close() {}
+      }
+      vi.stubGlobal("BroadcastChannel", TestChannel);
+      const signal = () =>
+        peer.dispatchEvent(new MessageEvent("message", { data: null }));
+      let release: (() => void) | undefined;
+      const onlyHeld = "2026-09-05";
+      try {
+        setDeviceAccount(PERSISTED_AREA.user_id);
+        await mountWithUndeliveredClose();
+        // Only the older in-flight snapshot sees this second period.
+        const [first] = await listPendingWritesActual("review");
+        const observed = {
+          ...first!,
+          client_write_id: "held-close",
+          payload: { ...first!.payload, period_start: onlyHeld },
+        };
+        mockListPendingWrites.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              release = () =>
+                resolve([
+                  observed,
+                  {
+                    entity: "win",
+                    owner_user_id: PERSISTED_AREA.user_id,
+                    payload: {
+                      workflow_task_id: "held-win",
+                      title: "Win",
+                      occurred_at: day,
+                    },
+                  },
+                ]);
+            }),
+        );
+        act(() => {
+          signal();
+        });
+        await waitFor(() => expect(release).toBeTypeOf("function"));
+        // Peer notifications are coalesced. Dispatch alone does not start the
+        // next read. Settle only that read while the sole witness stays held.
+        const beforePeerRead = mockListPendingWrites.mock.results.length;
+        if (scenario === "newer read failed") {
+          mockListPendingWrites.mockRejectedValueOnce(new Error("Unavailable"));
+        } else {
+          mockListPendingWrites.mockResolvedValueOnce([]);
+        }
+        await act(async () => {
+          signal();
+        });
+        await waitFor(() =>
+          expect(mockListPendingWrites.mock.results.length).toBeGreaterThan(
+            beforePeerRead,
+          ),
+        );
+        await settleJournalReads(beforePeerRead);
+        if (scenario === "A to B to A") {
+          setDeviceAccount("synthetic-other-account");
+          setDeviceAccount(PERSISTED_AREA.user_id);
+        }
+        await act(async () => {
+          release!();
+        });
+        expect(closedDayTiers().journalled?.includes(onlyHeld)).toBe(
+          scenario !== "A to B to A",
+        );
+        expect(
+          screen
+            .getByTestId("journalled-logged-wins")
+            .textContent?.includes("held-win"),
+        ).toBe(scenario === "newer read failed");
+      } finally {
+        release?.();
+        setDeviceAccount(undefined);
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+  it.each([false, true])(
+    "dequeues a duplicate close and tells its owner only about a different summary (different=%s)",
+    async (different) => {
+      await mountWithUndeliveredClose();
+      mockSyncJournaledReviewEntry.mockResolvedValue({
+        provider: "supabase",
+        userId: PERSISTED_AREA.user_id,
+        summaryComparison: different ? "different" : "same",
+      });
+      mockListExecutionReviewItems.mockResolvedValue({
+        provider: "supabase",
+        tasks: [],
+        blocks: [],
+        sessions: [],
+        reviewEntries: [
+          {
+            user_id: PERSISTED_AREA.user_id,
+            review_type: "daily",
+            period_start: day,
+            period_end: day,
+            summary_json: different ? { wins: 2 } : {},
+          },
+        ],
+      });
+      await act(async () => {
+        window.dispatchEvent(new Event("online"));
+      });
+      await waitFor(async () => {
+        expect(await listPendingWritesActual("review")).toHaveLength(0);
+        expect(closedDayTiers().account).toContain(day);
+      });
+      const notice = () => screen.getByTestId("notice-message");
+      if (different) {
+        await waitFor(() =>
+          expect(notice()).toHaveTextContent(`different summary for ${day}`),
+        );
+      } else {
+        expect(notice()).not.toHaveTextContent("different summary");
+      }
+
+      const nextOwner = "88888888-8888-4888-8888-888888888888";
+      mockGetUser.mockResolvedValue({
+        data: { user: { id: nextOwner } },
+        error: null,
+      });
+      mockListAreas.mockResolvedValue({
+        provider: "supabase",
+        areas: [{ ...PERSISTED_AREA, user_id: nextOwner }],
+      });
+      mockListExecutionReviewItems.mockResolvedValue({
+        provider: "supabase",
+        tasks: [],
+        blocks: [],
+        sessions: [],
+        reviewEntries: [],
+      });
+      await act(async () => {
+        authListener.callback?.("SIGNED_IN", { user: { id: nextOwner } });
+      });
+      expect(notice()).not.toHaveTextContent("different summary");
+    },
+  );
+
   // The reconnect path hands off device evidence only after the account
   // confirms the day (W3-16 #4).
   it("control: the account read holds the day, so the account tier takes it over on reconnect", async () => {
@@ -6156,6 +6589,64 @@ it.each(["snapshot", "draftOwner", "quota"])(
   },
 );
 
+it("keeps a skipped proposal through background reads until shown in a visible tab", async () => {
+  const api = await import("@/lib/data/workflow");
+  const { ProposalSkippedError } =
+    await import("@/lib/workflow/droppedProposal");
+  const { journalProposalCreateWrite } =
+    await import("@/lib/durability/durableWrites");
+  const { useNoticeShown } = await import("../app/components/useNoticeShown");
+  function Notice() {
+    const notice = resolveDeviceSaveNotice(useWorkflow().syncStatus);
+    useNoticeShown(notice?.onShown);
+    return <span data-testid="visible-notice">{notice?.message}</span>;
+  }
+
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  const create = vi
+    .spyOn(api, "createTimeBlockProposal")
+    .mockRejectedValue(new ProposalSkippedError("dropped"));
+  try {
+    mockListAreas.mockResolvedValue({
+      provider: "supabase",
+      areas: [PERSISTED_AREA],
+    });
+    await journalProposalCreateWrite({
+      workflow_task_id: PRESYNCED_TASK_ID,
+      workflow_proposal_id: "proposal-9",
+      persisted_task_id: PRESYNCED_TASK_ID,
+      proposed_start: "2026-12-24T23:45:00Z",
+      proposed_end: "2026-12-25T00:15:00Z",
+      rationale: null,
+    });
+    render(
+      <WorkflowProvider>
+        <Harness />
+        <Notice />
+      </WorkflowProvider>,
+    );
+    const notice = () => screen.getByTestId("visible-notice");
+    await waitFor(() => expect(create).toHaveBeenCalled());
+    await waitFor(() => expect(notice()).toHaveTextContent("task was dropped"));
+    const read = () =>
+      act(async () => {
+        await observedWorkflow.refreshPersistedWorkflow();
+      });
+    await read();
+    expect(notice()).toHaveTextContent("task was dropped");
+    hidden.mockReturnValue(false);
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(notice()).toHaveTextContent("task was dropped");
+    await read();
+    expect(notice()).not.toHaveTextContent("task was dropped");
+  } finally {
+    hidden.mockRestore();
+    create.mockRestore();
+  }
+});
+
 it("keeps a trial owner's draft and clock private if the upgrade has no account client", async () => {
   await clearStoredTaskDrafts();
   const owner = PERSISTED_AREA.user_id;
@@ -6407,6 +6898,144 @@ it("keeps an unknown Capture owner isolated on a failed identity read", async ()
     "Unconfirmed owner's thought",
   );
 });
+
+it("drops a draft from a tab predating the journal without inventing a write", async () => {
+  const work = acceptLatestDraft(
+    captureWorkflow(workflowSeed(), "Draw a green triangle"),
+  );
+  const task = work.tasks[0];
+  const proposal = {
+    id: "proposal-17",
+    user_id: task.user_id,
+    area_id: task.area_id,
+    task_id: task.id,
+    proposed_start: "2027-02-04T14:00:00.000Z",
+    proposed_end: "2027-02-04T15:00:00.000Z",
+    created_at: "2027-02-04T11:00:00.000Z",
+    rationale: "Before the update",
+    conflict_flag: false,
+    status: "proposed",
+  };
+  window.sessionStorage.setItem(
+    STORAGE_KEY,
+    JSON.stringify({ ...work, timeBlockProposals: [proposal] }),
+  );
+  const client = mockCreateSupabaseBrowserClient();
+  mockCreateSupabaseBrowserClient.mockReturnValue(null);
+  const view = render(
+    <WorkflowProvider>
+      <Harness />
+    </WorkflowProvider>,
+  );
+  try {
+    await waitFor(() =>
+      expect(observedWorkflow.state.timeBlockProposals[0]?.id).toBe(
+        proposal.id,
+      ),
+    );
+    expect(await listPendingWritesActual("proposal_create")).toEqual([]);
+    await act(async () => {
+      expect(await observedWorkflow.rejectLocalProposal(proposal.id)).toBe(
+        true,
+      );
+    });
+    expect(observedWorkflow.state.timeBlockProposals[0].status).toBe(
+      "rejected",
+    );
+    expect(await listPendingWritesActual("proposal_create")).toEqual([]);
+    expect(await listPendingWritesActual("proposal_reject")).toEqual([]);
+  } finally {
+    view.unmount();
+    mockCreateSupabaseBrowserClient.mockReturnValue(client);
+  }
+});
+
+it.each(["allow", "refuse", "read failure"])(
+  "keeps a local rejection consistent with the queue after a device operation (%s)",
+  async (result) => {
+    const work = acceptLatestDraft(
+      captureWorkflow(workflowSeed(), "Fold a crane"),
+    );
+    const task = work.tasks[0];
+    window.sessionStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ ...work, timeBlockProposals: [] }),
+    );
+    const client = mockCreateSupabaseBrowserClient();
+    mockCreateSupabaseBrowserClient.mockReturnValue(null);
+    const view = render(
+      <WorkflowProvider>
+        <Harness />
+      </WorkflowProvider>,
+    );
+    try {
+      await waitFor(() =>
+        expect(observedWorkflow.state.tasks[0]?.id).toBe(task.id),
+      );
+      await act(async () => {
+        expect(
+          await observedWorkflow.createLocalProposalForTask({
+            taskId: task.id,
+            proposedStart: "2027-02-04T14:00:00.000Z",
+            proposedEnd: "2027-02-04T15:00:00.000Z",
+            rationale: "A quiet hour",
+          }),
+        ).toBe(true);
+      });
+      const proposal = observedWorkflow.state.timeBlockProposals[0];
+      const queued = () => listPendingWritesActual("proposal_create");
+      await waitFor(async () =>
+        expect(await queued()).toMatchObject([
+          { payload: { workflow_proposal_id: proposal.id } },
+        ]),
+      );
+      const before = await queued();
+      const refuse = result !== "allow";
+      const get = IDBIndex.prototype.get;
+      let refusedRead = false;
+      const failedLookup =
+        result === "read failure"
+          ? vi.spyOn(IDBIndex.prototype, "get").mockImplementation(function (
+              this: IDBIndex,
+              id: IDBValidKey | IDBKeyRange,
+            ) {
+              if (id === before[0].client_write_id) {
+                refusedRead = true;
+                throw new DOMException("Cannot read", "UnknownError");
+              }
+              return get.call(this, id);
+            })
+          : null;
+      const blocked =
+        result === "refuse"
+          ? vi
+              .spyOn(IDBObjectStore.prototype, "delete")
+              .mockImplementationOnce(() => {
+                throw new DOMException("Full", "QuotaExceededError");
+              })
+          : null;
+      try {
+        await act(async () => {
+          expect(await observedWorkflow.rejectLocalProposal(proposal.id)).toBe(
+            !refuse,
+          );
+        });
+        if (failedLookup) expect(refusedRead).toBe(true);
+        if (blocked) expect(blocked).toHaveBeenCalled();
+        expect(await queued()).toEqual(refuse ? before : []);
+        expect(observedWorkflow.state.timeBlockProposals[0].status).toBe(
+          refuse ? proposal.status : "rejected",
+        );
+      } finally {
+        failedLookup?.mockRestore();
+        blocked?.mockRestore();
+      }
+    } finally {
+      view.unmount();
+      mockCreateSupabaseBrowserClient.mockReturnValue(client);
+    }
+  },
+);
 
 it.each([false, true])(
   "confirms a demo rejection only after the tab write (quota %s)",

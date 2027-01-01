@@ -36,6 +36,23 @@
  */
 export { localDayStamp as localIsoDate } from "../time/localDay";
 
+// Summaries are JSON. Account storage may reorder object fields. Array
+// order, including the order of entries nested inside objects, is meaningful.
+export function dailySummariesDiffer(local: unknown, saved: unknown): boolean {
+  function canonical(value: unknown) {
+    return JSON.stringify(value, (_key, item) =>
+      item !== null && typeof item === "object" && !Array.isArray(item)
+        ? Object.fromEntries(
+            Object.keys(item)
+              .sort()
+              .map((key) => [key, item[key]]),
+          )
+        : item,
+    );
+  }
+  return canonical(local) !== canonical(saved);
+}
+
 /**
  * One recorded day-close, and where it actually lives.
  *

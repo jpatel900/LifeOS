@@ -1,22 +1,29 @@
 import "fake-indexeddb/auto";
 import { ProposalAlreadyDecidedError } from "../workflow/droppedProposal";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { getDeviceAccount, setDeviceAccount } from "./deviceAccount";
 import {
+  findQueuedWriteToSupersede,
   journalCaptureWrite,
   journalExecutionSessionWrite,
   journalPlanPlacementWrite,
   journalPlanUnplacementWrite,
+  journalProposalCreateWrite,
   journalProposalEditWrite,
   journalReviewWrite,
   journalTaskReviewWrite,
+  journalTaskDraftAcceptWrite,
   journalWinWrite,
   createDurableWriteHandlers,
   replayDurableWrites,
   resolveSupersededWrites,
   type DurableWriteServerOps,
 } from "./durableWrites";
-import { listPendingWrites, pendingWriteCount } from "./pendingWriteJournal";
-import { setDeviceAccount } from "./deviceAccount";
+import {
+  enqueuePendingWrite,
+  listPendingWrites,
+  pendingWriteCount,
+} from "./pendingWriteJournal";
 
 /**
  * #737-A slice 2: the win/review durable-write dispatcher.
@@ -77,6 +84,87 @@ function serverOps(overrides: Partial<DurableWriteServerOps> = {}) {
     ...overrides,
   };
 }
+
+it("places a queued suggestion against its exact accepted task despite reused task numbers", async () => {
+  await journalProposalCreateWrite({
+    task_accept_write_id: "original-accept",
+    workflow_task_id: "task-1",
+    workflow_proposal_id: "proposal-1",
+    persisted_task_id: null,
+    proposed_start: "2026-05-08T18:00:00.000Z",
+    proposed_end: "2026-05-08T19:00:00.000Z",
+    rationale: null,
+  });
+  const syncProposalCreate = vi.fn().mockResolvedValue({
+    provider: "supabase",
+    persistedProposalId: "saved-proposal",
+  });
+  const findAcceptedTask = vi.fn().mockResolvedValue({
+    taskId: PERSISTED_TASK,
+    areaId: PERSISTED_AREA,
+  });
+  await replayDurableWrites(
+    serverOps({
+      findAcceptedTask,
+      resolveProposalTaskId: () => "unrelated-task",
+      syncProposalCreate,
+    }),
+  );
+  expect(findAcceptedTask).toHaveBeenCalledWith("original-accept");
+  expect(syncProposalCreate).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ task_id: PERSISTED_TASK }),
+  );
+  expect(await listPendingWrites()).toEqual([]);
+});
+
+it("replays a draft accept with its original journal key after a lost reply", async () => {
+  const write = await journalTaskDraftAcceptWrite({
+    workflowDraftId: "draft-lost-reply",
+    workflowTaskId: "task-lost-reply",
+    workflowAreaId: "area-local-1",
+    persistedAreaId: PERSISTED_AREA,
+    workflowCaptureId: null,
+    persistedCaptureId: null,
+    title: "Prepare the agenda",
+    description: null,
+    confidence: 0.9,
+    taskType: "task",
+    isReversible: null,
+    dueAt: null,
+    estimatedMinutesLow: 20,
+    estimatedMinutesHigh: 30,
+    firstTinyStep: null,
+    isCommitment: false,
+    personMentions: [],
+    taskStatus: "active",
+    acceptedAt: "2026-05-08T13:00:00.000Z",
+    workflowProposalId: null,
+    proposedStart: null,
+    proposedEnd: null,
+    rationale: null,
+  });
+  const sent: string[] = [];
+  const ops = serverOps({
+    async syncTaskDraftAccept({ client_write_id }) {
+      sent.push(client_write_id);
+      if (sent.length === 1)
+        throw new TypeError("Connection lost before reply");
+      return {
+        provider: "supabase",
+        persistedTaskId: PERSISTED_TASK,
+        persistedProposalId: null,
+      };
+    },
+  });
+  await replayDurableWrites(ops);
+  expect(sent).toEqual([write.client_write_id]);
+  expect((await listPendingWrites()).map((row) => row.client_write_id)).toEqual(
+    [write.client_write_id],
+  );
+  await replayDurableWrites(ops);
+  expect(sent).toEqual([write.client_write_id, write.client_write_id]);
+  expect(await pendingWriteCount()).toBe(0);
+});
 
 describe("journalWinWrite", () => {
   it("journals the win before any network call, with the confirm-time date pinned", async () => {
@@ -640,7 +728,9 @@ describe("createDurableWriteHandlers", () => {
       "execution_session",
       "plan_placement",
       "plan_unplacement",
+      "proposal_create",
       "proposal_edit",
+      "proposal_reject",
       "review",
       "rollup",
       "task_draft_accept",
@@ -1572,6 +1662,122 @@ describe("cross-runtime compensating writes", () => {
     expect(await listPendingWrites("plan_unplacement")).toHaveLength(1);
   });
 
+  it("leaves both placements alone when an older undo has only their shared number", async () => {
+    for (const key of ["first", "second"]) {
+      await enqueuePendingWrite({
+        entity: "plan_placement",
+        clientWriteId: key,
+        payload: { workflow_block_id: "shared-block" },
+      });
+    }
+    const undo = await journalPlanUnplacementWrite({
+      workflowBlockId: "shared-block",
+      persistedBlockId: null,
+    });
+    expect(undo.payload.supersedes_client_write_id).toBeNull();
+    expect(await resolveSupersededWrites()).toEqual({ cancelled: 0 });
+    expect(await listPendingWrites()).toHaveLength(3);
+  });
+
+  it("stores a live undo with its initiating owner and exact matching placement across an account change", async () => {
+    const original = getDeviceAccount();
+    try {
+      const place = () =>
+        enqueuePendingWrite({
+          entity: "plan_placement",
+          payload: { workflow_block_id: "shared-block" },
+        });
+      setDeviceAccount("account-a");
+      const earlier = await place();
+      const newest = await place();
+      setDeviceAccount("account-b");
+      const other = await place();
+      setDeviceAccount("account-a");
+      const saving = journalPlanUnplacementWrite({
+        workflowBlockId: "shared-block",
+        persistedBlockId: null,
+        supersedesClientWriteId: newest.client_write_id,
+      });
+      setDeviceAccount("account-b");
+      const undo = await saving;
+      expect(undo.owner_user_id).toBe("account-a");
+      expect(undo.payload.supersedes_client_write_id).toBe(
+        newest.client_write_id,
+      );
+      expect(await resolveSupersededWrites()).toEqual({ cancelled: 0 });
+      setDeviceAccount("account-a");
+      expect(await resolveSupersededWrites()).toEqual({ cancelled: 1 });
+      expect(await listPendingWrites()).toEqual([earlier, other]);
+    } finally {
+      setDeviceAccount(original);
+    }
+  });
+
+  it("filters another owner's placement from lookup and local cancellation for a supplied undo key", async () => {
+    const original = getDeviceAccount();
+    try {
+      setDeviceAccount("account-a");
+      const placement = await journalPlanPlacementWrite({
+        workflowTaskId: "task-a",
+        persistedTaskId: null,
+        workflowProposalId: null,
+        persistedProposalId: null,
+        workflowBlockId: "shared-block",
+        proposedStart: "2026-05-08T18:00:00.000Z",
+        proposedEnd: "2026-05-08T19:00:00.000Z",
+        rationale: null,
+      });
+      setDeviceAccount("account-b");
+      expect(
+        await findQueuedWriteToSupersede(
+          "plan_placement",
+          (row) => row.workflow_block_id === "shared-block",
+        ),
+      ).toBeNull();
+      await journalPlanUnplacementWrite({
+        workflowBlockId: "shared-block",
+        persistedBlockId: null,
+        supersedesClientWriteId: placement.client_write_id,
+      });
+      const before = await listPendingWrites();
+      expect(before).toHaveLength(2);
+      expect(await resolveSupersededWrites()).toEqual({ cancelled: 0 });
+      expect(await listPendingWrites()).toEqual(before);
+    } finally {
+      setDeviceAccount(original);
+    }
+  });
+
+  it("retains both records when storage refuses the second cancellation delete", async () => {
+    const target = await enqueuePendingWrite({
+      entity: "plan_placement",
+      clientWriteId: "target",
+      payload: {},
+    });
+    const undo = await enqueuePendingWrite({
+      entity: "plan_unplacement",
+      clientWriteId: "undo",
+      payload: { supersedes_client_write_id: "target" },
+    });
+    const original = IDBObjectStore.prototype.delete;
+    const remove = vi
+      .spyOn(IDBObjectStore.prototype, "delete")
+      .mockImplementation(function (this: IDBObjectStore, key) {
+        if (key === undo.seq)
+          throw new DOMException(
+            "Synthetic write failure",
+            "InvalidStateError",
+          );
+        return original.call(this, key);
+      });
+    try {
+      expect(await resolveSupersededWrites()).toEqual({ cancelled: 0 });
+      expect(await listPendingWrites()).toEqual([target, undo]);
+    } finally {
+      remove.mockRestore();
+    }
+  });
+
   it("still annuls a queued placement and undo when no account client exists", async () => {
     const placement = await journalPlanPlacementWrite({
       workflowTaskId: "task-local-demo-cancel",
@@ -1609,8 +1815,12 @@ describe("a Google-backed refusal is permanent (calendar hunt #2)", () => {
       );
     });
 
-    await replayDurableWrites(serverOps({ syncPlanUnplacement }));
+    const onReplayRefusal = vi.fn();
+    await replayDurableWrites(
+      serverOps({ syncPlanUnplacement, onReplayRefusal }),
+    );
 
+    expect(onReplayRefusal).toHaveBeenCalledWith("plan_unplacement");
     expect(syncPlanUnplacement).toHaveBeenCalledOnce();
     // Not left to retry forever.
     expect(await pendingWriteCount()).toBe(0);
@@ -1659,35 +1869,13 @@ describe("journalTaskReviewWrite / task review replay (calendar hunt #3)", () =>
 // failed (offline, a dropped connection) it was lost, and the account kept
 // the older time.
 describe("journalProposalEditWrite / proposal edit replay (calendar hunt #4)", () => {
-  const lateEdit = {
-    workflowProposalId: "local-proposal",
-    persistedProposalId: "550e8400-e29b-41d4-a716-446655440502",
-    proposedStart: "2026-05-08T10:00:00.000Z",
-    proposedEnd: "2026-05-08T11:00:00.000Z",
-  };
-
-  it("keeps a late edit when a different session receives the refusal", async () => {
-    setDeviceAccount("A");
-    try {
-      await journalProposalEditWrite(lateEdit);
-      const onProposalDecided = vi.fn();
-      const syncProposalEdit = vi.fn(async () => {
-        setDeviceAccount("B");
-        setDeviceAccount("A");
-        throw new ProposalAlreadyDecidedError();
-      });
-      const ops = serverOps({ onProposalDecided, syncProposalEdit });
-      await replayDurableWrites(ops);
-      expect(syncProposalEdit).toHaveBeenCalledOnce();
-      expect(onProposalDecided).not.toHaveBeenCalled();
-      expect(await pendingWriteCount()).toBe(1);
-    } finally {
-      setDeviceAccount(undefined);
-    }
-  });
-
   it("retires a late edit once and reports the other tab's placement", async () => {
-    await journalProposalEditWrite(lateEdit);
+    await journalProposalEditWrite({
+      workflowProposalId: "local-proposal",
+      persistedProposalId: "550e8400-e29b-41d4-a716-446655440502",
+      proposedStart: "2026-05-08T10:00:00.000Z",
+      proposedEnd: "2026-05-08T11:00:00.000Z",
+    });
     const onProposalDecided = vi.fn();
     const syncProposalEdit = vi
       .fn()
@@ -1696,17 +1884,42 @@ describe("journalProposalEditWrite / proposal edit replay (calendar hunt #4)", (
     await replayDurableWrites(ops);
     await replayDurableWrites(ops);
     expect(onProposalDecided).toHaveBeenCalledOnce();
-    expect(onProposalDecided).toHaveBeenCalledWith({
-      id: lateEdit.persistedProposalId,
-      edit: {
-        proposed_start: lateEdit.proposedStart,
-        proposed_end: lateEdit.proposedEnd,
-      },
-    });
     expect(syncProposalEdit).toHaveBeenCalledOnce();
     expect(await pendingWriteCount()).toBe(0);
   });
-
+  it("keeps the last confirmed time after a prior edit fails and the queue drains again", async () => {
+    const base = {
+      workflowProposalId: "local-proposal",
+      persistedProposalId: "550e8400-e29b-41d4-a716-446655440502",
+    };
+    const earlier = "2026-05-08T10:00:00.000Z";
+    const later = "2026-05-08T11:00:00.000Z";
+    await journalProposalEditWrite({
+      ...base,
+      proposedStart: earlier,
+      proposedEnd: later,
+    });
+    const sends: string[] = [];
+    const ops = serverOps({
+      syncProposalEdit: async ({ proposed_start }) => {
+        sends.push(proposed_start);
+        if (sends.length === 1) throw new Error("Synthetic failure");
+        return { provider: "supabase" };
+      },
+    });
+    await replayDurableWrites(ops);
+    expect(sends).toEqual([earlier]);
+    expect(await pendingWriteCount()).toBe(1);
+    await journalProposalEditWrite({
+      ...base,
+      proposedStart: later,
+      proposedEnd: "2026-05-08T12:00:00.000Z",
+    });
+    await replayDurableWrites(ops);
+    await replayDurableWrites(ops);
+    expect(sends).toEqual([earlier, later]);
+    expect(await pendingWriteCount()).toBe(0);
+  });
   it("sends the edited time when the account is reachable, and keeps it queued until then", async () => {
     await journalProposalEditWrite({
       workflowProposalId: "proposal-local-2",

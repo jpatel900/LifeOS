@@ -1,5 +1,9 @@
-import { expect, test } from "@playwright/test";
+import { expect as baseExpect, test } from "@playwright/test";
 import { stubParseCaptureRoute } from "./helpers/mockParseCapture";
+
+// The dev server compiles a page on its first visit, which took 11 seconds on
+// a busy runner. Wait for that, so a slow compile is not read as a wrong page.
+const expect = baseExpect.configure({ timeout: 20_000 });
 
 /**
  * #581 (epic #555 item 7) — the three-step onboarding ritual.

@@ -30,6 +30,7 @@ import { GoogleCalendarApprovalBridge } from "../GoogleCalendarApprovalBridge";
 import {
   formatHour,
   halfHourLater,
+  moveNotice,
   proposalDayPrefix,
   proposalMinutes,
 } from "../cockpit/shared";
@@ -671,16 +672,17 @@ export function PlanSheet({
     if (drafted) onToast?.("Block drafted");
   }
 
-  function moveProposalLater(proposalId: string) {
+  async function moveProposalLater(proposalId: string) {
     const proposal = state.timeBlockProposals.find(
       (item) => item.id === proposalId,
     );
     if (!proposal) return;
-    editLocalProposal(proposalId, {
+    const held = await editLocalProposal(proposalId, {
       ...halfHourLater(proposal),
       rationale: `${proposal.rationale} Moved later.`,
     });
-    onToast?.("Moved 30 minutes later");
+    const notice = moveNotice(held);
+    if (notice) onToast?.(notice);
   }
 
   const grouped = new Map<string, typeof vm.proposals>();
@@ -847,8 +849,11 @@ export function PlanSheet({
                   size="sm"
                   variant="ghost"
                   onClick={async () => {
-                    if (await rejectLocalProposal(proposal.id))
-                      onToast?.("Draft dropped");
+                    let message = "Draft dropped";
+                    const saved = await rejectLocalProposal(proposal.id, () => {
+                      message = "Drop saved on this device.";
+                    });
+                    if (saved) onToast?.(message);
                   }}
                   className={cn(
                     HIT_TARGET_MIN,

@@ -61,6 +61,7 @@ import {
 } from "../workflow";
 // Direct submodule import (bug hunt #6): the barrel's public surface is frozen.
 import { retargetCaptureReferences } from "../workflow/capture";
+import { draftedProposalId, isUuid } from "../workflow/localIds";
 // Direct submodule import: the workflow barrel (`../workflow.ts`) freezes the
 // pre-split public surface byte-for-byte, and these #844 additions are
 // consumed only by the state layer, so they ride the submodule path.
@@ -89,6 +90,7 @@ import {
   reconcileSnapshotRead,
   releaseRefusedPlacement,
   retireMissingSuggestion,
+  retireUnsentProposal,
   registerDraftTransfer,
   resetSnapshotOwnership,
   restoreSnapshotOwnership,
@@ -110,6 +112,7 @@ export type WorkflowAction =
       blockId: string | null;
       proposalId: string | null;
     }
+  | { type: "retireUnsentProposal"; taskId: string; proposalId: string }
   | { type: "bindSnapshotAccount"; userId: string }
   | {
       type: "acknowledgeSnapshot";
@@ -424,13 +427,7 @@ export function createSyncedEmptyState() {
   return empty;
 }
 
-export function isUuid(value: string | null | undefined) {
-  return Boolean(
-    value?.match(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
-    ),
-  );
-}
+export { isUuid };
 
 // Placeholder user id for an optimistically-constructed local duration profile;
 // the real row's user_id is set server-side from auth (never sent from the
@@ -539,19 +536,27 @@ export function mergePersistedProposals(
   recordEcho?: (localId: string, accountId: string) => void,
 ): Phase2TimeBlockProposal[] {
   const persistedIds = new Set(persistedRows.map((row) => row.id));
+  const claimed = new Set(idAliases.values());
   const twinArrived = (localId: string) => {
     const accountId = idAliases.get(localId);
     return accountId !== undefined && persistedIds.has(accountId);
   };
   const isEchoOfPersisted = (localRow: Phase2TimeBlockProposal) => {
+    // A time can coincide with another draft's. An exact match takes
+    // precedence, even if its account row is missing from this read.
+    if (idAliases.has(localRow.id)) return false;
     const echo = persistedRows.find(
       (persistedRow) =>
+        !claimed.has(persistedRow.id) &&
         (persistedRow.task_id === localRow.task_id ||
           persistedRow.task_id === taskAliases.get(localRow.task_id)) &&
         new Date(persistedRow.proposed_start).getTime() ===
           new Date(localRow.proposed_start).getTime(),
     );
-    if (echo) recordEcho?.(localRow.id, echo.id);
+    if (echo) {
+      claimed.add(echo.id);
+      recordEcho?.(localRow.id, echo.id);
+    }
     return echo !== undefined;
   };
 
@@ -1020,6 +1025,7 @@ export function workflowReducer(
   switch (action.type) {
     case "hydrate":
     case "refusePlacement":
+    case "retireUnsentProposal":
     case "bindSnapshotAccount":
     case "syncAreas":
     case "syncPersistedWorkflow":
@@ -1045,6 +1051,8 @@ function reduceWorkflowState(
   switch (action.type) {
     case "refusePlacement":
       return releaseRefusedPlacement(state, action);
+    case "retireUnsentProposal":
+      return retireUnsentProposal(state, action.taskId, action.proposalId);
     case "bindSnapshotAccount":
       return bindSnapshotAccount(state, action.userId);
     case "acknowledgeSnapshot":
@@ -1109,6 +1117,20 @@ function reduceWorkflowState(
       }
       const retargeted = retargetCaptureReferences(state, captureRenames);
       const proposalAliases = effective("proposals");
+      // Draft creation uses its write key as the account row id. A peer
+      // may already have moved that row before our first read of it.
+      const draftOwners = new Map(
+        state.timeBlockProposals.map((row) => [row.id, row.user_id]),
+      );
+      for (const row of action.payload.proposals) {
+        const localId = draftedProposalId(row.id);
+        if (
+          isUuid(row.id) &&
+          draftOwners.has(localId) &&
+          draftOwners.get(localId) === row.user_id
+        )
+          proposalAliases.set(localId, row.id);
+      }
       const sessionAliases = effective("sessions");
       const inferredIds = {
         timeBlockProposals: new Set<string>(),

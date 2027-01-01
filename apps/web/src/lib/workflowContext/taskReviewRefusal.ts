@@ -4,6 +4,7 @@ import {
   hasServerCapabilityMissingSignal,
   isSignedOutError,
 } from "./reducerCore";
+import { accountConfirmed, takeBackEdit } from "./snapshotOwnership";
 import type { TaskReviewAccountRefusal } from "./types";
 
 /**
@@ -46,13 +47,32 @@ export function classifyTaskReviewWriteFailure(
 }
 
 /**
+ * Does the account already hold this choice, although its request failed? Then
+ * only the answer was lost: nothing is undone or reported as unsaved.
+ */
+export function taskReviewArrived(
+  current: WorkflowState,
+  previous: WorkflowState,
+  next: WorkflowState,
+  taskId: string,
+): boolean {
+  const statusIn = (state: WorkflowState) =>
+    state.tasks.find((task) => task.id === taskId)?.status;
+  return (
+    statusIn(previous) !== statusIn(next) &&
+    statusIn(current) === statusIn(next) &&
+    accountConfirmed(current, "tasks", taskId, "status")
+  );
+}
+
+/**
  * Takes a refused Review transition back off the screen.
  *
  * `next` is the optimistic state the transition applied on top of `previous`;
  * `current` is the state now. When nothing else has happened since, this is
  * simply `previous`. Otherwise only the rows the transition itself changed are
- * restored, and only while they are still exactly what it wrote — a newer
- * change to the same task (another tap, an account readback) is never undone.
+ * restored, and only while they still say what it wrote — a newer change to
+ * the same task (another tap, news from the account) is never undone.
  * Returns `null` when the task has moved on, so the caller can report that
  * the screen and the account disagree instead of guessing.
  */
@@ -67,9 +87,14 @@ export function revertTaskReviewTransition(
   const optimisticTask = next.tasks.find((task) => task.id === taskId);
   const previousTask = previous.tasks.find((task) => task.id === taskId);
   const currentTask = current.tasks.find((task) => task.id === taskId);
-  if (!optimisticTask || !previousTask || currentTask !== optimisticTask) {
-    return null;
-  }
+  if (!optimisticTask || !previousTask || !currentTask) return null;
+  const revertedTask = takeBackEdit(
+    "tasks",
+    currentTask,
+    previousTask,
+    optimisticTask,
+  );
+  if (!revertedTask) return null;
 
   const previousBlocks = new Map(
     previous.calendarBlocks.map((block) => [block.id, block]),
@@ -87,14 +112,13 @@ export function revertTaskReviewTransition(
   return {
     ...current,
     tasks: current.tasks.map((task) =>
-      task.id === taskId ? previousTask : task,
+      task.id === taskId ? revertedTask : task,
     ),
     calendarBlocks: current.calendarBlocks.map((block) => {
       const before = previousBlocks.get(block.id);
-      return before &&
-        optimisticBlocks.get(block.id) === block &&
-        before !== block
-        ? before
+      const optimistic = optimisticBlocks.get(block.id);
+      return before && optimistic && before !== optimistic
+        ? (takeBackEdit("calendarBlocks", block, before, optimistic) ?? block)
         : block;
     }),
     reviewLog:

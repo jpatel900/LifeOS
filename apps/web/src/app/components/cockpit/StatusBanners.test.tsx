@@ -101,6 +101,9 @@ describe("StatusBanners 44px hit targets (#615)", () => {
       (await screen.findByRole("button", { name: "Try basic sorting" }))
         .className,
     ).toContain("min-h-[44px]");
+    // The button stands beside what is announced, not in it.
+    expect(screen.getByRole("status").querySelector("button")).toBeNull();
+    expect(screen.getByRole("status")).not.toBeEmptyDOMElement();
   });
 
   it("the WIP-refusal 'Keep refused' button carries the 44px hit-target class", () => {

@@ -1,5 +1,6 @@
 "use client";
 
+import { useNoticeShown } from "../useNoticeShown";
 import Link from "next/link";
 import { cn } from "@/lib/utils";
 import { resolveDeviceSaveNotice } from "@/lib/deviceSaveNotice";
@@ -81,20 +82,16 @@ export function MastheadSaveState({ status }: { status: WorkflowSyncStatus }) {
   // the moments home enough to break `moments-home-parity.spec.ts`'s capture-
   // pill clearance assertions at 1366x768, since the e2e dev server runs with
   // no Supabase env at all.
-  if (!isSupabaseConfigured()) return null;
-
-  const notice = resolveDeviceSaveNotice(status);
+  const notice = isSupabaseConfigured()
+    ? resolveDeviceSaveNotice(status)
+    : null;
+  useNoticeShown(notice?.onShown);
   if (!notice) return null;
 
   const alarm = notice.tone === "alarm";
 
   return (
     <div
-      // `status`, not `alert`: this is an ambient state a person can read when
-      // they look, not an interruption. The alarm tone raises it to `alert`
-      // because a device refusing to store anything, or a failed save, is a
-      // thing a screen-reader user should be told without going looking.
-      role={alarm ? "alert" : "status"}
       data-testid="masthead-save-state"
       data-tone={notice.tone}
       className={cn(
@@ -104,7 +101,17 @@ export function MastheadSaveState({ status }: { status: WorkflowSyncStatus }) {
           : "border-border bg-muted/40 text-muted-foreground",
       )}
     >
-      <span data-testid="masthead-save-state-message">{notice.message}</span>
+      <span
+        // `status`, not `alert`: this is an ambient state a person can read when
+        // they look, not an interruption. The alarm tone raises it to `alert`
+        // because a device refusing to store anything, or a failed save, is a
+        // thing a screen-reader user should be told without going looking.
+        // Only the sentence is announced, never the link beside it.
+        role={alarm ? "alert" : "status"}
+        data-testid="masthead-save-state-message"
+      >
+        {notice.message}
+      </span>
       {notice.signedOut ? (
         // #688's door, offered where the reason IS "nobody is signed in" —
         // never on the other calm states, where signing in would fix nothing.

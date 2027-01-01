@@ -36,6 +36,16 @@ export function isSameCalendarDay(value: string, now: Date): boolean {
   );
 }
 
+/** Block statuses that still hold a time for a task. */
+export const OPEN_BLOCK_STATUSES = ["scheduled", "running"];
+
+/** A block from this moment on still counts. An earlier day is history. */
+export function openPlacementSince(now: Date): Date {
+  const midnight = new Date(now);
+  midnight.setHours(0, 0, 0, 0);
+  return midnight;
+}
+
 export function needsPlacement(
   state: WorkflowState,
   task: Phase2MockTask,
@@ -43,13 +53,12 @@ export function needsPlacement(
 ): boolean {
   if (task.status !== "active" && task.status !== "scheduled") return false;
   if (findLiveSession(state)?.task_id === task.id) return false;
-  const midnight = new Date(now);
-  midnight.setHours(0, 0, 0, 0);
+  const since = openPlacementSince(now).getTime();
   return !state.calendarBlocks.some(
     (block) =>
       block.task_id === task.id &&
-      ["scheduled", "running"].includes(block.status) &&
-      new Date(block.start_at).getTime() >= midnight.getTime(),
+      OPEN_BLOCK_STATUSES.includes(block.status) &&
+      new Date(block.start_at).getTime() >= since,
   );
 }
 

@@ -1,6 +1,8 @@
+import { IDBFactory } from "fake-indexeddb";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkflowProvider, useWorkflow } from "@/lib/WorkflowContext";
+import * as journal from "@/lib/durability/pendingWriteJournal";
 import { WIP_ENFORCEMENT_LIMIT } from "@/lib/workflow";
 import { STORAGE_KEY } from "@/lib/workflowContext/reducerCore";
 import { buildPipelineCounts } from "./pipelineCounts";
@@ -328,6 +330,8 @@ describe("PlanSheet — the ported Plan surface", () => {
     it.each([true, false])(
       "reports only real draft and drop changes while signed out (account rows %s)",
       async (accountRows) => {
+        // The paused path now confirms the durable journal before the toast.
+        vi.stubGlobal("indexedDB", new IDBFactory());
         const onToast = vi.fn();
         const id = accountRows
           ? "12345678-1234-4123-8123-123456789012"
@@ -396,6 +400,7 @@ describe("PlanSheet — the ported Plan surface", () => {
             expect(probe("probe-proposals")).toBe(0);
           }
         } finally {
+          vi.unstubAllGlobals();
           mockCreateSupabaseBrowserClient.mockReturnValue(null);
         }
       },
@@ -502,6 +507,54 @@ describe("PlanSheet — the ported Plan surface", () => {
       expect(probe("probe-proposals")).toBe(1);
     });
 
+    it.each([true, false])(
+      "waits for the device before announcing a move (saved: %s)",
+      async (saved) => {
+        vi.stubGlobal("indexedDB", new IDBFactory());
+        const onToast = vi.fn();
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const revise = journal.reviseUnsentProposal;
+        const change = vi
+          .spyOn(journal, "reviseUnsentProposal")
+          .mockImplementationOnce(async (...args) => {
+            await held;
+            if (!saved) throw new Error("Device full");
+            return revise(...args);
+          });
+        const view = renderSheet(true, { onToast });
+        try {
+          saveFirstMove();
+          const draft = screen.getByTestId("plan-sheet-draft-block");
+          await waitFor(() => expect(draft).toBeEnabled());
+          fireEvent.click(draft);
+          fireEvent.click(
+            await screen.findByTestId(/^plan-sheet-proposal-later-/),
+          );
+          await waitFor(() => expect(change).toHaveBeenCalledOnce());
+          const success = "Moved 30 minutes later";
+          const failure = "Couldn’t save the new time. Try again.";
+          expect(onToast).not.toHaveBeenCalledWith(success);
+          expect(onToast).not.toHaveBeenCalledWith(failure);
+          release();
+          await waitFor(() =>
+            expect(onToast).toHaveBeenCalledWith(saved ? success : failure),
+          );
+          expect(onToast).not.toHaveBeenCalledWith(saved ? failure : success);
+          const [queued] = await journal.listPendingWrites("proposal_create");
+          expect(queued.payload.proposal_change).toBe(
+            saved ? "edit" : undefined,
+          );
+        } finally {
+          release();
+          view.unmount();
+          vi.unstubAllGlobals();
+        }
+      },
+    );
+
     it("moves a draft 30 minutes later", async () => {
       renderSheet();
       saveFirstMove();
@@ -533,6 +586,44 @@ describe("PlanSheet — the ported Plan surface", () => {
       // The legacy card's `edited` status survives the port, in plain words.
       expect(before).not.toContain("moved");
       expect(after).toContain("moved");
+    });
+
+    it("does not announce a completed drop while the rejection still needs delivery", async () => {
+      vi.stubGlobal("indexedDB", new IDBFactory());
+      const onToast = vi.fn();
+      const view = renderSheet(true, { onToast });
+      try {
+        saveFirstMove();
+        const button = screen.getByTestId("plan-sheet-draft-block");
+        await waitFor(() => expect(button).toBeEnabled());
+        fireEvent.click(button);
+        await waitFor(async () =>
+          expect(
+            await journal.listPendingWrites("proposal_create"),
+          ).toHaveLength(1),
+        );
+        const [draft] = await journal.listPendingWrites("proposal_create");
+        await journal.currentProposalCreate(draft, "send");
+        fireEvent.click(
+          await screen.findByTestId(/^plan-sheet-proposal-reject-/),
+        );
+        await waitFor(() =>
+          expect(onToast).toHaveBeenCalledWith("Drop saved on this device."),
+        );
+        expect(onToast).not.toHaveBeenCalledWith("Draft dropped");
+        expect(
+          await journal.listPendingWrites("proposal_create"),
+        ).toMatchObject([
+          {
+            client_write_id: draft.client_write_id,
+            payload: { proposal_change: "reject" },
+          },
+        ]);
+        expect(probe("probe-proposals")).toBe(0);
+      } finally {
+        view.unmount();
+        vi.unstubAllGlobals();
+      }
     });
 
     it("drops a draft", async () => {

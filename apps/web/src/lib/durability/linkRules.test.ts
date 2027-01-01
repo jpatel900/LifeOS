@@ -106,6 +106,19 @@ const cases = [
     payload: { ...task, persisted_area_id: null, title: "w", detail: null },
   },
   {
+    row: "proposal_create",
+    link: "task",
+    ...onTask,
+    key: "task_accept_write_id",
+    payload: {
+      ...task,
+      workflow_proposal_id: "proposal-7",
+      proposed_start: plan.proposed_start,
+      proposed_end: plan.proposed_end,
+      rationale: null,
+    },
+  },
+  {
     row: "plan_placement",
     link: "task",
     ...onTask,
@@ -258,6 +271,11 @@ function tabOps(ids: Record<string, string>) {
       persistedProposalId: of(payload.workflow_proposal_id),
     }),
     resolvePlanUnplacementBlockId: (payload) => of(payload.workflow_block_id),
+    resolveProposalTaskId: (id) => of(id),
+    syncProposalCreate: async (args) => {
+      sent.push(args.task_id);
+      return { ...ok, persistedProposalId: "proposal-8" };
+    },
     resolveTaskDropTaskId: (payload) => of(payload.workflow_task_id),
     resolveTaskReviewTaskId: (payload) => of(payload.workflow_task_id),
     syncExecutionSession: async (args) => {
@@ -352,6 +370,7 @@ describe("every row, every link", () => {
       for (const name of [
         "syncExecutionSession",
         "syncWin",
+        "syncProposalCreate",
         "syncTaskDrop",
         "syncTaskReview",
         "syncPlanUnplacement",

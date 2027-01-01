@@ -30,6 +30,17 @@ function status(
 }
 
 describe("resolveDeviceSaveNotice (#734)", () => {
+  it.each([
+    { proposalAlreadyDecided: true },
+    { proposalSkipped: { reason: "dropped" as const } },
+  ])("can acknowledge only the visible skipped change %j", (change) => {
+    const onNoticeShown = () => {};
+    const current = status({ ...change, onNoticeShown });
+    expect(resolveDeviceSaveNotice(current)?.onShown).toBe(onNoticeShown);
+    expect(
+      resolveDeviceSaveNotice({ ...current, storage: "blocked" })?.onShown,
+    ).toBeUndefined();
+  });
   it("explains a refused placement after the account read without claiming unsent work", () => {
     expect(resolveDeviceSaveNotice(status({ placementRefused: true }))).toEqual(
       {
@@ -39,6 +50,49 @@ describe("resolveDeviceSaveNotice (#734)", () => {
           "A task was already closed in your account, so its new time was not added.",
       },
     );
+  });
+  it("explains why the queued change was skipped", () => {
+    expect(
+      resolveDeviceSaveNotice(status({ proposalAlreadyDecided: true }))
+        ?.message,
+    ).toBe(
+      "This time was already accepted, rejected or replaced. Your change wasn’t applied.",
+    );
+  });
+  it.each([
+    ["dropped", "the task was dropped."],
+    ["finished", "the task is already finished."],
+    ["placed", "the task already has a time on your plan."],
+  ] as const)(
+    "names the task and the reason when a queued time is %s",
+    (reason, why) => {
+      expect(
+        resolveDeviceSaveNotice(
+          status({ proposalSkipped: { reason, taskTitle: "Review notes" } }),
+        )?.message,
+      ).toBe(`Skipped the proposed time for “Review notes” because ${why}`);
+    },
+  );
+  it("keeps both replay refusals visible alongside an earlier day close", () => {
+    const notice = resolveDeviceSaveNotice(
+      status({
+        dailyCloseDifferenceDays: ["2026-12-23"],
+        replayRefusals: [
+          "task_drop",
+          "rollup",
+          "task_review",
+          "plan_unplacement",
+        ],
+      }),
+    );
+    expect(notice?.message).toContain("Google Calendar");
+    expect(notice?.message).toContain(
+      "Your account already has a summary for this period. We kept that version.",
+    );
+    expect(notice?.message).toContain("drop a task");
+    expect(notice?.message).toContain("review status");
+    expect(notice?.message).toContain("unplan a block");
+    expect(notice?.message).toContain("2026-12-23");
   });
 
   it("says nothing once everything has reached the account", () => {

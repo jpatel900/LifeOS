@@ -11,6 +11,7 @@ import {
   type TimeBlockProposal,
 } from "@lifeos/schemas";
 import { z } from "zod";
+import { parsePersistenceWriteInput } from "../../persistenceFailureKind";
 import { acceptedTaskDueAt } from "../../workflow/shared";
 import { findOwnIdByKey, findOwnRowByKey } from "../ownRowByKey";
 import { normalizePersonName } from "../personLinks";
@@ -134,6 +135,13 @@ export const findJournaledProposalIdByAccept = (
     acceptProposalClientWriteId(clientWriteId),
   );
 
+/** A draft goes out under its own key, so the account can say if it holds it. */
+export const findProposalIdByOwnKey = (
+  client: MinimalSupabaseClient,
+  key: string,
+): Promise<string | null> =>
+  findOwnIdByKey(client, "time_block_proposals", "id", key);
+
 const mentionSchema = z.object({
   name: z.string(),
   role: z.enum(["waiting_on", "committed_to", "mention"]),
@@ -183,14 +191,7 @@ export async function syncJournaledTaskDraftAccept(
       deduplicated: false,
     };
   }
-  await requireSupabaseUser(client, "Sign in before saving tasks.");
-  if (!client.rpc) {
-    throw toPersistenceWriteError({
-      code: "PGRST202",
-      message: "The accept_task_draft database function is unavailable.",
-    });
-  }
-  const taskInput = CreateTaskInputSchema.parse({
+  const taskInput = parsePersistenceWriteInput(CreateTaskInputSchema, {
     area_id: input.area_id,
     source_capture_item_id: input.source_capture_item_id,
     title: input.title,
@@ -206,19 +207,30 @@ export async function syncJournaledTaskDraftAccept(
     is_commitment: input.is_commitment,
     client_write_id: clientWriteId,
   });
-  const mentions = mentionSchema
-    .array()
-    .parse(input.person_mentions)
-    .map((mention) => ({
-      ...mention,
-      normalized_name: normalizePersonName(mention.name),
-    }));
+  const mentions = parsePersistenceWriteInput(
+    mentionSchema.array(),
+    input.person_mentions,
+  ).map((mention) => ({
+    ...mention,
+    normalized_name: normalizePersonName(mention.name),
+  }));
+  // Journals and PostgREST can carry "+00:00"; Z-only parsing would poison
+  // a valid queued accept (2026-07-25 incident, .semgrep rule).
+  const acceptedAt = parsePersistenceWriteInput(
+    offsetDatetime(),
+    input.accepted_at,
+  );
+  await requireSupabaseUser(client, "Sign in before saving tasks.");
+  if (!client.rpc) {
+    throw toPersistenceWriteError({
+      code: "PGRST202",
+      message: "The accept_task_draft database function is unavailable.",
+    });
+  }
   const { data, error } = await client.rpc("accept_task_draft", {
     p_task: taskInput,
     p_person_mentions: mentions,
-    // Journals and PostgREST can carry "+00:00"; Z-only parsing would poison
-    // a valid queued accept (2026-07-25 incident, .semgrep rule).
-    p_accepted_at: offsetDatetime().parse(input.accepted_at),
+    p_accepted_at: acceptedAt,
     p_proposal:
       input.task_status === "active"
         ? validAcceptProposal(input.proposal)

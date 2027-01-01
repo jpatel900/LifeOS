@@ -1,3 +1,4 @@
+import { readWorkflowRows } from "../workflowPages";
 import {
   CreateCaptureItemInputSchema,
   type CreateCaptureItemInput,
@@ -274,22 +275,13 @@ export async function listCaptureItems(
     "Sign in before loading captures from Supabase.",
   );
 
-  const query = client.from("capture_items") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => Promise<{ data: unknown; error: unknown }>;
-    };
-  };
-
-  const { data, error } = await query
-    .select(captureColumns)
-    .order("created_at", { ascending: false });
-
-  if (error) {
-    throw new Error(getSupabaseMessage(error));
-  }
+  const data = await readWorkflowRows(
+    client,
+    "capture_items",
+    captureColumns,
+    "created_at",
+    false,
+  );
 
   return {
     provider: "supabase",

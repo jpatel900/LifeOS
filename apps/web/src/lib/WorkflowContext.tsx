@@ -14,6 +14,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createSessionNotices, type NoticeBatch } from "./sessionNotices";
 import {
   type Area,
   type RollupSummaryContent,
@@ -48,6 +49,7 @@ import {
 } from "./workflow";
 import { MOCK_USER_ID } from "./mockData";
 import { taskHasGoogleBackedOpenBlock } from "./workflow/shared";
+import { draftedProposalId, draftedProposalKey } from "./workflow/localIds";
 import type { SessionSaveResult } from "./workflowContext/persistenceSync";
 import {
   ACCOUNT_UNREACHABLE_NOW,
@@ -60,7 +62,9 @@ import {
 } from "./statusVocabulary";
 import {
   applyTaskReviewTransition,
+  createTimeBlockProposal,
   editTimeBlockProposal,
+  rejectTimeBlockProposal,
   syncJournaledRollup,
   syncJournaledWin,
   syncJournaledReviewEntry,
@@ -87,7 +91,10 @@ import {
   type MinimalSupabaseClient,
 } from "./data/workflow";
 import { closedTaskHasNoBlocks } from "./durability/closedPlacement";
-import { findPlacedCalendarBlockIdByClientWriteId } from "./data/workflow/calendar";
+import {
+  findPlacedCalendarBlockIdByClientWriteId,
+  rejectQueuedProposal,
+} from "./data/workflow/calendar";
 import { findJournaledCaptureIdByClientCaptureId } from "./data/workflow/capture";
 import {
   findJournaledProposalIdByAccept,
@@ -176,6 +183,7 @@ import {
   acknowledgeSnapshot,
   trackSnapshotChanges,
   restoreSnapshotChanges,
+  snapshotStamp,
 } from "./workflowContext/snapshotOwnership";
 import {
   clearAccountTabBackups,
@@ -191,7 +199,9 @@ import {
 } from "./workflowContext/captureNote";
 import { createOrderedWrites } from "./workflowContext/orderedWrites";
 import {
+  browserIsOffline,
   createPersistenceSync,
+  createProposalSaveState,
   type PersistenceSyncOps,
 } from "./workflowContext/persistenceSync";
 import {
@@ -206,6 +216,7 @@ import { useTaskMapDraftActions } from "./workflowContext/taskMapDraft";
 import {
   classifyTaskReviewWriteFailure,
   revertTaskReviewTransition,
+  taskReviewArrived,
 } from "./workflowContext/taskReviewRefusal";
 import {
   initialSyncStatus,
@@ -230,12 +241,13 @@ import {
 // #737-A slice 2: wins and reviews are journalled to the device before any
 // network call, then replayed to the account idempotently.
 import {
+  type DecidedProposalChange,
   hasPendingWrite,
+  visibleProposalRows,
   journalRollupWrite,
   journalWinWrite,
   replayDurableWrites,
   resolveSupersededWrites,
-  type DecidedProposalChange,
 } from "./durability/durableWrites";
 import { ProposalAlreadyDecidedError } from "./workflow/droppedProposal";
 import {
@@ -243,6 +255,7 @@ import {
   rememberLegacyUndoTasks,
   listPendingWrites,
   visiblePendingWriteCount,
+  subscribePendingWriteChanges,
   type PendingWrite,
   type ReplaySummary,
 } from "./durability/pendingWriteJournal";
@@ -388,6 +401,12 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     syncStatus.pendingLocalChanges,
     syncStatus.storage,
   ]);
+  const [currentNotices, setCurrentNotices] = useState<NoticeBatch>();
+  const [droppedProposal, setDroppedProposal] = useState<{
+    decided?: boolean;
+    skipped?: WorkflowSyncStatus["proposalSkipped"];
+  } | null>(null);
+  const presentedDrop = useRef<typeof droppedProposal>(null);
   const [captureParse, setCaptureParse] = useState<CaptureParseState>({
     phase: "idle",
   });
@@ -432,6 +451,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   // it. Retain that obligation across reconnects for this provider's life,
   // partitioned by owner so an account change only changes visibility.
   const unconfirmedClosedDaysRef = useRef(new Map<string, Set<string>>());
+
+  const [notices] = useState(() => createSessionNotices(setCurrentNotices));
   const reviewReadbackGenerationRef = useRef(0);
   // #737 C1 re-score GAP 1 — the same two tiers, for the same reason, one
   // question over: "has this win already been logged?". Before these, the
@@ -442,6 +463,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   const [accountLoggedWins, setAccountLoggedWins] = useState<LoggedWinRecord[]>(
     [],
   );
+  const winRead = useRef({ issued: 0, applied: 0 });
   const [journalledLoggedWins, setJournalledLoggedWins] = useState<
     LoggedWinRecord[]
   >([]);
@@ -490,7 +512,6 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     (id) => !visibleDraftIds.has(id),
   ).length;
   const unconfirmedOwnerRef = useRef(false);
-  const [closedProposal, setClosedProposal] = useState(false);
   const [copyConflict, setCopyConflict] = useState(false);
   const tabBlockedRef = useRef(false);
   const tabCopiesRef = useRef(new Map<string, WorkflowState>());
@@ -537,6 +558,9 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   const persistedCaptureIdByLocalIdRef = useRef(new Map<string, string>());
   const persistedTaskIdByLocalIdRef = useRef(new Map<string, string>());
   const persistedProposalIdByLocalIdRef = useRef(new Map<string, string>());
+  const proposalSaves = useRef(createProposalSaveState());
+  /** Delivered changes whose account read is still on its way. */
+  const deliveredReads = useRef(new Set<string>());
   const persistedBlockIdByLocalIdRef = useRef(new Map<string, string>());
   const persistedSessionIdByLocalIdRef = useRef(new Map<string, string>());
   // FR-031 slice 5: mirrors `taskMapDraft` state so the approve action can
@@ -601,6 +625,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   // no longer being the latest-STARTED one is what disqualifies it, not
   // whether anything else actually applied a value.
   const pendingSaveFailedGenerationRef = useRef(0);
+  const journalStateReadRef = useRef(0);
+  const lastAppliedJournalReadRef = useRef(0);
   // #960 defect 1/2: the auth listener below fires from a Supabase callback,
   // not a React render, so it cannot close over the latest `syncStatus` —
   // this mirror is what lets it read the CURRENT posture (signed-out vs
@@ -610,7 +636,15 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     syncStatusRef.current = syncStatus;
   }, [syncStatus]);
 
+  // The account can finish a verified read while a newer queue count is
+  // still in flight. Let only that same snapshot's next count settle it.
+  const verifiedForCount = useRef<{
+    owner: string;
+    generation: number;
+    cursor: ReturnType<typeof snapshotCursor>;
+  } | null>(null);
   const markLocalOnly = useCallback((message: string) => {
+    verifiedForCount.current = null;
     setSyncStatus((current) => ({
       ...current,
       account:
@@ -705,6 +739,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   // reports sign-out. An area-free capture must respect that result too.
   const captureDeliveryPaused = useRef(false);
   const markSignedOutLocal = useCallback(() => {
+    verifiedForCount.current = null;
     captureDeliveryPaused.current = true;
     setSyncStatus((current) => ({
       ...current,
@@ -952,6 +987,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   const pendingReadGenerationRef = useRef(0);
   const refreshPendingLocalChanges = useCallback(async () => {
     const generation = ++pendingReadGenerationRef.current;
+    const confirmed = verifiedForCount.current;
     const cursor = snapshotCursor(stateRef.current);
     let queued: number;
     try {
@@ -975,9 +1011,29 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     )
       return;
 
+    const pendingLocalChanges = queued > 0 || hasSnapshotWork(stateRef.current);
+    const settle =
+      confirmed &&
+      confirmed === verifiedForCount.current &&
+      confirmed.owner === getDeviceAccount() &&
+      confirmed.generation === snapshotIdentityRef.current.generation &&
+      confirmed.cursor.epoch === latest.epoch &&
+      confirmed.cursor.revision === latest.revision;
+    if (confirmed === verifiedForCount.current) verifiedForCount.current = null;
     setSyncStatus((current) => {
-      const pendingLocalChanges =
-        queued > 0 || hasSnapshotWork(stateRef.current);
+      if (
+        settle &&
+        !pendingLocalChanges &&
+        current.account === "local-only" &&
+        !current.signedOut
+      ) {
+        return {
+          ...current,
+          account: "synced",
+          pendingLocalChanges: false,
+          message: null,
+        };
+      }
       if (current.pendingLocalChanges === pendingLocalChanges) return current;
       return {
         ...current,
@@ -1021,12 +1077,19 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       // Only the mount/reconnect caller (`runAccountSync`) passes this; an
       // individual write's own success path (`persistCapture` and friends)
       // does not, so it keeps promoting to `synced` unconditionally.
-      options?: { preserveLocalOnlyWhilePending?: boolean },
+      // `onApplied` runs only once the account's rows have reached the screen.
+      options?: {
+        preserveLocalOnlyWhilePending?: boolean;
+        onApplied?: () => void;
+      },
     ) => {
       if (!client) {
         markLocalOnly(ACCOUNT_UNREACHABLE_NOW);
         return;
       }
+      // Only retire notices a visible surface showed before this read began.
+      const alreadyPresented = presentedDrop.current;
+      const finishNoticeRead = notices.beginRead(getDeviceAccount());
       const read = await beginAccountSnapshotRead(client);
       if (!read) return;
       areas = areas.filter(
@@ -1145,6 +1208,10 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             }));
         }
       }
+      const visibleProposals = await visibleProposalRows(
+        planningResult.proposals,
+      );
+      if (!accountSnapshotReadIsCurrent(read)) return;
       dispatch({
         type: "syncPersistedWorkflow",
         cursor,
@@ -1156,7 +1223,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           tasks: executionResult.tasks.map((task) =>
             toWorkflowTask(task, areas),
           ),
-          proposals: planningResult.proposals
+          proposals: visibleProposals
             .map((proposal) => toWorkflowProposal(proposal, areas))
             .filter(
               (proposal): proposal is NonNullable<typeof proposal> =>
@@ -1172,6 +1239,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           idAliases,
         },
       });
+      options?.onApplied?.();
       setSessionReadGeneration(pendingTasks ? null : read.generation);
       setSessionReadCount((count) => count + 1);
       if (
@@ -1195,7 +1263,22 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       // Only this generation's account can reopen delivery.
       if (read.userId && read.userId === getDeviceAccount())
         captureDeliveryPaused.current = false;
+      verifiedForCount.current =
+        options?.preserveLocalOnlyWhilePending &&
+        read.userId &&
+        read.userId === getDeviceAccount()
+          ? {
+              owner: read.userId,
+              generation: read.generation,
+              cursor: snapshotCursor(stateRef.current),
+            }
+          : null;
       markAccountSynced(options);
+      if (alreadyPresented)
+        setDroppedProposal((current) =>
+          current === alreadyPresented ? null : current,
+        );
+      if (read.userId === getDeviceAccount()) finishNoticeRead(read.userId);
       // Reconcile queue evidence as well as reducer-owned work. See
       // `refreshPendingLocalChanges` for why it is called here and nowhere
       // else.
@@ -1208,10 +1291,18 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       // failing is the pre-fix behaviour (the win is offered again), and the
       // derived `client_write_id` still stops that offer from writing a second
       // row — the two halves of the fix are independent on purpose.
+      // The read from before replay may finish after the one that saw the
+      // new win. A failed read must not invalidate a successful one.
+      const ticket = ++winRead.current.issued;
       void listWinRecords(client)
         .then((result) => {
           if (!accountSnapshotReadIsCurrent(read)) return;
-          if (result.provider !== "supabase") return;
+          if (
+            result.provider !== "supabase" ||
+            ticket < winRead.current.applied
+          )
+            return;
+          winRead.current.applied = ticket;
           setAccountLoggedWins(
             result.winRecords
               .filter(
@@ -1287,6 +1378,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     },
     [
       buildIdAliasSnapshot,
+      notices,
       beginAccountSnapshotRead,
       accountSnapshotReadIsCurrent,
       dispatch,
@@ -1296,19 +1388,63 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     ],
   );
 
+  // The caller that began replay can stop waiting long before the write
+  // settles. Keep the eventual read bound to the original verified session.
+  const readDeliveredWork = useCallback(
+    async (
+      session: ReturnType<typeof guardDeviceAccount>,
+      onApplied?: () => void,
+    ) => {
+      const current = () =>
+        mountedRef.current &&
+        session.account &&
+        session.isCurrent() &&
+        !captureDeliveryPaused.current &&
+        !browserIsOffline();
+      if (!current()) return;
+      const client = createSupabaseBrowserClient();
+      if (!client) return;
+      try {
+        await refreshPendingLocalChanges();
+        if (current())
+          await syncPersistedWorkflowRows(client, undefined, {
+            preserveLocalOnlyWhilePending: true,
+            onApplied,
+          });
+      } catch (error) {
+        if (current()) markPersistedLoadFailure(error);
+      }
+    },
+    [
+      markPersistedLoadFailure,
+      refreshPendingLocalChanges,
+      syncPersistedWorkflowRows,
+    ],
+  );
+
   // The account has a final decision. Release just the fields of the
   // refused attempt. The receipt compares revisions, even if the time has
   // since changed and changed back. A local number alone proves nothing.
   const reportProposalDecision = useCallback(
-    (submitted: WorkflowState, { id, edit }: DecidedProposalChange) => {
+    (
+      submitted: WorkflowState,
+      { id, sourceKey, edit }: DecidedProposalChange,
+    ) => {
       const row = submitted.timeBlockProposals.find(
         (item) =>
           item.id === id ||
-          accountProposalIdIn(
-            submitted,
-            item.id,
-            persistedProposalIdByLocalIdRef.current,
-          ) === id,
+          (sourceKey
+            ? item.id === draftedProposalId(sourceKey) ||
+              submitted.tasks.some(
+                (task) =>
+                  task.accept_write_id === sourceKey &&
+                  task.accept_proposal_id === item.id,
+              )
+            : accountProposalIdIn(
+                submitted,
+                item.id,
+                persistedProposalIdByLocalIdRef.current,
+              ) === id),
       );
       if (
         row &&
@@ -1318,9 +1454,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             row.proposed_end === edit.proposed_end
           : row.status === "rejected")
       ) {
-        const fields = edit
-          ? ["status", "proposed_start", "proposed_end"]
-          : ["status"];
+        // The rejection also superseded any queued move of this row.
+        const fields = ["status", "proposed_start", "proposed_end"];
         const receipt = snapshotReceipt(
           submitted,
           "timeBlockProposals",
@@ -1342,7 +1477,15 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         )
           dispatch({ type: "acknowledgeSnapshot", receipt });
       }
-      setClosedProposal(true);
+      // A direct move still names the row by its local id.
+      const accountId = accountProposalIdIn(
+        submitted,
+        id,
+        persistedProposalIdByLocalIdRef.current,
+      );
+      if (edit && accountId && proposalSaves.current.droppedHere.has(accountId))
+        return;
+      setDroppedProposal({ decided: true });
     },
     [dispatch],
   );
@@ -1401,6 +1544,13 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       };
       const session = guardDeviceAccount();
       const result = await replayDurableWrites({
+        onLateDelivery: () => {
+          if (
+            (refused || deliveredShownWork) &&
+            snapshotCursor(stateRef.current).epoch === replayEpoch
+          )
+            void readDeliveredWork(session);
+        },
         // Rows whose parent left the queue unseen, asked by its exact key.
         findCaptureId: (key) =>
           findJournaledCaptureIdByClientCaptureId(client, key),
@@ -1410,9 +1560,40 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         },
         findAcceptedProposalId: (key) =>
           findJournaledProposalIdByAccept(client, key),
-        syncWin: (args) => syncJournaledWin(client, args),
+        canSend: () =>
+          mountedRef.current &&
+          !captureDeliveryPaused.current &&
+          snapshotCursor(stateRef.current).epoch === replayEpoch,
+        onReplayRefusal: (reason) => {
+          if (!mountedRef.current || !session.account) return;
+          try {
+            session.assertCurrent();
+          } catch {
+            return;
+          }
+          notices.add(session.account, { replayRefusals: [reason] });
+        },
+        syncWin: async (args) => shown(await syncJournaledWin(client, args)),
         syncReview: async (args) => {
+          const generation = deviceIdentityGenerationRef.current;
           const receipt = await syncJournaledReviewEntry(client, args);
+          if (receipt.provider === "supabase" && receipt.summaryComparison) {
+            const owner = receipt.userId;
+            if (
+              !mountedRef.current ||
+              owner !== getDeviceAccount() ||
+              generation !== deviceIdentityGenerationRef.current
+            ) {
+              throw new Error(
+                "The original account must finish comparing this day close.",
+              );
+            }
+            if (receipt.summaryComparison === "different") {
+              notices.add(owner, {
+                dailyCloseDifferenceDays: [args.period_start],
+              });
+            }
+          }
           // An unowned row is visible to any account until delivery. Only
           // the server write's authenticated owner can inherit its retained
           // confirmation obligation, including a success after switching away.
@@ -1578,6 +1759,9 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             deduplicated: result.deduplicated,
             persistedTaskId: result.task?.id ?? null,
             persistedProposalId: result.proposal?.id ?? null,
+            proposedStart: result.proposal?.proposed_start,
+            proposedEnd: result.proposal?.proposed_end,
+            proposalStatus: result.proposal?.status,
           };
         },
         resolveTaskDraftAcceptIds: (payload) => ({
@@ -1626,7 +1810,8 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         },
 
         // --- #737 C1 S5: rollups ----------------------------------------
-        syncRollup: (args) => syncJournaledRollup(client, args),
+        syncRollup: async (args) =>
+          shown(await syncJournaledRollup(client, args)),
         // Same late resolution as the review's area, and the same rule: a
         // rollup whose area still has no account id waits rather than being
         // filed against a guess. `rollup_summaries.area_id` is NOT NULL, so
@@ -1677,6 +1862,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           ),
 
         // --- calendar hunt #4: proposal time edits -----------------------
+        isProposalTaskDropped: (localId, accountId) =>
+          stateRef.current.tasks.some(
+            (task) =>
+              task.id === (accountId ?? localId) && task.status === "dropped",
+          ),
         onProposalDecided: (change) => {
           session.assertCurrent();
           if (
@@ -1687,6 +1877,53 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
             refused = true;
           }
         },
+        onProposalSkipped: ({ reason, taskId, accountTaskId, proposalId }) => {
+          session.assertCurrent();
+          if (
+            !mountedRef.current ||
+            snapshotCursor(stateRef.current).epoch !== replayEpoch
+          )
+            return;
+          dispatch({
+            type: "retireUnsentProposal",
+            taskId: accountTaskId ?? taskId,
+            proposalId,
+          });
+          // The block that made this draft unneeded may not be on screen yet.
+          refused = true;
+          if (!reason) return;
+          const task = stateRef.current.tasks.find(
+            (row) => row.id === taskId || row.id === accountTaskId,
+          );
+          setDroppedProposal({ skipped: { reason, taskTitle: task?.title } });
+        },
+        resolveProposalTaskId: (id) =>
+          persistedIdForLocalId(id, persistedTaskIdByLocalIdRef.current),
+        syncProposalCreate: async (args) => {
+          const result = shown(await createTimeBlockProposal(client, args));
+          return {
+            provider: result.provider,
+            persistedProposalId: result.proposal.id,
+            proposedStart: result.proposal.proposed_start,
+            proposedEnd: result.proposal.proposed_end,
+            proposalStatus: result.proposal.status,
+          };
+        },
+        recordProposalCreateId: (localId, accountId) =>
+          recordReplayAlias("proposals", localId, accountId),
+        syncProposalReject: (id) => rejectTimeBlockProposal(client, id),
+        syncQueuedProposalReject: async (id, owner) =>
+          shown(
+            await rejectQueuedProposal(
+              client,
+              id,
+              owner,
+              () =>
+                mountedRef.current &&
+                session.isCurrent() &&
+                !captureDeliveryPaused.current,
+            ),
+          ),
         syncProposalEdit: async (args) => {
           const result = await editTimeBlockProposal(client, args.proposal_id, {
             proposed_start: args.proposed_start,
@@ -1764,9 +2001,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     },
     [
       recordAccountAlias,
-      persistedAreaIdForWorkflowId,
       reportProposalDecision,
+      readDeliveredWork,
+      persistedAreaIdForWorkflowId,
       dispatch,
+      notices,
       syncPersistedWorkflowRows,
       refreshPendingLocalChanges,
       markPersistedLoadFailure,
@@ -1780,6 +2019,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     mountedRef.current &&
     snapshotCursor(stateRef.current).epoch === persistenceEpoch;
   const persistenceOps: PersistenceSyncOps = createPersistenceSync({
+    proposalSaves: proposalSaves.current,
     resolvePlacementProposal: (blockId) => {
       const block = stateRef.current.calendarBlocks.find(
         (row) => row.id === blockId,
@@ -1829,6 +2069,10 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           taskId,
           proposalId,
         });
+    },
+    onProposalDecided: (change) => {
+      if (persistenceStillCurrent())
+        reportProposalDecision(stateRef.current, change);
     },
     markLocalOnly: (...args) => {
       if (persistenceStillCurrent()) markLocalOnly(...args);
@@ -2498,11 +2742,14 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
    * mis-used to skip fewer of the four than a caller intended.
    */
   const refreshJournalledDurableState = useCallback(async () => {
+    // A peer notification may begin another full read before this one settles.
+    const journalRead = ++journalStateReadRef.current;
     // #967 follow-up review, finding 1: captured before this read starts —
     // see `pendingSaveFailedGenerationRef`'s own comment.
     const myPendingSaveFailedGeneration =
       ++pendingSaveFailedGenerationRef.current;
-    const account = getDeviceAccount();
+    const session = guardDeviceAccount();
+    const account = session.account;
     try {
       // W3-16 #1: another account's held work is never shown to this one.
       const queued = await listPendingWrites();
@@ -2511,9 +2758,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       // unmounted while this read was in flight must not touch state. One
       // check covers every setter below: none of them awaits between here
       // and the end of this try block.
-      if (!mountedRef.current || account !== getDeviceAccount()) return;
+      if (!mountedRef.current) return;
+      session.assertCurrent();
       // Keep evidence from this owner-bound read too: the narrower period
       // snapshot before replay can fail even when this read succeeded.
+      const newlyObservedDays: string[] = [];
       if (typeof account === "string") {
         const unconfirmed =
           unconfirmedClosedDaysRef.current.get(account) ?? new Set<string>();
@@ -2526,13 +2775,36 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           };
           if (
             payload.review_type === "daily" &&
-            typeof payload.period_start === "string"
+            typeof payload.period_start === "string" &&
+            !unconfirmed.has(payload.period_start)
           ) {
             unconfirmed.add(payload.period_start);
+            newlyObservedDays.push(payload.period_start);
           }
         }
         if (unconfirmed.size > 0)
           unconfirmedClosedDaysRef.current.set(account, unconfirmed);
+      }
+      // A newer successful snapshot owns the replaceable arrays. An older
+      // read may still be the only witness to a close already sent by a peer.
+      if (journalRead < lastAppliedJournalReadRef.current) {
+        if (newlyObservedDays.length) {
+          setJournalledClosedDays((days) => [
+            ...new Set([...days, ...newlyObservedDays]),
+          ]);
+        }
+        return;
+      }
+      lastAppliedJournalReadRef.current = journalRead;
+      // Restore tracking on reload, without borrowing another owner's keys.
+      for (const write of pending) {
+        if (
+          account &&
+          write.owner_user_id === account &&
+          (write.entity === "proposal_edit" ||
+            write.entity === "proposal_reject")
+        )
+          proposalSaves.current.queuedChanges.add(write.client_write_id);
       }
       setJournalledClosedDays([
         ...new Set([
@@ -2886,6 +3158,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     (account: DeviceAccount) => {
       const previous = getDeviceAccount();
       if (previous === account && draftSessionRef.current) return;
+      // A first sign-in keeps this tab's drafts, and so what is known of them.
+      if (previous && previous !== account)
+        proposalSaves.current = createProposalSaveState();
+      setDroppedProposal(null);
+      presentedDrop.current = null;
       const current = stateRef.current;
       const owner = current.snapshotOwnership?.userId ?? previous;
       const initialOwner = initialOwnerRef.current;
@@ -2971,13 +3248,13 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         setCopyConflict(false);
         blocked();
       }
-      if (getDeviceAccount() !== account) setClosedProposal(false);
       setDeviceAccount(account);
       setSyncStatus((current) =>
         current.placementRefused
           ? { ...current, placementRefused: false }
           : current,
       );
+      notices.select(account);
       const session = { owner: account ?? null };
       draftSessionRef.current = session;
       setHasRestoredDeviceDrafts(false);
@@ -3055,6 +3332,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       ]).then(() => undefined);
     },
     [
+      notices,
       refreshUnsyncedCount,
       refreshJournalledDurableState,
       dispatch,
@@ -3083,6 +3361,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         userId?: string | null;
       },
     ): Promise<"resync" | "read-failed" | void> => {
+      // A reconnect has only the review readback. A full sync already
+      // handled notices before replay. Never count the same pass twice.
+      const finishNoticeRead = hydrationRead
+        ? undefined
+        : notices.beginRead(getDeviceAccount());
       const read = hydrationRead ?? {
         cursor: snapshotCursor(stateRef.current),
         generation: snapshotIdentityRef.current.generation,
@@ -3286,6 +3569,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         );
       if (!accountSnapshotReadIsCurrent(read)) return;
       if (accountConfirmedExpectedDays && !expectedDailyPeriodsSnapshotFailed) {
+        finishNoticeRead?.(expectedUserId);
         await refreshJournalledDurableState();
       }
       if (readFailed) return "read-failed";
@@ -3299,6 +3583,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       refreshJournalledDurableState,
       refreshPendingSaveFailed,
       readbackAccountReviewClosedDays,
+      notices,
     ],
   );
 
@@ -3893,11 +4178,81 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     persistedAreaIdForWorkflowId,
   ]);
 
-  // Purge the device-local queue (logout — High-sensitivity raw captures).
-  const clearOfflineCaptures = useCallback(async () => {
-    await clearQueue();
-    await refreshUnsyncedCount();
-  }, [refreshUnsyncedCount]);
+  useEffect(() => {
+    const checkPeerDrafts = async () => {
+      const session = guardDeviceAccount();
+      if (
+        !session.account ||
+        captureDeliveryPaused.current ||
+        browserIsOffline()
+      )
+        return;
+      const drafts = new Set(
+        stateRef.current.timeBlockProposals
+          .filter((row) => !persistedProposalIdByLocalIdRef.current.has(row.id))
+          .map((row) => draftedProposalKey(row.id))
+          .filter((key) => key !== undefined),
+      );
+      const tracked = proposalSaves.current.queuedChanges;
+      const checking = [...tracked];
+      if (!drafts.size && !checking.length) return;
+      const [receipts, queued] = await Promise.all([
+        drafts.size ? listReceipts() : [],
+        checking.length ? listPendingWrites().catch(() => null) : null,
+      ]);
+      if (
+        !session.isCurrent() ||
+        captureDeliveryPaused.current ||
+        browserIsOffline()
+      )
+        return;
+      const remaining = new Set(queued?.map((write) => write.client_write_id));
+      const reading = deliveredReads.current;
+      // Focus and a peer signal can overlap. One read answers for a key, and
+      // the key stays until that read is on screen, so a failed one is retried.
+      const settled = queued
+        ? checking.filter(
+            (key) =>
+              tracked.has(key) && !remaining.has(key) && !reading.has(key),
+          )
+        : [];
+      if (
+        settled.length ||
+        receipts.some(
+          (row) =>
+            row.parent === "proposal_create" &&
+            row.owner === session.account &&
+            drafts.has(row.key),
+        )
+      ) {
+        for (const key of settled) reading.add(key);
+        try {
+          await readDeliveredWork(session, () => {
+            for (const key of settled) tracked.delete(key);
+          });
+        } finally {
+          for (const key of settled) reading.delete(key);
+        }
+      }
+    };
+    const refresh = () => {
+      void refreshJournalledDurableState();
+      void refreshPendingLocalChanges();
+      void checkPeerDrafts();
+    };
+    const unsubscribe = subscribePendingWriteChanges(refresh);
+    window.addEventListener("focus", refresh);
+    window.addEventListener("online", checkPeerDrafts);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("online", checkPeerDrafts);
+    };
+  }, [
+    refreshJournalledDurableState,
+    refreshPendingLocalChanges,
+    readDeliveredWork,
+  ]);
 
   // Sync on mount and whenever connectivity returns.
   //
@@ -4602,6 +4957,9 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       return "local-only";
     }
 
+    if (taskReviewArrived(stateRef.current, previous, next, taskId))
+      return "persisted";
+
     // The write did not land and nothing will re-send it, so the screen goes
     // back to what the account holds. Leaving the refused choice up would
     // show a state a reload silently undoes.
@@ -4645,6 +5003,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     [applyPersistedAreas, runAccountSync],
   );
 
+  // Direct rejection and the storage-blocked edit fallback bypass replay.
   function proposalFailureHandler(change: DecidedProposalChange) {
     const submitted = stateRef.current;
     const session = guardDeviceAccount();
@@ -4678,7 +5037,18 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     state,
     selectedAreaId,
     setSelectedAreaId,
-    syncStatus,
+    syncStatus: currentNotices
+      ? { ...syncStatus, ...currentNotices }
+      : droppedProposal
+        ? {
+            ...syncStatus,
+            onNoticeShown: () => {
+              presentedDrop.current = droppedProposal;
+            },
+            proposalAlreadyDecided: droppedProposal.decided,
+            proposalSkipped: droppedProposal.skipped,
+          }
+        : syncStatus,
     syncPersistedAreas,
     refreshPersistedWorkflow: async () => {
       await syncPersistedWorkflowRows(createSupabaseBrowserClient());
@@ -4772,7 +5142,6 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     journalledRollupKeys,
     workflowAreaIdByPersistedId,
     areasReadbackSettled,
-    clearOfflineCaptures,
     addParsedWorkflowResult: (parsed) =>
       dispatch({ type: "appendParsedWorkflowResult", parsed }),
     acceptTaskDraft: (draftId) =>
@@ -4883,22 +5252,44 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       }
       return Boolean(localBlock);
     },
-    rejectLocalProposal: async (proposalId) => {
+    rejectLocalProposal: async (proposalId, onQueued) => {
       const proposal = stateRef.current.timeBlockProposals.find(
         (item) => item.id === proposalId,
       );
       if (!proposal || !["proposed", "edited"].includes(proposal.status))
         return false;
       const session = guardDeviceAccount();
-      // Demo tasks also have acceptance keys. There is no account to ask
-      // in that mode, and the next action must see this local decision.
-      const demo = !createSupabaseBrowserClient() && !session.account;
-      if (!demo) {
+      const client = createSupabaseBrowserClient();
+      if ((captureDeliveryPaused.current || browserIsOffline()) && client) {
+        const mapped = persistedIdForLocalId(
+          proposalId,
+          persistedProposalIdByLocalIdRef.current,
+        );
+        if (
+          mapped &&
+          (!session.account ||
+            (proposal.id === mapped && proposal.user_id !== session.account))
+        ) {
+          markLocalOnly(
+            "Proposal unchanged. Confirm your account and try again.",
+          );
+          return false;
+        }
+      }
+      // Even without a client, this proposal may be waiting to be sent.
+      // Only a tab with no account and no device queue can skip the check.
+      const tabOnly =
+        !client && !session.account && typeof indexedDB === "undefined";
+      let confirmSnapshot = false;
+      let nothingToSend = false;
+      if (!tabOnly) {
         const saved = await persistenceOps
-          .persistRejectedLocalProposal(proposal)
+          .persistRejectedLocalProposal(proposal, onQueued)
           .catch(proposalFailureHandler({ id: proposalId, edit: null }));
         if (!saved || !session.isCurrent() || !persistenceStillCurrent())
           return false;
+        confirmSnapshot = saved === "tab-only";
+        nothingToSend = saved === "dropped";
       }
 
       // The account read may already have applied the rejection. Do not
@@ -4917,27 +5308,109 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       const next = rejectProposal(current, proposalId);
       if (next === current) return false;
       applyWorkflowState(next);
-      if (demo) demoRejection.current = stateRef.current;
+      if (confirmSnapshot) demoRejection.current = stateRef.current;
       recordWipRefusalIfNew(current, next);
-      return !refusedByThisAction(current, next);
+      if (refusedByThisAction(current, next)) return false;
+      if (nothingToSend) {
+        dispatch({
+          type: "retireUnsentProposal",
+          taskId: latest.task_id,
+          proposalId,
+        });
+        const client = createSupabaseBrowserClient();
+        if (client && !captureDeliveryPaused.current && !browserIsOffline())
+          void syncPersistedWorkflowRows(client).catch(() => {});
+      }
+      if (tabOnly)
+        markLocalOnly("Draft dropped in this tab. Device queue unavailable.");
+      return true;
     },
-    editLocalProposal: (proposalId, changes) => {
+    editLocalProposal: async (proposalId, changes) => {
+      const session = guardDeviceAccount();
       const previous = stateRef.current;
       const next = updateProposal(previous, proposalId, changes);
       const proposal =
         next.timeBlockProposals.find((item) => item.id === proposalId) ?? null;
       applyWorkflowState(next);
+      const move = snapshotCursor(stateRef.current).revision;
       recordWipRefusalIfNew(previous, next);
 
+      if (!proposal || next === previous || refusedByThisAction(previous, next))
+        return false;
+      // As for a drop: no account and no device queue leaves only this tab.
       if (
-        proposal &&
-        next !== previous &&
-        !refusedByThisAction(previous, next)
+        !createSupabaseBrowserClient() &&
+        !session.account &&
+        typeof indexedDB === "undefined"
       ) {
-        void persistenceOps
-          .persistEditedLocalProposal(proposal)
-          .catch(proposalFailureHandler({ id: proposalId, edit: proposal }));
+        markLocalOnly("Draft moved in this tab. Device queue unavailable.");
+        return true;
       }
+      const held = await persistenceOps
+        .persistEditedLocalProposal(
+          proposal,
+          previous.timeBlockProposals.find((item) => item.id === proposalId)
+            ?.proposed_start,
+        )
+        .catch(proposalFailureHandler({ id: proposalId, edit: proposal }));
+      // Never announce an old move over a newer one or in another account.
+      if (!session.isCurrent() || !persistenceStillCurrent()) return;
+      const latest = stateRef.current;
+      const alias = latest.accountIdByLocalId.proposals[proposalId];
+      const row = latest.timeBlockProposals.find(
+        (item) => item.id === proposalId || item.id === alias,
+      );
+      // Nothing is left to try again. A refused move has its own notice.
+      if (!row || !["proposed", "edited"].includes(row.status)) return;
+      if (
+        Date.parse(row.proposed_start) !==
+          Date.parse(proposal.proposed_start) ||
+        Date.parse(row.proposed_end) !== Date.parse(proposal.proposed_end)
+      )
+        return;
+      if (held) return held;
+      // A refresh replaces the row object while the move is being saved, so
+      // only the edit revision says whose time is on screen.
+      const stamps = ["status", "proposed_start", "proposed_end"].flatMap(
+        (field) => {
+          const stamp = snapshotStamp(
+            latest,
+            "timeBlockProposals",
+            row.id,
+            field,
+          );
+          return stamp && stamp.revision >= move ? [stamp] : [];
+        },
+      );
+      // A later edit speaks for itself. And when a read settled this one, the
+      // reply was lost, but the account has this exact time.
+      if (
+        stamps.some((stamp) => stamp.revision > move) ||
+        (row !== proposal && !stamps.some((stamp) => stamp.pending))
+      )
+        return;
+      // A retry is relative to the displayed time. Undo this failed move.
+      const original = previous.timeBlockProposals.find(
+        (item) => item.id === proposalId,
+      );
+      if (original) {
+        const { status, proposed_start, proposed_end, rationale } = original;
+        const restored = restoreSnapshotChanges(
+          latest,
+          {
+            ...latest,
+            timeBlockProposals: latest.timeBlockProposals.map((item) =>
+              item === row
+                ? { ...row, status, proposed_start, proposed_end, rationale }
+                : item,
+            ),
+          },
+          previous,
+        );
+        stateRef.current = restored;
+        dispatch({ type: "hydrate", state: restored });
+      }
+      return held;
     },
     createLocalProposalForTask: async ({
       taskId,
@@ -4947,10 +5420,18 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     }) => {
       const paused =
         captureDeliveryPaused.current && !!createSupabaseBrowserClient();
+      const session = guardDeviceAccount();
+      const mapped = persistedIdForLocalId(
+        taskId,
+        persistedTaskIdByLocalIdRef.current,
+      );
       if (
         paused &&
-        (getDeviceAccount() !== null ||
-          persistedIdForLocalId(taskId, persistedTaskIdByLocalIdRef.current))
+        mapped &&
+        (!session.account ||
+          (taskId === mapped &&
+            stateRef.current.tasks.find((t) => t.id === taskId)?.user_id !==
+              session.account))
       ) {
         markLocalOnly(
           "Proposal not created. Confirm your account and try again.",
@@ -4970,53 +5451,37 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
               (item) => item.id === proposal.id,
             ),
         ) ?? null;
-      applyWorkflowState(next);
-
       if (!localProposal) return false;
       if (paused) {
-        markLocalOnly(savedOnThisDeviceBanner("Your new proposal"));
+        // Confirm the journal write before presenting a paused action as saved.
+        const result =
+          await persistenceOps.persistCreatedLocalProposal(localProposal);
+        if (
+          result === "blocked" ||
+          !session.isCurrent() ||
+          !persistenceStillCurrent()
+        )
+          return false;
+        const latest = stateRef.current;
+        if (latest === previous) applyWorkflowState(next);
+        else if (
+          latest.tasks.some((t) => t.id === taskId) &&
+          !latest.timeBlockProposals.some((p) => p.id === localProposal.id)
+        )
+          applyWorkflowState({
+            ...latest,
+            timeBlockProposals: [localProposal, ...latest.timeBlockProposals],
+          });
         return true;
       }
-      const session = guardDeviceAccount();
-      try {
-        // A known task goes straight through the synchronous pause check.
-        // The toast confirms the local draft, not the network response.
-        const mapped = persistedIdForLocalId(
-          taskId,
-          persistedTaskIdByLocalIdRef.current,
-        );
-        const saving =
-          persistenceOps.persistCreatedLocalProposal(localProposal);
-        if (mapped) {
-          void saving.catch((error) => {
-            if (session.isCurrent() && persistenceStillCurrent())
-              markPersistedSaveFailure(error);
-          });
-          return true;
-        }
-        const result = await saving;
-        if (!persistenceStillCurrent() || !session.isCurrent()) return false;
-        if (result !== "paused") return true;
-        // Only undo our own unchanged draft. Keep any intervening edits,
-        // including work on another proposal with the same task.
-        const current = stateRef.current;
-        if (!current.timeBlockProposals.includes(localProposal)) return false;
-        applyWorkflowState({
-          ...current,
-          timeBlockProposals: current.timeBlockProposals.filter(
-            (row) => row !== localProposal,
-          ),
-          reviewLog:
-            current.reviewLog === next.reviewLog
-              ? previous.reviewLog
-              : current.reviewLog,
+      applyWorkflowState(next);
+      void persistenceOps
+        .persistCreatedLocalProposal(localProposal)
+        .catch((error) => {
+          if (session.isCurrent() && persistenceStillCurrent())
+            markPersistedSaveFailure(error);
         });
-        return false;
-      } catch (error) {
-        if (session.isCurrent() && persistenceStillCurrent())
-          markPersistedSaveFailure(error);
-        return false;
-      }
+      return true;
     },
     planTaskAtHour: planTaskAtHourWithPersistence,
     updateTaskFirstTinyStep: (taskId, firstTinyStep) => {
@@ -5294,7 +5759,6 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       unconfirmedOwnerRef.current = false;
       tabBlockedRef.current = resetBlocked;
       setWaitingIds([]);
-      setClosedProposal(false);
       setCopyConflict(false);
       dispatch({ type: "reset" });
       if (resetBlocked) markDeviceStorageBlocked();
@@ -5306,15 +5770,6 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
 
   return (
     <WorkflowContext.Provider key={tabGeneration} value={value}>
-      {closedProposal && (
-        <p role="status" data-testid="proposal-decision-notice">
-          This proposal was already decided in your account. Your change was
-          skipped.{" "}
-          <button type="button" onClick={() => setClosedProposal(false)}>
-            Dismiss
-          </button>
-        </p>
-      )}
       {copyConflict && (
         <p role="status">
           A separate copy of unsent work is kept only while this tab is open.
