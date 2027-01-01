@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { CaptureCore } from "../moments/CaptureCore";
 import { Panel } from "./shared";
 
@@ -15,12 +16,17 @@ export function CaptureView({
   onLockChange,
   onSubmit,
   onResolved,
+  returned,
+  onReturned,
 }: {
   hasArea: boolean;
   onLockChange: (locked: boolean) => void;
   onSubmit: (text: string, returnHook: string | null) => void;
   onResolved: () => void;
+  returned: { text: string; returnHook: string | null } | null;
+  onReturned: () => void;
 }) {
+  const [showsReturned, setShowsReturned] = useState(false);
   return (
     <Panel className="grid min-h-[560px] place-items-center">
       <div className="w-full max-w-2xl">
@@ -34,12 +40,24 @@ export function CaptureView({
           saveButtonClassName="min-h-12 rounded-full px-6 font-bold bg-[var(--acc)] text-[var(--on-acc)] disabled:cursor-not-allowed disabled:bg-[var(--sf3)] disabled:text-[var(--fnt)]"
           disabledReason={hasArea ? null : "Create an area before capture"}
           hint={
-            hasArea
-              ? "Saved exactly as you write it. Sort it into a task later, in Triage."
-              : "Create an area before capture"
+            returned
+              ? "Couldn’t keep an earlier capture. Its text comes back when this box is empty."
+              : showsReturned
+                ? "Couldn’t keep this capture. Your text is back here."
+                : hasArea
+                  ? "Saved exactly as you write it. Sort it into a task later, in Triage."
+                  : "Create an area before capture"
           }
           onLockChange={onLockChange}
-          onSubmit={onSubmit}
+          onSubmit={(text, returnHook) => {
+            setShowsReturned(false);
+            onSubmit(text, returnHook);
+          }}
+          returned={returned}
+          onReturned={() => {
+            setShowsReturned(true);
+            onReturned();
+          }}
           onResolved={onResolved}
         />
       </div>

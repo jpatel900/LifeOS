@@ -4,6 +4,7 @@ import {
 } from "@lifeos/schemas";
 import { nextDraftRevision } from "../durability/draftRevision";
 import { MOCK_USER_ID } from "../mockData";
+import { draftedProposalId } from "./localIds";
 import type {
   Phase2MockArea,
   Phase2MockProject,
@@ -456,7 +457,7 @@ function acceptDraftWithStatus(
   const proposal =
     matchingProposalDraft && todayWindow
       ? Phase2TimeBlockProposalSchema.parse({
-          id: nextId("proposal"),
+          id: draftedProposalId(task.accept_write_id ?? crypto.randomUUID()),
           user_id: matchingProposalDraft.user_id,
           area_id: matchingProposalDraft.area_id,
           task_id: task.id,

@@ -228,6 +228,12 @@ local("atomic draft acceptance — real local PostgreSQL", () => {
       ]);
       results.forEach((result) => expect(result.error).toBeNull());
       expect(results[0].data.task.id).toBe(results[1].data.task.id);
+      const tasks = await client
+        .from("tasks")
+        .select("id")
+        .eq("client_write_id", key);
+      expect(tasks.error).toBeNull();
+      expect(tasks.data).toEqual([{ id: results[0].data.task.id }]);
       expect(results[0].data.proposal.id).toBe(results[1].data.proposal.id);
       expect(results.map((result) => result.data.deduplicated).sort()).toEqual([
         false,

@@ -53,6 +53,22 @@ async function queue(area: string | null = "area-main-job") {
     clientCaptureId: "synthetic-write",
   });
 }
+async function expectInterruptedCapture(
+  write: Awaited<ReturnType<typeof queue>>,
+) {
+  const rows = await listPendingWrites("capture");
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({
+    client_write_id: write.client_write_id,
+    owner_user_id: USER,
+    payload: write.payload,
+  });
+  expect(rows[0]).not.toHaveProperty("last_attempt_failed");
+  expect(rows[0]).not.toHaveProperty("last_attempt_failed_at");
+  expect(rows[0]).not.toHaveProperty("last_attempt_failure_kind");
+  expect(recordCaptureId).not.toHaveBeenCalled();
+}
+
 beforeEach(async () => {
   vi.resetAllMocks();
   await clearPendingWrites();
@@ -133,13 +149,13 @@ describe("capture replay area evidence", () => {
         if (mode === "round trip") setDeviceAccount(USER);
         return { provider: "supabase", areas: [] };
       });
-      await queue();
+      const write = await queue();
       expect(await replayDurableWrites(ops)).toMatchObject({
         synced: 0,
-        failed: 1,
+        failed: 0,
       });
       expect(syncCapture).not.toHaveBeenCalled();
-      expect(await listPendingWrites("capture")).toHaveLength(1);
+      await expectInterruptedCapture(write);
     },
   );
 
@@ -170,8 +186,9 @@ describe("capture replay area evidence", () => {
       const write = await queue();
       expect(await replayDurableWrites(ops)).toMatchObject({
         synced: 0,
-        failed: 1,
+        failed: mode === "account changed" ? 0 : 1,
       });
+      if (mode === "account changed") await expectInterruptedCapture(write);
       expect(recordCaptureId).not.toHaveBeenCalled();
       expect((await listPendingWrites("capture"))[0]?.payload).toEqual(
         write.payload,
@@ -224,7 +241,7 @@ describe("capture replay area evidence", () => {
   });
 
   it("rechecks identity at the handler continuation before recording an alias", async () => {
-    await queue();
+    const write = await queue();
     const result = await replayDurableWrites({
       ...ops,
       syncCaptureWrite: async () => {
@@ -232,9 +249,8 @@ describe("capture replay area evidence", () => {
         return { provider: "supabase", captureId: "account-capture" };
       },
     });
-    expect(result).toMatchObject({ synced: 0, failed: 1 });
-    expect(recordCaptureId).not.toHaveBeenCalled();
-    expect(await listPendingWrites("capture")).toHaveLength(1);
+    expect(result).toMatchObject({ synced: 0, failed: 0 });
+    await expectInterruptedCapture(write);
   });
 
   it("does not require an area read for an unscoped capture", async () => {

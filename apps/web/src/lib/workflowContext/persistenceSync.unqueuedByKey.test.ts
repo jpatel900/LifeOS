@@ -8,7 +8,7 @@ import {
 } from "../durability/pendingWriteJournal";
 import { createPersistenceSync } from "./persistenceSync";
 
-// These changes are not queued, so nothing finds their id later. Right after a
+// A new proposal can wait by key. Other changes still need an id. Right after a
 // reload a tab knows no id by key, only by number, and that one may be another
 // tab's row. Then the account is asked by the key.
 
@@ -101,6 +101,7 @@ beforeEach(async () => {
   calls.task.mockResolvedValue({ status: "conflict" });
 });
 
+const createProposal = (ops: Ops) => ops.persistCreatedLocalProposal(proposal);
 const editTask = (ops: Ops) =>
   ops.persistBacklogTaskEdit(
     "task-1",
@@ -117,7 +118,7 @@ const changes: [
 ][] = [
   [
     "a new proposal",
-    (ops) => ops.persistCreatedLocalProposal(proposal),
+    createProposal,
     () => calls.create.mock.calls[0]?.[1].task_id,
     TASK,
   ],
@@ -157,7 +158,26 @@ it.each(changes)(
     const { ops, markLocalOnly } = sync();
     const result = await change(ops);
     expect(sentTo()).toBeUndefined();
-    expect(await listPendingWrites()).toEqual([]);
+    const pending = await listPendingWrites();
+    if (change === createProposal) {
+      // Keep the draft and the parent key, never the other tab's account id.
+      expect(pending).toEqual([
+        expect.objectContaining({
+          entity: "proposal_create",
+          payload: {
+            workflow_task_id: proposal.task_id,
+            workflow_proposal_id: proposal.id,
+            task_accept_write_id: "accept",
+            persisted_task_id: null,
+            proposed_start: proposal.proposed_start,
+            proposed_end: proposal.proposed_end,
+            rationale: proposal.rationale,
+          },
+        }),
+      ]);
+    } else {
+      expect(pending).toEqual([]);
+    }
     if (change === editTask) expect(result).toEqual({ status: "unreachable" });
     else expect(markLocalOnly).toHaveBeenCalledOnce();
   },
@@ -219,7 +239,7 @@ it("confirms an account rejection only after it was sent", async () => {
   await expect(paused.ops.persistRejectedLocalProposal(proposal)).resolves.toBe(
     false,
   );
-  expect(calls.findProposal).not.toHaveBeenCalled();
+  expect(await listPendingWrites()).toEqual([]);
   expect(calls.reject).not.toHaveBeenCalled();
   const { ops } = sync();
   await expect(ops.persistRejectedLocalProposal(proposal)).resolves.toBe(true);
@@ -230,7 +250,7 @@ it("allows a local dismissal while signed out", async () => {
   const { ops } = sync(undefined, true);
   await expect(
     ops.persistRejectedLocalProposal({ ...proposal, id: "only-on-device" }),
-  ).resolves.toBe(true);
+  ).resolves.toBe("dropped");
   expect(calls.findProposal).not.toHaveBeenCalled();
   expect(calls.reject).not.toHaveBeenCalled();
 });
@@ -252,7 +272,7 @@ it("keeps an account proposal open when the key lookup fails", async () => {
   const { ops, markLocalOnly } = sync();
   await expect(ops.persistRejectedLocalProposal(proposal)).resolves.toBe(false);
   expect(markLocalOnly).toHaveBeenCalledWith(
-    "Rejection not sent. Confirm your account and try again.",
+    "This proposal change was not saved. Keep this tab open and try again.",
   );
   expect(calls.reject).not.toHaveBeenCalled();
 });

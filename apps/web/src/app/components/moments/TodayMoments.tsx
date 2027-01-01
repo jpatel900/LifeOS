@@ -151,6 +151,23 @@ const TOAST_WITH_ACTION_DURATION_MS = 6000;
 export type { ToastAction };
 
 const SAVING_CAPTURE = "Saving your capture. Keep this tab open.";
+const UNKEPT_CAPTURE =
+  "Couldn’t keep this capture. Reopen Capture and copy your text.";
+// A thought that failed never lands in the middle of newer typing.
+const UNKEPT_WHILE_OPEN =
+  "Couldn’t keep an earlier capture. Close Capture to get its text back.";
+
+const ONLY_IN_THIS_TAB =
+  "Captured — it’s only in this tab. Keep this tab open and copy your text.";
+
+/** A thought that left the box. Its own receipt alone may let go of it. */
+interface SentNote {
+  key: string | null;
+  text: string;
+  context: string;
+  failed: boolean;
+  report(): void;
+}
 
 interface ToastState {
   message: string;
@@ -220,6 +237,13 @@ function writeStoredCaptureDraft(key: string | null, text: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Add a returned thought below newer words, once. */
+function addNote(text: string, note: string): string {
+  if (!text || !note) return text || note;
+  const has = `\n\n${text}\n\n`.includes(`\n\n${note}\n\n`);
+  return has ? text : `${text}\n\n${note}`;
 }
 
 // Each share can repeat the same title, selection and URL. Deduplicate
@@ -677,65 +701,90 @@ function TodayMomentsContent({
   syncStatusRef.current = syncStatus;
   const draftOwner = useRef(captureDraftKey);
   draftOwner.current = captureDraftKey;
-  const draftRevision = useRef(0);
+  const sentNotes = useRef<SentNote[]>([]);
+  const latestSent = useRef<SentNote | null>(null);
   const dismissReceipt = useRef<(() => void) | null>(null);
+  const mounted = useRef(true);
   const [writingNotes, setWritingNotes] = useState<(string | null)[]>([]);
+  // "held" waits for the box to close. "returned" is back in the draft, and
+  // the person has not opened Capture since.
+  const [unkept, setUnkept] = useState<{
+    key: string | null;
+    phase: "held" | "returned";
+  } | null>(null);
   const savingCapture =
     captureDraftKey && writingNotes.includes(captureDraftKey);
-  useEffect(
-    () => () => {
-      dismissReceipt.current = null;
-    },
-    [],
-  );
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  // A receipt that arrived under another account waits for its own.
+  useEffect(() => {
+    for (const note of [...sentNotes.current]) note.report();
+  }, [captureDraftKey]);
 
   function submitNote(text: string, returnHook: string | null) {
-    const revision = draftRevision.current;
     const write = submitCaptureText(text, captureAreaId, returnHook);
     let result: OfflineCaptureCopy | "triage" | undefined = write
       ? undefined
       : "triage";
     let dismissed = false;
-    const dismiss = () => {
-      dismissed = true;
-      if (
-        !result ||
-        dismissReceipt.current !== dismiss ||
-        draftOwner.current !== captureDraftKey
-      )
-        return;
-      dismissReceipt.current = null;
-      const unchanged = draftRevision.current === revision;
-      if (result === "unavailable") {
-        if (unchanged) setNote({ ...draft, key: captureDraftKey });
-        showToast(
-          "Couldn’t keep this capture. Reopen Capture and copy your text.",
-        );
-        return;
-      }
-      // Even retyping the same text creates a new draft. Never erase it.
-      if (unchanged) setCaptureDraft("");
-      const action = { label: "Open triage", run: () => openSheet("triage") };
-      if (result === "device") {
-        showToast("Captured — saved on this device.");
-      } else if (result === "tab") {
-        showToast(
-          "Captured — it’s only in this tab. Keep this tab open and copy your text.",
-          action,
-        );
-      } else {
-        const signedOutNote = syncStatusRef.current.signedOut
-          ? " Sign in to keep it — until then it's only in this tab."
-          : "";
-        showToast(
-          `Captured — it's in your triage pile.${signedOutNote}`,
-          action,
-        );
-      }
+    const sent: SentNote = {
+      key: captureDraftKey,
+      text: draft.text || text,
+      context: draft.context,
+      failed: false,
+      report() {
+        if (
+          !result ||
+          !dismissed ||
+          sent.failed ||
+          !sentNotes.current.includes(sent) ||
+          !mounted.current ||
+          draftOwner.current !== captureDraftKey
+        )
+          return;
+        if (result === "unavailable") {
+          sent.failed = true;
+          setUnkept({ key: captureDraftKey, phase: "held" });
+          return;
+        }
+        // The next thought can already be in the box. Keep that one only.
+        sentNotes.current = sentNotes.current.filter((item) => item !== sent);
+        const box = liveDraft.current;
+        storeDraft.current(box.text, box.context);
+        const action = { label: "Open triage", run: () => openSheet("triage") };
+        if (result === "tab") {
+          showToast(ONLY_IN_THIS_TAB, action);
+        } else if (latestSent.current !== sent) {
+          // Saved as promised. The newer thought has its own receipt.
+          return;
+        } else if (result === "device") {
+          // Good news never takes the warning about another thought away.
+          if (toastMessage.current !== ONLY_IN_THIS_TAB)
+            showToast("Captured — saved on this device.");
+        } else {
+          const signedOutNote = syncStatusRef.current.signedOut
+            ? " Sign in to keep it — until then it's only in this tab."
+            : "";
+          showToast(
+            `Captured — it's in your triage pile.${signedOutNote}`,
+            action,
+          );
+        }
+      },
     };
-    dismissReceipt.current = dismiss;
+    sentNotes.current = [...sentNotes.current, sent];
+    latestSent.current = sent;
+    dismissReceipt.current = () => {
+      dismissed = true;
+      sent.report();
+    };
     // A share during the conclusion starts a fresh thought. The sent
     // draft and its return line stay in session storage until confirmed.
+    liveDraft.current = { text: "", context: "" };
     setNote({
       key: captureDraftKey,
       text: "",
@@ -750,7 +799,7 @@ function TodayMomentsContent({
         setWritingNotes((keys) =>
           keys.filter((_, index) => index !== keys.indexOf(captureDraftKey)),
         );
-        if (dismissed) dismiss();
+        sent.report();
       };
       void write.completion.then(settle, () => settle("unavailable"));
     }
@@ -1161,15 +1210,29 @@ function TodayMomentsContent({
     };
   }, [note, captureDraftKey, contextKey]);
   const { unreadable } = draft;
+  // What is in the box now. A receipt can arrive before the next render.
+  const liveDraft = useRef({ text: "", context: "" });
+  liveDraft.current = draft;
+  const storeDraft = useRef<(text: string, context?: string) => void>(() => {});
   const setCaptureDraft = useCallback(
     (text: string, context = "") => {
       if (!captureDraftKey) return;
-      draftRevision.current++;
+      liveDraft.current = { text, context };
+      // A reload must still offer every thought that has no receipt yet.
+      const waiting = sentNotes.current.filter(
+        (item) => item.key === captureDraftKey,
+      );
+      const storedText = waiting.reduce(
+        (all, item) => addNote(all, item.text),
+        text,
+      );
+      const storedContext =
+        context || (waiting.find((item) => item.context)?.context ?? "");
       // A denied read can hide another draft. Leave it untouched.
       const textStored =
-        !unreadable && writeStoredCaptureDraft(captureDraftKey, text);
+        !unreadable && writeStoredCaptureDraft(captureDraftKey, storedText);
       const contextStored =
-        !unreadable && writeStoredCaptureDraft(contextKey, context);
+        !unreadable && writeStoredCaptureDraft(contextKey, storedContext);
       setNote({
         key: captureDraftKey,
         text,
@@ -1180,6 +1243,7 @@ function TodayMomentsContent({
     },
     [captureDraftKey, contextKey, unreadable],
   );
+  storeDraft.current = setCaptureDraft;
   const [captureAreaChoice, setCaptureAreaChoice] = useState<
     string | null | undefined
   >(undefined);
@@ -1200,6 +1264,26 @@ function TodayMomentsContent({
   useEffect(() => {
     if (!captureOpen) setCaptureAreaChoice(undefined);
   }, [captureOpen]);
+  useEffect(() => {
+    if (!unkept || unkept.key !== captureDraftKey) return;
+    if (captureOpen) {
+      if (unkept.phase === "returned") setUnkept(null);
+      return;
+    }
+    if (unkept.phase === "returned") return;
+    // Only a failed thought is still waiting after it was reported.
+    const failed = sentNotes.current.filter(
+      (item) => item.failed && item.key === captureDraftKey,
+    );
+    sentNotes.current = sentNotes.current.filter(
+      (item) => !failed.includes(item),
+    );
+    setCaptureDraft(
+      failed.reduce((all, item) => addNote(all, item.text), draft.text),
+      draft.context || (failed.find((item) => item.context)?.context ?? ""),
+    );
+    setUnkept({ key: captureDraftKey, phase: "returned" });
+  }, [unkept, captureOpen, captureDraftKey, draft, setCaptureDraft]);
   const {
     open: paletteOpen,
     openOverlay: openPalette,
@@ -1258,6 +1342,8 @@ function TodayMomentsContent({
     [setSelectedAreaId, adoptSheetFromUrl],
   );
   const [toast, setToast] = useState<ToastState | null>(null);
+  const toastMessage = useRef<string | undefined>(undefined);
+  toastMessage.current = toast?.message;
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const pipelineCounts = useMemo(
@@ -1587,6 +1673,8 @@ function TodayMomentsContent({
   // read and clicked before it auto-dismisses.
   const showToast = useCallback((message: string, action?: ToastAction) => {
     setToast({ message, action });
+    // Two receipts can arrive before the next render.
+    toastMessage.current = message;
     if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
     toastTimeoutRef.current = setTimeout(
       () => {
@@ -2248,6 +2336,16 @@ function TodayMomentsContent({
     ],
   );
 
+  const unkeptHere = unkept !== null && unkept.key === captureDraftKey;
+  // It stays until Capture opens. Another message can only cover it briefly.
+  const unkeptToast = unkeptHere && !captureOpen && !toast;
+  const shownToast: ToastState | null = unkeptToast
+    ? {
+        message: UNKEPT_CAPTURE,
+        action: { label: "Open Capture", run: openCapture },
+      }
+    : toast;
+
   return (
     <div
       className="grid gap-6"
@@ -2738,7 +2836,13 @@ function TodayMomentsContent({
           draftBlocked={draft.blocked}
           onDraftChange={(text) => setCaptureDraft(text, draft.context)}
           onContextChange={(context) => setCaptureDraft(draft.text, context)}
-          savingMessage={savingCapture ? SAVING_CAPTURE : undefined}
+          savingMessage={
+            unkeptHere && unkept.phase === "held"
+              ? UNKEPT_WHILE_OPEN
+              : savingCapture
+                ? SAVING_CAPTURE
+                : undefined
+          }
           onSave={submitNote}
           onResolved={() => {
             dismissReceipt.current?.();
@@ -2756,15 +2860,18 @@ function TodayMomentsContent({
           className="pointer-events-none fixed inset-x-4 bottom-32 z-50 flex justify-center min-[384px]:bottom-20"
           data-testid="today-moments-toast"
         >
-          {savingCapture && !captureOpen ? (
+          {savingCapture &&
+          !captureOpen &&
+          !unkeptToast &&
+          toast?.message !== ONLY_IN_THIS_TAB ? (
             <p className="rounded-full border bg-card px-4 py-2 text-sm shadow-lg">
               {SAVING_CAPTURE}
             </p>
-          ) : toast ? (
+          ) : shownToast ? (
             <div
               className={
                 "flex max-w-xl items-center gap-3 rounded-full border border-border bg-card px-4 py-2 text-sm shadow-lg motion-reduce:transition-none motion-reduce:duration-0" +
-                (toast.action ? " pointer-events-auto" : "")
+                (shownToast.action ? " pointer-events-auto" : "")
               }
               style={{
                 transitionProperty: "opacity, transform",
@@ -2772,15 +2879,15 @@ function TodayMomentsContent({
                 transitionTimingFunction: "var(--motion-ease)",
               }}
             >
-              {toast.message}
-              {toast.action ? (
+              {shownToast.message}
+              {shownToast.action ? (
                 <button
                   type="button"
                   // SP-6: a real, focusable button — but never auto-focused.
                   // Undo is there for the hand that wants it, not forced on
                   // the eye that doesn't.
                   onClick={() => {
-                    toast.action?.run();
+                    shownToast.action?.run();
                     setToast(null);
                     if (toastTimeoutRef.current) {
                       clearTimeout(toastTimeoutRef.current);
@@ -2789,7 +2896,7 @@ function TodayMomentsContent({
                   className="shrink-0 font-semibold whitespace-nowrap text-primary underline-offset-2 hover:underline"
                   data-testid="today-moments-toast-undo"
                 >
-                  {toast.action.label}
+                  {shownToast.action.label}
                 </button>
               ) : null}
             </div>

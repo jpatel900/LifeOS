@@ -1,3 +1,4 @@
+import { readWorkflowRows } from "../workflowPages";
 import {
   CreateExecutionSessionInputSchema,
   CreateReviewEntryInputSchema,
@@ -7,7 +8,10 @@ import {
   type ExecutionSession,
   type MarkExecutionSessionInput,
 } from "@lifeos/schemas";
-import { isDailyCloseConflict } from "@/lib/review/dayClose";
+import {
+  dailySummariesDiffer,
+  isDailyCloseConflict,
+} from "@/lib/review/dayClose";
 import {
   PersistenceWriteError,
   parsePersistenceWriteInput,
@@ -90,58 +94,34 @@ export async function listExecutionReviewItems(
 
   await requireSupabaseUser(client, "Sign in before loading execution rows.");
 
-  const tasksQuery = client.from("tasks") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => Promise<{ data: unknown; error: unknown }>;
-    };
-  };
-  const blocksQuery = client.from("calendar_blocks") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => Promise<{ data: unknown; error: unknown }>;
-    };
-  };
-  const sessionsQuery = client.from("execution_sessions") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => Promise<{ data: unknown; error: unknown }>;
-    };
-  };
-  const reviewsQuery = client.from("review_entries") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => Promise<{ data: unknown; error: unknown }>;
-    };
-  };
-
-  const { data: tasks, error: tasksError } = await tasksQuery
-    .select(taskColumns)
-    .order("updated_at", { ascending: false });
-  if (tasksError) throw new Error(getSupabaseMessage(tasksError));
-
-  const { data: blocks, error: blocksError } = await blocksQuery
-    .select(calendarBlockColumns)
-    .order("start_at", { ascending: true });
-  if (blocksError) throw new Error(getSupabaseMessage(blocksError));
-
-  const { data: sessions, error: sessionsError } = await sessionsQuery
-    .select(executionSessionColumns)
-    .order("created_at", { ascending: false });
-  if (sessionsError) throw new Error(getSupabaseMessage(sessionsError));
-
-  const { data: reviews, error: reviewsError } = await reviewsQuery
-    .select(reviewEntryColumns)
-    .order("created_at", { ascending: false });
-  if (reviewsError) throw new Error(getSupabaseMessage(reviewsError));
+  const tasks = await readWorkflowRows(
+    client,
+    "tasks",
+    taskColumns,
+    "updated_at",
+    false,
+  );
+  const blocks = await readWorkflowRows(
+    client,
+    "calendar_blocks",
+    calendarBlockColumns,
+    "start_at",
+    true,
+  );
+  const sessions = await readWorkflowRows(
+    client,
+    "execution_sessions",
+    executionSessionColumns,
+    "created_at",
+    false,
+  );
+  const reviews = await readWorkflowRows(
+    client,
+    "review_entries",
+    reviewEntryColumns,
+    "created_at",
+    false,
+  );
 
   return {
     provider: "supabase",
@@ -519,9 +499,9 @@ export interface SyncJournaledReviewEntryInput extends CreateReviewEntryInput {
  * Same shape and same reasoning as `syncJournaledWin` (see
  * `data/workflow/rollups.ts`): an upsert on the
  * `(user_id, client_write_id)` partial unique index with `ignoreDuplicates`,
- * so replaying the journal never creates a second review entry. No
- * `.select().single()` — `ignoreDuplicates` returns no row on conflict, and
- * nothing needs the row back.
+ * so replaying the journal never creates a second review entry. A conflict
+ * with another close for the same day requires comparing its saved summary
+ * before returning a receipt that lets the journal retire this write.
  *
  * `createReviewEntry` below is left untouched: it is still the read-back path
  * used by tests and any non-journalled caller.
@@ -529,7 +509,14 @@ export interface SyncJournaledReviewEntryInput extends CreateReviewEntryInput {
 export async function syncJournaledReviewEntry(
   client: MinimalSupabaseClient | null,
   input: SyncJournaledReviewEntryInput,
-): Promise<{ provider: "mock" } | { provider: "supabase"; userId: string }> {
+): Promise<
+  | { provider: "mock" }
+  | {
+      provider: "supabase";
+      userId: string;
+      summaryComparison?: "same" | "different";
+    }
+> {
   const parsedInput = parsePersistenceWriteInput(
     CreateReviewEntryInputSchema,
     input,
@@ -547,6 +534,19 @@ export async function syncJournaledReviewEntry(
   );
 
   const query = client.from("review_entries") as {
+    select: (columns: string) => {
+      match: (filters: Record<string, string>) => {
+        maybeSingle: () => PromiseLike<{
+          data: {
+            user_id: string;
+            review_type: string;
+            period_start: string;
+            summary_json?: unknown;
+          } | null;
+          error: unknown;
+        }>;
+      };
+    };
     upsert: (
       row: Record<string, unknown>,
       options: { onConflict: string; ignoreDuplicates: boolean },
@@ -566,11 +566,41 @@ export async function syncJournaledReviewEntry(
     { onConflict: "user_id,client_write_id", ignoreDuplicates: true },
   );
 
-  // The exact daily-close conflict is terminal success: this account
-  // already owns the day. Preserve its actual authenticated identity in
-  // the receipt even if the visible session changed during the request.
-  if (error && !isDailyCloseConflict(error))
-    throw toPersistenceWriteError(error);
+  if (parsedInput.review_type === "daily" && isDailyCloseConflict(error)) {
+    // Keep the original journal row until this exact account day has been
+    // compared. A failed or interrupted read can retry after a reload.
+    const { data: saved, error: readError } = await query
+      .select("user_id,review_type,period_start,summary_json")
+      .match({
+        user_id: user.id,
+        review_type: "daily",
+        period_start: parsedInput.period_start,
+      })
+      .maybeSingle();
+    if (
+      readError ||
+      !saved ||
+      saved.user_id !== user.id ||
+      saved.review_type !== "daily" ||
+      saved.period_start !== parsedInput.period_start ||
+      saved.summary_json === undefined
+    ) {
+      throw new Error(
+        "The account's saved day close could not yet be compared.",
+      );
+    }
+    return {
+      provider: "supabase",
+      userId: user.id,
+      summaryComparison: dailySummariesDiffer(
+        parsedInput.summary_json,
+        saved.summary_json,
+      )
+        ? "different"
+        : "same",
+    };
+  }
+  if (error) throw toPersistenceWriteError(error);
   return { provider: "supabase", userId: user.id };
 }
 

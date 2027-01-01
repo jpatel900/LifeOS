@@ -128,6 +128,46 @@ describe("draft acceptance transaction boundary", () => {
       deduplicated: true,
     });
   });
+  it("propagates a returned transport error and sends the supplied key on retry", async () => {
+    const { db, rpc, from } = client(null, true);
+    rpc.mockResolvedValueOnce({
+      data: null,
+      error: {
+        message: "TypeError: Failed to fetch",
+        code: "",
+        details: "",
+        hint: "",
+      },
+      status: 0,
+      statusText: "",
+    });
+    await expect(syncJournaledTaskDraftAccept(db, input)).rejects.toMatchObject(
+      {
+        name: "PersistenceWriteError",
+        message: "TypeError: Failed to fetch",
+        failureKind: "unknown",
+      },
+    );
+    await expect(
+      syncJournaledTaskDraftAccept(db, input),
+    ).resolves.toMatchObject({
+      task: { id: task.id },
+      deduplicated: true,
+    });
+    expect(
+      rpc.mock.calls.map(([, args]) => args.p_task.client_write_id),
+    ).toEqual([input.client_write_id, input.client_write_id]);
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(from).not.toHaveBeenCalled();
+  });
+  it("does not fall back to sequential writes when the transport throws", async () => {
+    const { db, rpc, from } = client();
+    rpc.mockRejectedValueOnce(new TypeError("Connection lost before reply"));
+    await expect(syncJournaledTaskDraftAccept(db, input)).rejects.toThrow(
+      "Connection lost before reply",
+    );
+    expect(from).not.toHaveBeenCalled();
+  });
   it("returns no proposal when an older RPC response omits the key", async () => {
     const { db, rpc } = client();
     rpc.mockResolvedValueOnce({

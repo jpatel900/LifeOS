@@ -105,6 +105,7 @@ export const LINKS: Partial<Record<PendingWriteEntity, readonly Link[]>> = {
   ],
   task_drop: [{ ...TASK, key: "supersedes_client_write_id", keyedFills: [] }],
   task_review: [{ ...TASK, key: "accept_client_write_id", keyedFills: [] }],
+  proposal_create: [{ ...TASK, key: "task_accept_write_id" }],
 };
 
 /** An account id in the place of a number says exactly which row it is. */

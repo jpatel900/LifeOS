@@ -8,9 +8,11 @@ import {
   markPendingWriteSynced,
   pendingWriteCount,
   replayPendingWrites,
+  subscribePendingWriteChanges,
   type PendingWrite,
 } from "./pendingWriteJournal";
 import { PersistenceWriteError } from "../persistenceFailureKind";
+import { getDeviceAccount, setDeviceAccount } from "./deviceAccount";
 
 /**
  * #737-A slice 1: the device-local pending-writes journal kernel.
@@ -44,6 +46,435 @@ function deferred<T = void>(): {
 
 beforeEach(async () => {
   await freshDatabase();
+});
+
+it.each([true, false])(
+  "refreshes the sending tab after deferred delivery (channel available: %s)",
+  async (available) => {
+    const gate = deferred();
+    const entered = deferred();
+    const delivered = deferred();
+    const late = vi.fn();
+    const refresh = vi.fn();
+    vi.stubGlobal("window", {
+      BroadcastChannel: available
+        ? class extends EventTarget {
+            postMessage() {}
+            close() {}
+          }
+        : undefined,
+    });
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: async (
+          _name: string,
+          _options: object,
+          start: () => Promise<unknown>,
+        ) => {
+          entered.resolve();
+          await gate.promise;
+          return start();
+        },
+      },
+    });
+    const stop = subscribePendingWriteChanges(refresh);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await enqueuePendingWrite({ entity: "win", payload: {} });
+      const pass = replayPendingWrites(
+        { win: async () => delivered.resolve() },
+        undefined,
+        late,
+      );
+      await entered.promise;
+      await vi.advanceTimersByTimeAsync(2_001);
+      expect(await pass).toMatchObject({ deferred: true });
+      expect(late).not.toHaveBeenCalled();
+      refresh.mockClear();
+      gate.resolve();
+      await delivered.promise;
+      await replayPendingWrites({});
+      expect(late).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(refresh).toHaveBeenCalledOnce();
+      expect(await pendingWriteCount()).toBe(0);
+      stop();
+      await enqueuePendingWrite({ entity: "win", payload: {} });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(refresh).toHaveBeenCalledOnce();
+    } finally {
+      stop();
+      gate.resolve();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it.each([false, true])(
+  "reports a late success only to its original session (switch: %s)",
+  async (switched) => {
+    const previous = getDeviceAccount();
+    const entered = deferred();
+    const held = deferred();
+    const late = vi.fn();
+    setDeviceAccount("owner");
+    try {
+      await enqueuePendingWrite({ entity: "proposal_edit", payload: {} });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const pass = replayPendingWrites(
+        {
+          proposal_edit: async () => {
+            entered.resolve();
+            await held.promise;
+          },
+        },
+        undefined,
+        late,
+      );
+      await entered.promise;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await pass).toMatchObject({ unknown: 1, synced: 0 });
+      expect(late).not.toHaveBeenCalled();
+      if (switched) {
+        setDeviceAccount("other");
+        setDeviceAccount("owner");
+      }
+      held.resolve();
+      await replayPendingWrites({});
+      expect(late).toHaveBeenCalledTimes(switched ? 0 : 1);
+      expect(await pendingWriteCount()).toBe(switched ? 1 : 0);
+    } finally {
+      held.resolve();
+      setDeviceAccount(previous);
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("batches peer journal signals and cancels an outstanding refresh on disposal", () => {
+  const channel = new EventTarget();
+  vi.stubGlobal("window", {
+    BroadcastChannel: class {
+      addEventListener = channel.addEventListener.bind(channel);
+      removeEventListener = channel.removeEventListener.bind(channel);
+      close() {}
+    },
+  });
+  vi.useFakeTimers();
+  const refresh = vi.fn();
+  const stop = subscribePendingWriteChanges(refresh);
+  try {
+    const signal = () =>
+      channel.dispatchEvent(new MessageEvent("message", { data: null }));
+    signal();
+    signal();
+    signal();
+    vi.advanceTimersByTime(100);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    signal();
+    stop();
+    vi.advanceTimersByTime(100);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("uses the local queue when Web Locks refuses admission", async () => {
+  await enqueuePendingWrite({ entity: "win", payload: {} });
+  const win = vi.fn();
+  vi.stubGlobal("navigator", {
+    locks: {
+      request: async () => {
+        throw new Error("denied");
+      },
+    },
+  });
+  try {
+    expect(await replayPendingWrites({ win })).toMatchObject({
+      synced: 1,
+    });
+    expect(win).toHaveBeenCalledOnce();
+    expect(await listPendingWrites()).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("reports an unknown outcome, signals abort, and waits for a late success before the next send", async () => {
+  const first = await enqueuePendingWrite({ entity: "win", payload: {} });
+  const second = await enqueuePendingWrite({ entity: "win", payload: {} });
+  const attempts: string[] = [];
+  const held = deferred();
+  const started = deferred();
+  let firstSignal: AbortSignal | undefined;
+  const win = async (row: PendingWrite, signal?: AbortSignal) => {
+    attempts.push(row.client_write_id);
+    if (attempts.length === 1) {
+      firstSignal = signal;
+      started.resolve();
+      await held.promise;
+    }
+  };
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const pass = replayPendingWrites({ win });
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(15_001);
+    expect(await pass).toMatchObject({ synced: 0, failed: 0, unknown: 1 });
+    expect(firstSignal?.aborted).toBe(true);
+    expect((await listPendingWrites())[0].last_attempt_failed).toBeUndefined();
+    const waiting = replayPendingWrites({ win });
+    await vi.advanceTimersByTimeAsync(2_001);
+    expect(await waiting).toMatchObject({ deferred: true });
+    expect(attempts).toEqual([first.client_write_id]);
+    held.resolve();
+    await replayPendingWrites({ win });
+    expect(attempts).toEqual([first.client_write_id, second.client_write_id]);
+    expect(await listPendingWrites()).toEqual([]);
+  } finally {
+    held.resolve();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps recovery available when the retry of a refused write times out", async () => {
+  const first = await enqueuePendingWrite({ entity: "win", payload: {} });
+  await replayPendingWrites({
+    win: async () => {
+      throw new PersistenceWriteError("Rejected", "invalid-write");
+    },
+  });
+  const held = deferred();
+  const entered = deferred();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const retry = replayPendingWrites({
+      win: async () => {
+        entered.resolve();
+        await held.promise;
+      },
+    });
+    await entered.promise;
+    await vi.advanceTimersByTimeAsync(15_001);
+    expect(await retry).toMatchObject({ unknown: 1 });
+    expect(await listPendingWrites()).toMatchObject([
+      {
+        client_write_id: first.client_write_id,
+        last_attempt_failure_kind: "invalid-write",
+      },
+    ]);
+    held.resolve();
+    await replayPendingWrites({});
+    expect(await listPendingWrites()).toEqual([]);
+  } finally {
+    held.resolve();
+    vi.useRealTimers();
+  }
+});
+
+it("checks the pause again when a timeout hands off an unrelated tail", async () => {
+  const entered = deferred(),
+    held = deferred(),
+    checked = deferred();
+  const first = await enqueuePendingWrite({
+    entity: "win",
+    payload: { line: "first" },
+  });
+  const next = await enqueuePendingWrite({
+    entity: "win",
+    payload: { line: "second" },
+  });
+  let paused = false;
+  const sent: string[] = [];
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const pass = replayPendingWrites(
+      {
+        win: async (row) => {
+          sent.push(row.client_write_id);
+          if (row.seq === first.seq) {
+            entered.resolve();
+            await held.promise;
+          } else checked.resolve();
+        },
+      },
+      () => {
+        if (paused) checked.resolve();
+        return !paused;
+      },
+    );
+    await entered.promise;
+    paused = true;
+    await vi.advanceTimersByTimeAsync(60_001);
+    expect(await pass).toMatchObject({ unknown: 1 });
+    await checked.promise;
+    expect(sent).toEqual([first.client_write_id]);
+    expect(
+      (await listPendingWrites()).find((row) => row.seq === next.seq),
+    ).toEqual(next);
+  } finally {
+    held.resolve();
+    vi.useRealTimers();
+  }
+});
+
+it("holds related task changes after timeout but lets a different task through", async () => {
+  const entered = deferred(),
+    held = deferred(),
+    other = deferred();
+  for (const id of ["a", "a", "b"])
+    await enqueuePendingWrite({
+      entity: "task_review",
+      payload: { persisted_task_id: id },
+    });
+  const calls: string[] = [];
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const pass = replayPendingWrites({
+      task_review: async (row) => {
+        const id = (row.payload as { persisted_task_id: string })
+          .persisted_task_id;
+        calls.push(id);
+        if (calls.length === 1) {
+          entered.resolve();
+          await held.promise;
+        }
+        if (id === "b") other.resolve();
+      },
+    });
+    await entered.promise;
+    await vi.advanceTimersByTimeAsync(60_001);
+    expect(await pass).toMatchObject({ unknown: 1 });
+    await other.promise;
+    expect(calls).toEqual(["a", "b"]);
+  } finally {
+    held.resolve();
+    vi.useRealTimers();
+  }
+});
+it.each(["never answers", "rejects late", "resolves after replacement"])(
+  "delivers the next write when the first %s",
+  async (mode) => {
+    const first = await enqueuePendingWrite({ entity: "win", payload: {} });
+    const second = await enqueuePendingWrite({ entity: "win", payload: {} });
+    const held = deferred();
+    const started = deferred();
+    const delivered = deferred();
+    const late = vi.fn();
+    const keys: string[] = [];
+    const win = async (row: PendingWrite) => {
+      keys.push(row.client_write_id);
+      if (row.client_write_id === second.client_write_id) {
+        delivered.resolve();
+        return;
+      }
+      started.resolve();
+      await held.promise;
+      if (mode === "rejects late") throw new Error("lost reply");
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pass = replayPendingWrites({ win }, undefined, late);
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(await pass).toMatchObject({ failed: 0, unknown: 1 });
+      expect(late).not.toHaveBeenCalled();
+      if (mode === "rejects late") held.resolve();
+      else await vi.advanceTimersByTimeAsync(45_000);
+      await delivered.promise;
+      expect(keys).toEqual([first.client_write_id, second.client_write_id]);
+      if (mode === "resolves after replacement") {
+        await enqueuePendingWrite({
+          entity: "win",
+          clientWriteId: first.client_write_id,
+          payload: { revision: 2 },
+        });
+        held.resolve();
+      }
+      const retry = vi.fn(async () => {});
+      await replayPendingWrites({ win: retry });
+      expect(late).toHaveBeenCalledOnce();
+      expect(retry).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          client_write_id: first.client_write_id,
+          payload: mode === "resolves after replacement" ? { revision: 2 } : {},
+        }),
+        expect.any(AbortSignal),
+      );
+      expect(await listPendingWrites()).toEqual([]);
+    } finally {
+      held.resolve();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("does not deliver a deferred pass after an A to B to A switch", async () => {
+  const previous = getDeviceAccount();
+  const held = deferred();
+  const entered = deferred();
+  const waiting = vi.fn(async () => {});
+  setDeviceAccount("a");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await enqueuePendingWrite({ entity: "win", payload: {} });
+    const first = replayPendingWrites({
+      win: async () => {
+        entered.resolve();
+        await held.promise;
+        throw new Error("offline");
+      },
+    });
+    await entered.promise;
+    const queued = replayPendingWrites({ win: waiting });
+    await vi.advanceTimersByTimeAsync(2_001);
+    expect(await queued).toMatchObject({ deferred: true });
+    setDeviceAccount("b");
+    setDeviceAccount("a");
+    held.resolve();
+    await first;
+    await replayPendingWrites({});
+    expect(waiting).not.toHaveBeenCalled();
+    expect(await pendingWriteCount()).toBe(1);
+  } finally {
+    held.resolve();
+    setDeviceAccount(previous);
+    vi.useRealTimers();
+  }
+});
+
+it("skips removed and replaced rows in a stale snapshot without Web Locks", async () => {
+  vi.stubGlobal("navigator", {});
+  try {
+    const add = (clientWriteId: string, revision = 1) =>
+      enqueuePendingWrite({
+        entity: "win",
+        clientWriteId,
+        payload: { revision },
+      });
+    await add("first");
+    await add("removed");
+    await add("changed");
+    const sent: string[] = [];
+    await replayPendingWrites({
+      win: async (row) => {
+        sent.push(row.client_write_id);
+        if (row.client_write_id === "first") {
+          await markPendingWriteSynced("removed");
+          await add("changed", 2);
+        }
+      },
+    });
+    expect(sent).toEqual(["first"]);
+    expect(await listPendingWrites()).toMatchObject([
+      { client_write_id: "changed", payload: { revision: 2 } },
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("enqueuePendingWrite / listPendingWrites", () => {
@@ -620,6 +1051,34 @@ describe("replayPendingWrites", () => {
     expect(pending.map((write) => write.client_write_id)).toEqual([
       orphan.client_write_id,
     ]);
+  });
+
+  it("leaves the next row untouched when delivery pauses during the first send without an owner change", async () => {
+    const started = deferred(),
+      finish = deferred();
+    const owner = getDeviceAccount();
+    let paused = false;
+    await enqueuePendingWrite({ entity: "win", payload: { line: "first" } });
+    const second = await enqueuePendingWrite({
+      entity: "win",
+      payload: { line: "second" },
+    });
+    const send = vi.fn(async () => {
+      started.resolve();
+      await finish.promise;
+    });
+    const pass = replayPendingWrites({ win: send }, () => !paused);
+    await started.promise;
+    paused = true;
+    finish.resolve();
+    await pass;
+    expect(getDeviceAccount()).toBe(owner);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await listPendingWrites()).toEqual([second]);
+    paused = false;
+    await replayPendingWrites({ win: send }, () => !paused);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(await listPendingWrites()).toEqual([]);
   });
 
   it("hands the whole record to the handler so the id can be the server idempotency key", async () => {

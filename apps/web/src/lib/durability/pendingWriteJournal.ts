@@ -127,6 +127,7 @@ type Delivery = { delivered: DeliveredIds };
 type HandlerResult = void | ClosedTaskRefusal | Delivery;
 export type PendingWriteHandler = (
   write: PendingWrite,
+  signal?: AbortSignal,
 ) => Promise<HandlerResult>;
 
 export type PendingWriteHandlers = Partial<
@@ -134,6 +135,10 @@ export type PendingWriteHandlers = Partial<
 >;
 
 export interface ReplaySummary {
+  /** The caller stopped waiting for admission. The pass still has a turn. */
+  deferred?: true;
+  /** Waiting for a reply expired. Delivery is not yet known. */
+  unknown?: number;
   /** Handler completed; its matching attempt is removed from the journal. */
   synced: number;
   /** Handler threw; the record stays queued for the next replay. */
@@ -142,13 +147,113 @@ export interface ReplaySummary {
   skipped: number;
 }
 
-// This only coordinates overlapping replays in one JavaScript runtime. It is
-// deliberately not a cross-tab lock: IndexedDB remains the durable shared
-// store, while callers in this module queue fresh replays instead of
-// snapshotting and handling the same records twice. The tail absorbs a
-// rejection only for queue continuity; the individual caller still receives
-// its original result or error.
+// Also serialize locally when the browser cannot coordinate same-origin tabs.
 let replayTail: Promise<void> = Promise.resolve();
+const LOCK_WAIT_MS = 2_000;
+const SEND_WAIT_MS = 15_000;
+const SEND_LIMIT_MS = 60_000;
+
+export function withPendingWriteReplayLock<T>(
+  operation: (report: (result: T) => void) => Promise<T>,
+  whenBusy?: () => T,
+): Promise<T> {
+  let started = false;
+  let timer: ReturnType<typeof setTimeout>;
+  let report!: (result: T) => void;
+  const early = new Promise<T>((resolve, reject) => {
+    report = resolve;
+    timer = setTimeout(() => {
+      try {
+        if (whenBusy) resolve(whenBusy());
+        else
+          reject(
+            new Error("Journal replay is busy. Work remains on this device."),
+          );
+      } catch (error) {
+        reject(error);
+      }
+    }, LOCK_WAIT_MS);
+  });
+  const start = async () => {
+    started = true;
+    clearTimeout(timer);
+    return operation(report);
+  };
+  const replay = replayTail.then(async (): Promise<T> => {
+    try {
+      if (typeof navigator === "undefined" || !navigator.locks) return start();
+      return await navigator.locks.request(
+        "lifeos-pending-write-replay",
+        {},
+        start,
+      );
+    } catch (error) {
+      if (started) throw error;
+      // Some contexts expose Web Locks but deny the request. Keep local
+      // serialization. An error from the operation must never run it twice.
+      return start();
+    }
+  });
+  // Bound the admission wait for the caller while keeping its turn in the
+  // queue. The operation rechecks the original session when the turn starts.
+  replayTail = replay.then(
+    () => undefined,
+    () => undefined,
+  );
+  return Promise.race([replay, early]);
+}
+
+const changeTopic = "lifeos-pending-writes-changed";
+let listenerChannel: BroadcastChannel | undefined;
+const localRefreshes = new Set<() => void>();
+
+export function subscribePendingWriteChanges(refresh: () => void): () => void {
+  try {
+    listenerChannel ??= new window.BroadcastChannel(changeTopic);
+  } catch {
+    // This tab still needs to observe its own deferred deliveries.
+  }
+  const channel = listenerChannel;
+  let scheduled: ReturnType<typeof setTimeout> | undefined;
+  const schedule = () => {
+    if (scheduled !== undefined) return;
+    scheduled = setTimeout(() => {
+      scheduled = undefined;
+      refresh();
+    }, 40);
+  };
+  const receive = (event: MessageEvent) => {
+    if (event.data === null) schedule();
+  };
+  localRefreshes.add(schedule);
+  channel?.addEventListener("message", receive);
+  return () => {
+    if (!localRefreshes.delete(schedule)) return;
+    clearTimeout(scheduled);
+    channel?.removeEventListener("message", receive);
+    if (!localRefreshes.size) {
+      listenerChannel?.close();
+      listenerChannel = undefined;
+    }
+  };
+}
+
+function notifyPendingWriteChanges(): void {
+  // BroadcastChannel excludes its sender. Share the same coalescing timer
+  // with peer messages so a late completion also refreshes this tab.
+  for (const schedule of localRefreshes) schedule();
+  // Announce only a committed mutation. Each peer reads its own visible rows.
+  try {
+    const channel = listenerChannel ?? new window.BroadcastChannel(changeTopic);
+    try {
+      channel.postMessage(null);
+    } finally {
+      if (!listenerChannel) channel.close();
+    }
+  } catch {
+    // A missing channel cannot turn an already committed save into a failure.
+  }
+}
 
 /** True when the browser's IndexedDB global is present and usable. */
 function hasIndexedDb(): boolean {
@@ -225,11 +330,15 @@ export async function enqueuePendingWrite<
 >(input: {
   entity: PendingWriteEntity;
   payload: TPayload;
+  /** Resolve dependencies in the insertion transaction, under the original owner. */
+  preparePayload?: (visible: PendingWrite[]) => TPayload;
   clientWriteId?: string;
   /** Whose work this is when nobody is known to be signed in. */
   ownerUserId?: string;
   /** The writes this one waits for, by the id field each will fill. */
   parents?: Record<string, string | null | undefined>;
+  /** An earlier send of this proposal may have reached the account. */
+  proposalAttempted?: boolean;
 }): Promise<PendingWrite<TPayload>> {
   if (!hasIndexedDb()) {
     throw new Error(
@@ -295,6 +404,13 @@ export async function enqueuePendingWrite<
         throw new PendingWriteOwnershipError();
       return existing;
     }
+    if (input.preparePayload) {
+      const rows = await readRows(store);
+      // Explicit null prevents a later sign-in from becoming the lookup owner.
+      baseFields.payload = input.preparePayload(
+        visibleToAccount(rows, ownerStamp ?? null),
+      );
+    }
 
     // Same-owner retries retain ownership. Unowned entries keep their
     // existing signed-out handoff policy.
@@ -304,12 +420,18 @@ export async function enqueuePendingWrite<
     const written = {
       ...baseFields,
       ...(existing
-        ? { payload: keepLinkedIds(existing, input.payload, names) }
+        ? { payload: keepLinkedIds(existing, baseFields.payload, names) }
         : undefined),
       ...(owner !== undefined ? { owner_user_id: owner } : undefined),
       ...(Object.keys(parents).length > 0 ? { parents } : undefined),
       ...(existing?.possible_parents
         ? { possible_parents: existing.possible_parents }
+        : undefined),
+      ...(input.proposalAttempted || existing?.proposal_attempted
+        ? { proposal_attempted: true as const }
+        : undefined),
+      ...(existing?.proposal_account_id
+        ? { proposal_account_id: existing.proposal_account_id }
         : undefined),
     };
     const { seq: _place, ...fields } = linkToReceipts(
@@ -329,6 +451,7 @@ export async function enqueuePendingWrite<
     }
 
     await transactionDone(transaction);
+    notifyPendingWriteChanges();
     return { ...fields, seq };
   } finally {
     db.close();
@@ -437,6 +560,7 @@ export async function markPendingWriteSynced(
       store.delete(seq);
     }
     await transactionDone(transaction);
+    if (seq !== undefined) notifyPendingWriteChanges();
   } finally {
     db.close();
   }
@@ -504,6 +628,140 @@ export async function clearPendingWrites(): Promise<void> {
     const transaction = db.transaction(STORE_NAME, "readwrite");
     transaction.objectStore(STORE_NAME).clear();
     await transactionDone(transaction);
+    notifyPendingWriteChanges();
+  } finally {
+    db.close();
+  }
+}
+
+// Edit the original row in one transaction. Never recreate a delivered row
+// or change its key, queue order, or ownership.
+export async function reviseUnsentProposal(
+  clientWriteId: string,
+  proposalId: string,
+  taskId: string,
+  time: { proposed_start: string; proposed_end: string } | null,
+) {
+  if (!hasIndexedDb()) throw new Error("Device storage is unavailable.");
+  const session = guardDeviceAccount();
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const row = await requestToPromise(
+      store.index(CLIENT_WRITE_ID_INDEX).get(clientWriteId) as IDBRequest<
+        PendingWrite | undefined
+      >,
+    );
+    // An old tab may have an acceptance key without a device entry.
+    // Only an actual empty read can distinguish that from a refused write.
+    if (!row) {
+      await transactionDone(tx);
+      return session.isCurrent() ? null : false;
+    }
+    if (
+      !session.isCurrent() ||
+      (row.entity !== "proposal_create" &&
+        row.entity !== "task_draft_accept") ||
+      !maySendAs(row.owner_user_id, session.account) ||
+      row.payload.workflow_proposal_id !== proposalId ||
+      row.payload.workflow_task_id !== taskId ||
+      row.payload.proposal_change === "reject"
+    )
+      return false;
+    // Once a send starts, absence of a reply is not evidence of absence.
+    // Keep its key until the account has acknowledged the rejection too.
+    if (!time && row.entity === "proposal_create" && !row.proposal_attempted) {
+      store.delete(row.seq);
+    } else {
+      store.put({
+        ...row,
+        payload: {
+          ...row.payload,
+          ...time,
+          // A fresh triage accept still owes the task, but no longer a proposal.
+          ...(!time && !row.proposal_attempted
+            ? { proposed_start: null, proposed_end: null }
+            : {}),
+          proposal_change: time ? "edit" : "reject",
+        },
+      });
+    }
+    await transactionDone(tx);
+    notifyPendingWriteChanges();
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
+// A preceding network call can leave this pass holding an obsolete snapshot.
+// Claim the current revision by key before sending. A concurrent rejection
+// either wins this transaction (no send) or leaves a durable follow-up.
+export async function currentProposalCreate<T extends PendingWritePayload>(
+  snapshot: PendingWrite<T>,
+  mode: "read" | "send" | "confirm" = "read",
+): Promise<PendingWrite<T> | null> {
+  const session = guardDeviceAccount();
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction(
+      STORE_NAME,
+      mode === "send" ? "readwrite" : "readonly",
+    );
+    const row = await requestToPromise(
+      tx
+        .objectStore(STORE_NAME)
+        .index(CLIENT_WRITE_ID_INDEX)
+        .get(snapshot.client_write_id) as IDBRequest<
+        PendingWrite<T> | undefined
+      >,
+    );
+    session.assertCurrent();
+    if (
+      !row ||
+      row.seq !== snapshot.seq ||
+      row.entity !== snapshot.entity ||
+      (row.entity !== "proposal_create" &&
+        row.entity !== "task_draft_accept") ||
+      row.owner_user_id !== snapshot.owner_user_id ||
+      !maySendAs(row.owner_user_id)
+    )
+      return null;
+    if (mode !== "read" && !sameAttempt(row, snapshot)) return null;
+    if (mode === "send" && !row.proposal_attempted) {
+      row.proposal_attempted = true;
+      tx.objectStore(STORE_NAME).put(row);
+      await transactionDone(tx);
+      notifyPendingWriteChanges();
+      session.assertCurrent();
+    }
+    return row;
+  } finally {
+    db.close();
+  }
+}
+
+/** Keep which account row this draft already is. Once that row is moved, its
+ * first time no longer finds it, and a retry would make a second one. */
+export async function rememberProposalRow(
+  write: PendingWrite,
+  accountId: string,
+) {
+  const db = await openDatabase();
+  try {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const row: PendingWrite | undefined = await requestToPromise(
+      store.get(write.seq),
+    );
+    // The person may have moved the draft again meanwhile. It is still this row.
+    if (
+      row?.client_write_id === write.client_write_id &&
+      row.owner_user_id === write.owner_user_id
+    )
+      store.put({ ...row, proposal_account_id: accountId });
+    await transactionDone(tx);
   } finally {
     db.close();
   }
@@ -512,10 +770,76 @@ export async function clearPendingWrites(): Promise<void> {
 function sameAttempt(current: PendingWrite, attempted: PendingWrite): boolean {
   return (
     current.seq === attempted.seq &&
+    current.client_write_id === attempted.client_write_id &&
+    current.owner_user_id === attempted.owner_user_id &&
     current.entity === attempted.entity &&
     current.created_at === attempted.created_at &&
     JSON.stringify(current.payload) === JSON.stringify(attempted.payload)
   );
+}
+
+// Without Web Locks a peer can drain or replace the rest of our snapshot.
+// This narrows the race but cannot serialize sends after this read.
+async function stillQueued(attempt: PendingWrite): Promise<boolean> {
+  const db = await openDatabase();
+  try {
+    const transaction = db.transaction(STORE_NAME, "readonly");
+    const current = await requestToPromise(
+      transaction.objectStore(STORE_NAME).get(attempt.seq) as IDBRequest<
+        PendingWrite | undefined
+      >,
+    );
+    await transactionDone(transaction);
+    return !!current && sameAttempt(current, attempt);
+  } finally {
+    db.close();
+  }
+}
+
+/** Annul a local action and its undo only if both original records still exist. */
+export async function cancelPendingWritePair(
+  target: PendingWrite,
+  undo: PendingWrite,
+  assertSession: () => void,
+): Promise<boolean> {
+  if (undo.seq <= target.seq) return false;
+  const db = await openDatabase();
+  try {
+    const transaction = db.transaction(STORE_NAME, "readwrite");
+    const store = transaction.objectStore(STORE_NAME);
+    const read = (seq: number) =>
+      requestToPromise(store.get(seq) as IDBRequest<PendingWrite | undefined>);
+    const [currentTarget, currentUndo] = await Promise.all([
+      read(target.seq),
+      read(undo.seq),
+    ]);
+    const unchanged = (
+      current: PendingWrite | undefined,
+      snapshot: PendingWrite,
+    ) =>
+      !!current &&
+      sameAttempt(current, snapshot) &&
+      current.last_attempt_failed === snapshot.last_attempt_failed &&
+      current.last_attempt_failed_at === snapshot.last_attempt_failed_at &&
+      current.last_attempt_failure_kind === snapshot.last_attempt_failure_kind;
+    const matches =
+      unchanged(currentTarget, target) && unchanged(currentUndo, undo);
+    if (matches) {
+      assertSession();
+      try {
+        store.delete(target.seq);
+        store.delete(undo.seq);
+      } catch (error) {
+        transaction.abort();
+        throw error;
+      }
+    }
+    await transactionDone(transaction);
+    if (matches) notifyPendingWriteChanges();
+    return matches;
+  } finally {
+    db.close();
+  }
 }
 
 /**
@@ -530,11 +854,13 @@ function sameAttempt(current: PendingWrite, attempted: PendingWrite): boolean {
  * account that took the write. Every rewritten row is also published to
  * `queued`, this pass's view of the journal.
  */
-async function markPendingWriteAttemptSynced(
+export async function markPendingWriteAttemptSynced(
   attempted: PendingWrite,
-  result: HandlerResult,
-  owner: string | undefined,
-  queued: Map<number, PendingWrite>,
+  canAcknowledge: () => boolean,
+  pass: readonly PendingWrite[],
+  result?: HandlerResult,
+  owner?: string,
+  queued?: Map<number, PendingWrite>,
 ): Promise<void> {
   if (!hasIndexedDb()) {
     return;
@@ -553,6 +879,7 @@ async function markPendingWriteAttemptSynced(
     return rows.map((row) => noted.get(row.seq) ?? row);
   };
   let notFor: string[] = [];
+  let announceDraft = false;
   const db = await openDatabase();
   try {
     const transaction = db.transaction(STORE_NAME, "readwrite");
@@ -563,6 +890,7 @@ async function markPendingWriteAttemptSynced(
         .get(attempted.client_write_id) as IDBRequest<PendingWrite | undefined>,
     );
 
+    if (!canAcknowledge()) return;
     const refusal = result && "refused" in result ? result : null;
     const changed = new Map<number, PendingWrite | null>();
     if (result && "delivered" in result) {
@@ -580,7 +908,27 @@ async function markPendingWriteAttemptSynced(
         changed.set(row.seq, next);
       }
     }
-    if (current && sameAttempt(current, attempted)) {
+    const matches =
+      current && sameAttempt(current, attempted) && canAcknowledge();
+    if (matches) {
+      // A confirmed newer time supersedes older edits to this owner's same
+      // proposal, even if an earlier send failed. Retire only exact attempts
+      // from this pass, in the same transaction as the newer confirmation.
+      if (
+        attempted.entity === "proposal_edit" ||
+        attempted.entity === "proposal_reject"
+      ) {
+        const older = pass.filter((row) => supersedesEdit(attempted, row));
+        for (const candidate of older) {
+          const latest = await requestToPromise(
+            store.get(candidate.seq) as IDBRequest<PendingWrite | undefined>,
+          );
+          if (latest && sameAttempt(latest, candidate)) {
+            store.delete(latest.seq);
+            changed.set(latest.seq, null);
+          }
+        }
+      }
       // No block id will ever arrive. Keep the session and its original key,
       // detach it in the same transaction that retires the placement and undo.
       if (refusal && attempted.entity === "plan_placement") {
@@ -629,9 +977,13 @@ async function markPendingWriteAttemptSynced(
 
     await transactionDone(transaction);
     for (const [seq, row] of changed) {
-      if (!row) queued.delete(seq);
-      else if (queued.has(seq)) queued.set(seq, row);
+      if (!row) queued?.delete(seq);
+      else if (queued?.has(seq)) queued.set(seq, row);
     }
+    // A peer looking up a delivered draft needs its receipt to be readable
+    // when it gets the signal, even on a slow device.
+    if (matches && attempted.entity === "proposal_create") announceDraft = true;
+    else if (matches) notifyPendingWriteChanges();
   } finally {
     db.close();
   }
@@ -644,10 +996,12 @@ async function markPendingWriteAttemptSynced(
       not_for: notFor,
       delivered_at: new Date().toISOString(),
     });
+  if (announceDraft) notifyPendingWriteChanges();
 }
 
 /**
- * Record factual, local evidence that a handler was attempted and threw.
+ * Record a handler failure, or clear the previous failure when the new
+ * attempt's outcome is unknown. Never replace the payload of a newer edit.
  *
  * The record may have been re-enqueued while the handler was in flight. In
  * that case its newer payload is authoritative, so leave it untouched rather
@@ -659,9 +1013,10 @@ async function markPendingWriteAttemptSynced(
  * that one allowlisted string. An inconclusive retry cannot disprove a
  * content refusal for the same payload. Keep its recovery copy available.
  */
-async function markPendingWriteAttemptFailed(
+async function setPendingWriteFailure(
   attempted: PendingWrite,
-  failureKind: PersistenceFailureKind,
+  failureKind: PersistenceFailureKind | undefined,
+  isCurrent: () => boolean,
 ): Promise<void> {
   if (!hasIndexedDb()) {
     return;
@@ -677,7 +1032,8 @@ async function markPendingWriteAttemptFailed(
         .get(attempted.client_write_id) as IDBRequest<PendingWrite | undefined>,
     );
 
-    if (current && sameAttempt(current, attempted)) {
+    const matches = current && sameAttempt(current, attempted) && isCurrent();
+    if (matches && failureKind !== undefined) {
       store.put({
         ...current,
         last_attempt_failed: true,
@@ -688,9 +1044,19 @@ async function markPendingWriteAttemptFailed(
             ? "invalid-write"
             : failureKind,
       });
+    } else if (
+      matches &&
+      current.last_attempt_failed &&
+      current.last_attempt_failed_at === attempted.last_attempt_failed_at
+    ) {
+      delete current.last_attempt_failed;
+      delete current.last_attempt_failed_at;
+      delete current.last_attempt_failure_kind;
+      store.put(current);
     }
 
     await transactionDone(transaction);
+    if (matches) notifyPendingWriteChanges();
   } finally {
     db.close();
   }
@@ -702,32 +1068,126 @@ async function markPendingWriteAttemptFailed(
  * Fault-isolated per item, exactly like `syncOfflineQueue`: a handler that
  * throws leaves its record queued for the next replay and does not stop the
  * remaining writes. A record whose entity has no registered handler is
- * reported as `skipped` and also stays queued — an unwired entity must never
- * be silently discarded.
+ * reported as `skipped` and also stays queued. A send deadline reports an
+ * unknown result to the caller. The turn ends on settlement or the hard
+ * limit. An unresolved attempt retains its original key for later replay.
  */
 export function replayPendingWrites(
   handlers: PendingWriteHandlers,
+  canSend: () => boolean = () => true,
+  onLateDelivery?: () => void,
 ): Promise<ReplaySummary> {
-  const replay = replayTail.then(() => replayPendingWritesUnlocked(handlers));
-  replayTail = replay.then(
-    () => undefined,
-    () => undefined,
+  // Handlers were created for this session. A waiting tab may have signed
+  // out and back in before the preceding tab released the lock.
+  const session = guardDeviceAccount();
+  let deferred = false;
+  return withPendingWriteReplayLock<ReplaySummary>(
+    (report) =>
+      replayPendingWritesUnlocked(
+        handlers,
+        session,
+        report,
+        canSend,
+        onLateDelivery,
+        deferred,
+      ),
+    () => {
+      deferred = true;
+      return { synced: 0, failed: 0, skipped: 0, deferred: true };
+    },
   );
-  return replay;
+}
+
+// A placement may link a task to a block or proposal. Propagate the
+// hold through those aliases, even if later rows know only one of them.
+function independentTail(head: PendingWrite, tail: PendingWrite[]) {
+  const held = new Set<string>();
+  function targets(row: PendingWrite) {
+    const keys = ["write:" + row.client_write_id];
+    if (!row.payload || typeof row.payload !== "object") return keys;
+    for (const [field, value] of Object.entries(row.payload)) {
+      if (typeof value !== "string" || !value) continue;
+      const match =
+        /^(?:workflow_|persisted_)?(task|proposal|block|session|capture)_id$/.exec(
+          field,
+        );
+      if (match) keys.push(match[1] + ":" + value);
+      if (field.endsWith("_write_id")) keys.push("write:" + value);
+      if (field === "period_start") keys.push(row.entity + ":" + value);
+    }
+    for (const key of Object.values(row.parents ?? {}))
+      keys.push("write:" + key);
+    return keys;
+  }
+  for (const key of targets(head)) held.add(key);
+  return tail.filter((row) => {
+    const keys = targets(row);
+    if (!keys.some((key) => held.has(key))) return true;
+    for (const key of keys) held.add(key);
+    return false;
+  });
+}
+function supersedesEdit(newer: PendingWrite, older: PendingWrite): boolean {
+  if (
+    (newer.entity !== "proposal_edit" && newer.entity !== "proposal_reject") ||
+    older.entity !== "proposal_edit"
+  )
+    return false;
+  const id = newer.payload.persisted_proposal_id;
+  return (
+    newer.seq > older.seq &&
+    newer.owner_user_id === older.owner_user_id &&
+    typeof id === "string" &&
+    id.length > 0 &&
+    older.payload.persisted_proposal_id === id
+  );
 }
 
 async function replayPendingWritesUnlocked(
   handlers: PendingWriteHandlers,
+  session: ReturnType<typeof guardDeviceAccount>,
+  report: (summary: ReplaySummary) => void,
+  canSend: () => boolean,
+  onLateDelivery: (() => void) | undefined,
+  deferred: boolean,
+  remaining?: PendingWrite[],
 ): Promise<ReplaySummary> {
   const summary: ReplaySummary = { synced: 0, failed: 0, skipped: 0 };
-  const writes = await listSettledWrites();
-
-  // What is still queued, as this pass rewrites and retires rows.
-  const queued = new Map(writes.map((row) => [row.seq, row]));
+  // A pass admitted late, including a resumed tail, has no waiting caller.
+  // Otherwise the first timeout fixes how many deliveries the caller saw.
+  let reported = deferred ? 0 : undefined;
+  const settled = await listSettledWrites();
+  // Even a resumed tail needs the full dependency graph. Only unchanged
+  // members of that tail can take this turn, never the uncertain head.
+  const queued = new Map(settled.map((row) => [row.seq, row]));
+  const writes = remaining
+    ? remaining.filter((row) => {
+        const current = queued.get(row.seq);
+        return current && sameAttempt(current, row);
+      })
+    : settled;
   const refusedForGood = new Set<number>();
-  for (const { seq } of writes) {
-    const row = queued.get(seq);
-    if (!row) continue;
+  for (const [index, { seq }] of writes.entries()) {
+    if (!session.isCurrent()) break;
+    const snapshot = queued.get(seq);
+    if (!snapshot || !maySendAs(snapshot.owner_user_id)) continue;
+    let candidate: PendingWrite | null = snapshot;
+    if (
+      snapshot.entity === "proposal_create" ||
+      (snapshot.entity === "task_draft_accept" &&
+        snapshot.payload.workflow_proposal_id)
+    ) {
+      try {
+        candidate = await currentProposalCreate(snapshot);
+      } catch {
+        // A failed verification must not send stale data or block other writes.
+        summary.skipped += 1;
+        continue;
+      }
+    }
+    if (!candidate || !session.isCurrent()) continue;
+    const row = candidate;
+    queued.set(seq, row);
     // Read before the account check below: nothing may wait between that check
     // and the handler, or a switch of account in between would go unseen.
     const notItsParents = asksMemory(row)
@@ -741,6 +1201,14 @@ async function replayPendingWritesUnlocked(
       continue;
     }
 
+    // Retain earlier attempts until confirmation, but send only the latest time.
+    if (
+      row.entity === "proposal_edit" &&
+      writes.some((candidate) => supersedesEdit(candidate, row))
+    ) {
+      summary.skipped += 1;
+      continue;
+    }
     // Work made signed out belongs with the work it names, so it also waits
     // while that is held for another account.
     //
@@ -764,13 +1232,7 @@ async function replayPendingWritesUnlocked(
       continue;
     }
     const handler = handlers[row.entity];
-    // A newer client must finish the edit or rejection after the task write.
-    // Replaying just the task here would consume that decision.
-    if (
-      !handler ||
-      (row.entity === "task_draft_accept" &&
-        row.payload.proposal_change != null)
-    ) {
+    if (!handler) {
       summary.skipped += 1;
       continue;
     }
@@ -797,11 +1259,65 @@ async function replayPendingWritesUnlocked(
       ? { ...linked, not_parent_ids: notItsParents }
       : linked;
 
-    const session = guardDeviceAccount();
+    if (!(await stillQueued(write))) continue;
+    // The auth revision can stay unchanged when a read pauses delivery.
+    // Recheck after the last await, including a tail resumed under a new lock.
+    if (!session.isCurrent() || !canSend()) break;
+
+    // Give an issued request time to settle after the caller stops waiting.
+    // A handler ignoring cancellation must not own the origin lock forever.
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      reported ??= summary.synced;
+      report({ ...summary, unknown: 1 });
+      controller.abort();
+      if (
+        write.last_attempt_failed &&
+        write.last_attempt_failure_kind !== "invalid-write"
+      )
+        void setPendingWriteFailure(write, undefined, session.isCurrent).catch(
+          () => {},
+        );
+    }, SEND_WAIT_MS);
+    let limit: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      limit = setTimeout(
+        () => reject(new Error("Replay deadline")),
+        SEND_LIMIT_MS,
+      );
+    });
     let result: HandlerResult;
     try {
-      result = await handler(write);
+      result = await Promise.race([
+        handler(write, controller.signal),
+        deadline,
+      ]);
     } catch (error) {
+      if (!session.isCurrent()) break;
+      if (timedOut) {
+        summary.unknown = 1;
+        // End this pass. Give the untouched tail its own turn, behind any
+        // waiting peers. Do not immediately retry the uncertain head.
+        const tail = independentTail(write, writes.slice(index + 1));
+        if (tail.length) {
+          void withPendingWriteReplayLock<ReplaySummary>(
+            (nextReport) =>
+              replayPendingWritesUnlocked(
+                handlers,
+                session,
+                nextReport,
+                canSend,
+                onLateDelivery,
+                true,
+                tail,
+              ),
+            () => ({ synced: 0, failed: 0, skipped: 0, deferred: true }),
+          ).catch(() => {});
+        }
+        break;
+      }
       if (isRefusedForGood(error)) refusedForGood.add(row.seq);
       // Failure evidence must never replace the original durable record or
       // turn a handled failure into a rejected replay. If this best-effort
@@ -818,19 +1334,25 @@ async function replayPendingWritesUnlocked(
       const failureKind =
         kind === "unlinked" && waiting.length > 0 ? "unknown" : kind;
       try {
-        await markPendingWriteAttemptFailed(write, failureKind);
+        await setPendingWriteFailure(write, failureKind, session.isCurrent);
       } catch {
         // The original write remains queued even when its local evidence
         // cannot be stored (for example, a quota or IndexedDB failure).
       }
       summary.failed += 1;
       continue;
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(limit);
     }
 
     try {
+      if (timedOut && !session.isCurrent()) break;
       const ids = result && "delivered" in result ? result.delivered : null;
       await markPendingWriteAttemptSynced(
         row,
+        () => !timedOut || session.isCurrent(),
+        writes,
         result,
         ids?.userId ?? row.owner_user_id ?? session.account ?? undefined,
         queued,
@@ -845,5 +1367,11 @@ async function replayPendingWritesUnlocked(
     }
   }
 
+  if (
+    reported !== undefined &&
+    summary.synced > reported &&
+    session.isCurrent()
+  )
+    onLateDelivery?.();
   return summary;
 }

@@ -54,6 +54,8 @@ export type PendingWriteEntity =
   // holds. Lost before on any failed send, while the approval used the
   // account's older time.
   | "proposal_edit"
+  | "proposal_reject"
+  | "proposal_create"
   // #960 defect 3: a raw capture whose account write could not be resolved at
   // the moment it was made (a client existed but the area id, or the
   // account itself, had not synced yet). Previously `persistCapture` simply
@@ -88,6 +90,10 @@ export interface PendingWrite<
    * through its own account's session; see `./deviceAccount.ts`.
    */
   owner_user_id?: string;
+  /** A request could have reached the account, even without a reply. */
+  proposal_attempted?: true;
+  /** The account row an earlier version made for this draft without a key. */
+  proposal_account_id?: string;
   /**
    * Payload id field -> `client_write_id` of the write that brings that id
    * back. Beside the payload, because it can be learned while another tab is

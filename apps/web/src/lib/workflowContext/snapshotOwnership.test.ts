@@ -8,6 +8,9 @@ import {
   workflowSeed,
 } from "@/__tests__/helpers/workflowReachability";
 import { startExecutionSession, swapWipSlot, unplanTask } from "../workflow";
+import { MOCK_USER_ID } from "../mockData";
+import { draftedProposalKey, isLocalId } from "../workflow/localIds";
+import { createLocalProposalFromTask } from "../workflow/planning";
 import { workflowReducer, type PersistedWorkflowPayload } from "./reducerCore";
 import {
   acknowledgeSnapshot,
@@ -17,8 +20,12 @@ import {
   snapshotReceipt,
   trackSnapshotChanges,
   restoreSnapshotChanges,
+  restoreSnapshotOwnership,
 } from "./snapshotOwnership";
-import { revertTaskReviewTransition } from "./taskReviewRefusal";
+import {
+  revertTaskReviewTransition,
+  taskReviewArrived,
+} from "./taskReviewRefusal";
 
 // Device-only work (drafts, the first move) is still owned and protected, but
 // since review finding 2 it no longer counts as account work, so these checks
@@ -154,6 +161,106 @@ describe("snapshot state ownership (#967)", () => {
     });
     expect(unbound.tasks).toEqual(local.tasks);
     expect(hasSnapshotWork(unbound)).toBe(true);
+  });
+
+  /** A local task with one drafted time, as the app itself makes it. */
+  function draftedTime() {
+    const empty = workflowSeed();
+    const made = acceptLatestDraft(
+      captureWorkflow(empty, "Synthetic local task"),
+    );
+    const task = { ...made.tasks[0], first_tiny_step: "Open the file" };
+    const placed = trackSnapshotChanges(empty, {
+      ...made,
+      tasks: [task],
+      timeBlockProposals: [],
+    });
+    return trackSnapshotChanges(
+      placed,
+      createLocalProposalFromTask(placed, task.id, {
+        proposed_start: "2027-02-01T09:00:00.000Z",
+        proposed_end: "2027-02-01T09:30:00.000Z",
+        rationale: "Synthetic",
+      }),
+    );
+  }
+  const NEW_OWNER = "99999999-9999-4999-8999-999999999999";
+
+  it.each(["new id", "older id", "damaged bookkeeping"] as const)(
+    "keeps an undelivered drafted time at sign-in (%s)",
+    (kind) => {
+      let local = draftedTime();
+      const made = local.timeBlockProposals[0].id;
+      expect(isLocalId(made)).toBe(true);
+      if (kind === "older id")
+        local = JSON.parse(
+          JSON.stringify(local).replaceAll(made, "proposal-8"),
+        );
+      if (kind === "damaged bookkeeping")
+        local = restoreSnapshotOwnership({
+          ...local,
+          snapshotOwnership: { rows: "damaged" },
+        } as unknown as typeof local);
+      const signedIn = workflowReducer(local, {
+        type: "bindSnapshotAccount",
+        userId: NEW_OWNER,
+      });
+      expect(signedIn.timeBlockProposals).toEqual(local.timeBlockProposals);
+      expect(hasSnapshotWork(signedIn)).toBe(true);
+    },
+  );
+
+  describe.each(["new id", "older id"])(
+    "a drafted time without a known owner (%s)",
+    (kind) => {
+      it.each([
+        ["nobody", undefined, 1],
+        ["the local placeholder", MOCK_USER_ID, 1],
+        ["the account that signs in", NEW_OWNER, 1],
+        ["another account", "88888888-8888-4888-8888-888888888888", 0],
+      ])("names %s", (_who, user_id, kept) => {
+        const local = draftedTime();
+        const [time] = local.timeBlockProposals;
+        const id = kind === "older id" ? "proposal-8" : time.id;
+        const restored = restoreSnapshotOwnership({
+          ...local,
+          timeBlockProposals: [{ ...time, id, user_id }],
+          snapshotOwnership: { rows: "damaged" },
+        } as unknown as typeof local);
+        const signedIn = workflowReducer(restored, {
+          type: "bindSnapshotAccount",
+          userId: NEW_OWNER,
+        });
+        expect(signedIn.timeBlockProposals).toHaveLength(kept);
+      });
+    },
+  );
+
+  it("does not carry a delivered drafted time into another account", () => {
+    const local = draftedTime();
+    const { id } = local.timeBlockProposals[0];
+    const delivered = workflowReducer(local, {
+      type: "recordAccountId",
+      family: "proposals",
+      localId: id,
+      accountId: draftedProposalKey(id)!,
+    });
+    const switched = workflowReducer(delivered, {
+      type: "bindSnapshotAccount",
+      userId: NEW_OWNER,
+    });
+    expect(switched.timeBlockProposals).toEqual([]);
+  });
+
+  it.each([
+    ["proposal-8", true],
+    ["task-draft-3", true],
+    ["proposal-5b0fd7ae-4f5c-4a7e-9a51-0d6c2c1f6b11", true],
+    ["5b0fd7ae-4f5c-4a7e-9a51-0d6c2c1f6b11", false],
+    ["demo-seed-proposal-1", false],
+    ["area-main-job", false],
+  ])("knows whether %s was made on this device", (id, local) => {
+    expect(isLocalId(id)).toBe(local);
   });
 
   it("retains an unsaved area through account refresh and adopts its exact creation identity", () => {
@@ -824,6 +931,125 @@ describe("snapshot state ownership (#967)", () => {
     expect(hasSnapshotWork(result)).toBe(true);
   });
 
+  it.each(["before", "after"] as const)(
+    "takes a refused review choice back after a read that began %s it",
+    (moment) => {
+      const planned = planLatestActiveTask(accountTask());
+      const taskId = planned.tasks[0].id;
+      const payload: PersistedWorkflowPayload = {
+        captures: [],
+        tasks: planned.tasks,
+        proposals: planned.timeBlockProposals,
+        blocks: planned.calendarBlocks,
+        sessions: [],
+        reviewLog: [],
+        idAliases: aliases(),
+      };
+      const read = (
+        state: ReturnType<typeof workflowSeed>,
+        cursor = snapshotCursor(state),
+      ) =>
+        workflowReducer(state, {
+          type: "syncPersistedWorkflow",
+          cursor,
+          payload: structuredClone(payload),
+        });
+      const previous = read(planned);
+      expect(previous.calendarBlocks[0].status).toBe("scheduled");
+      const began = snapshotCursor(previous);
+      const optimistic = workflowReducer(previous, {
+        type: "deferTask",
+        taskId,
+      });
+      // The read only replaces the rows. They still show the choice.
+      const current = read(
+        optimistic,
+        moment === "before" ? began : snapshotCursor(optimistic),
+      );
+      expect(current.tasks[0]).not.toBe(optimistic.tasks[0]);
+      expect(current.tasks[0].status).toBe("backlog");
+      expect(current.calendarBlocks[0].status).toBe("cancelled");
+
+      const reverted = revertTaskReviewTransition(
+        current,
+        previous,
+        optimistic,
+        taskId,
+      )!;
+      const result = restoreSnapshotChanges(current, reverted, previous);
+      expect(result.tasks[0].status).toBe(previous.tasks[0].status);
+      expect(result.calendarBlocks[0].status).toBe("scheduled");
+      expect(hasSnapshotWork(result)).toBe(false);
+    },
+  );
+
+  it("knows a review choice the account holds although its answer was lost", () => {
+    const previous = accountTask();
+    const optimistic = workflowReducer(previous, {
+      type: "deferTask",
+      taskId: TASK_ID,
+    });
+    const arrived = (state: typeof previous) =>
+      taskReviewArrived(state, previous, optimistic, TASK_ID);
+    expect(arrived(optimistic)).toBe(false);
+    expect(arrived(readTasks(optimistic, [previous.tasks[0]]))).toBe(false);
+
+    const saved = [{ ...previous.tasks[0], status: "backlog" as const }];
+    const once = readTasks(optimistic, saved);
+    expect(arrived(once)).toBe(true);
+    // The next read also tidies up the mark itself.
+    expect(arrived(readTasks(once, saved))).toBe(true);
+    // A later choice of the person waits for its own answer.
+    const newer = workflowReducer(once, {
+      type: "carryForwardTask",
+      taskId: TASK_ID,
+    });
+    expect(arrived(newer)).toBe(false);
+  });
+
+  it("puts a block back that another device moved or linked meanwhile", () => {
+    const previous = planLatestActiveTask(accountTask());
+    const taskId = previous.tasks[0].id;
+    const optimistic = workflowReducer(previous, { type: "deferTask", taskId });
+    const news = {
+      end_at: "2027-03-05T15:00:00.000Z",
+      google_event_id: "synthetic-event",
+    };
+    const current = {
+      ...optimistic,
+      tasks: structuredClone(optimistic.tasks),
+      calendarBlocks: optimistic.calendarBlocks.map((block) => ({
+        ...block,
+        ...news,
+      })),
+    };
+    expect(current.calendarBlocks[0].status).toBe("cancelled");
+    const reverted = revertTaskReviewTransition(
+      current,
+      previous,
+      optimistic,
+      taskId,
+    );
+    expect(reverted?.calendarBlocks[0]).toMatchObject({
+      ...news,
+      status: previous.calendarBlocks[0].status,
+    });
+  });
+
+  it("leaves news from the account alone when a review choice is refused", () => {
+    const previous = accountTask();
+    const optimistic = workflowReducer(previous, {
+      type: "deferTask",
+      taskId: TASK_ID,
+    });
+    const current = readTasks(optimistic, [
+      { ...previous.tasks[0], title: "Renamed on another device" },
+    ]);
+    expect(
+      revertTaskReviewTransition(current, previous, optimistic, TASK_ID),
+    ).toBeNull();
+  });
+
   it("does not retire a sibling draft or a newer draft edit with another draft's receipt", () => {
     let state = captureWorkflow(
       workflowSeed(),
@@ -989,6 +1215,168 @@ describe("snapshot state ownership (#967)", () => {
     expect(readTasks(edited, [original]).tasks[0].first_tiny_step).toBe(
       "Device-only move",
     );
+  });
+
+  it("never gives a peer's receipt to another draft at the same time", () => {
+    const base = accountTask();
+    const time = {
+      proposed_start: "2027-02-04T14:00:00.000Z",
+      proposed_end: "2027-02-04T15:00:00.000Z",
+      rationale: "Practice",
+    };
+    const first = createLocalProposalFromTask(base, TASK_ID, time);
+    const both = trackSnapshotChanges(
+      base,
+      createLocalProposalFromTask(first, TASK_ID, time),
+    );
+    // Accepting the fixture task can also produce a proposal of its own.
+    expect(both.timeBlockProposals).toHaveLength(
+      base.timeBlockProposals.length + 2,
+    );
+    const [waiting, sent] = both.timeBlockProposals;
+    const id = sent.id.slice("proposal-".length);
+    const read = workflowReducer(reloadWorkflowState(both), {
+      type: "syncPersistedWorkflow",
+      payload: {
+        captures: [],
+        tasks: base.tasks,
+        proposals: [{ ...sent, id }],
+        blocks: [],
+        sessions: [],
+        reviewLog: [],
+        idAliases: aliases(),
+      },
+    });
+    expect(read.timeBlockProposals.map((row) => row.id)).toEqual([
+      id,
+      waiting.id,
+      ...base.timeBlockProposals.map((row) => row.id),
+    ]);
+    expect(read.accountIdByLocalId.proposals[sent.id]).toBe(id);
+    expect(read.accountIdByLocalId.proposals[waiting.id]).toBeUndefined();
+    expect(hasSnapshotWork(read)).toBe(true);
+  });
+
+  it.each(["accepted", "rejected", "superseded"] as const)(
+    "takes a peer's %s decision for the delivered move only",
+    (status) => {
+      const base = accountTask();
+      const created = trackSnapshotChanges(
+        base,
+        createLocalProposalFromTask(base, TASK_ID, {
+          proposed_start: "2027-02-04T14:00:00.000Z",
+          proposed_end: "2027-02-04T15:00:00.000Z",
+          rationale: "Practice",
+        }),
+      );
+      const moved = {
+        ...created.timeBlockProposals[0],
+        status: "edited" as const,
+        proposed_start: "2027-02-04T14:30:00.000Z",
+        proposed_end: "2027-02-04T15:30:00.000Z",
+      };
+      const sent = trackSnapshotChanges(created, {
+        ...created,
+        timeBlockProposals: [moved, ...base.timeBlockProposals],
+      });
+      const id = moved.id.slice("proposal-".length);
+      const read = (state: typeof sent) =>
+        workflowReducer(state, {
+          type: "syncPersistedWorkflow",
+          cursor: snapshotCursor(sent),
+          payload: {
+            captures: [],
+            tasks: base.tasks,
+            proposals: [{ ...moved, id, status }],
+            blocks: [],
+            sessions: [],
+            reviewLog: [],
+            idAliases: aliases(),
+          },
+        });
+      const settled = read(sent);
+      expect(settled.timeBlockProposals[0]).toMatchObject({ id, status });
+      expect(hasSnapshotWork(settled)).toBe(false);
+
+      const later = { ...moved, proposed_end: "2027-02-04T15:45:00.000Z" };
+      const newer = read(
+        trackSnapshotChanges(sent, {
+          ...sent,
+          timeBlockProposals: [later, ...base.timeBlockProposals],
+        }),
+      );
+      expect(newer.timeBlockProposals[0]).toEqual({ ...later, id });
+      expect(hasSnapshotWork(newer)).toBe(true);
+
+      // A second move of an already edited account row has no status stamp.
+      const saved = { ...base, timeBlockProposals: [{ ...moved, id }] };
+      const extended = trackSnapshotChanges(saved, {
+        ...saved,
+        timeBlockProposals: [{ ...later, id }],
+      });
+      const decided = [{ ...moved, id, status }];
+      const after = reconcileSnapshotRead(
+        extended,
+        { ...extended, timeBlockProposals: decided },
+        ["timeBlockProposals"],
+        snapshotCursor(saved),
+      );
+      expect(after.timeBlockProposals).toEqual([{ ...later, id }]);
+      expect(hasSnapshotWork(after)).toBe(true);
+    },
+  );
+
+  it("keeps a later end through an old proposal read and accepts only the confirmed range", () => {
+    const base = accountTask();
+    const original = {
+      ...planLatestActiveTask(base).timeBlockProposals[0],
+      id: "55555555-5555-4555-8555-555555555555",
+      status: "proposed" as const,
+      proposed_start: "2027-02-04T14:00:00.000Z",
+      proposed_end: "2027-02-04T15:00:00.000Z",
+    };
+    const moved = {
+      ...original,
+      status: "edited" as const,
+      proposed_start: "2027-02-04T14:30:00.000Z",
+      proposed_end: "2027-02-04T15:30:00.000Z",
+    };
+    const first = trackSnapshotChanges(
+      { ...base, timeBlockProposals: [original] },
+      { ...base, timeBlockProposals: [moved] },
+    );
+    const later = { ...moved, proposed_end: "2027-02-04T15:45:00.000Z" };
+    const edited = trackSnapshotChanges(first, {
+      ...first,
+      timeBlockProposals: [later],
+    });
+    const read = (
+      state: typeof edited,
+      end: string,
+      cursor = snapshotCursor(state),
+    ) => {
+      const timeBlockProposals = [
+        {
+          ...original,
+          proposed_start: moved.proposed_start,
+          proposed_end: end,
+        },
+      ];
+      return reconcileSnapshotRead(
+        state,
+        { ...state, timeBlockProposals },
+        ["timeBlockProposals"],
+        cursor,
+        { timeBlockProposals },
+      );
+    };
+    const stale = read(edited, moved.proposed_end, snapshotCursor(first));
+    expect(stale.timeBlockProposals).toEqual([later]);
+    expect(hasSnapshotWork(stale)).toBe(true);
+    expect(hasSnapshotWork(read(stale, moved.proposed_end))).toBe(true);
+    const confirmed = read(stale, "2027-02-04T16:45:00+01:00");
+    expect(hasSnapshotWork(confirmed)).toBe(false);
+    expect(confirmed.timeBlockProposals[0].status).toBe("proposed");
   });
 
   it("does not hold the account notice for proposal rationale or device-only projects", () => {

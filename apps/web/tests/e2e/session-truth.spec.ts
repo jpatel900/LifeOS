@@ -482,6 +482,7 @@ test.describe("#737 C1 card 1 — session truth", () => {
     expect(await page.getByTestId("current-block-hero-time").innerText()).toBe(
       startedClock,
     );
+    expect(await sessionId()).toBe(startedId);
     await page.clock.runFor(2_000);
     await expect(page.getByTestId("current-block-hero-time")).toHaveText(
       "59:58",

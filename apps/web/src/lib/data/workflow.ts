@@ -154,6 +154,7 @@ export {
 export {
   createTimeBlockProposal,
   editTimeBlockProposal,
+  rejectQueuedProposal,
   rejectTimeBlockProposal,
   supersedePendingTimeBlockProposalsForTask,
   acceptTimeBlockProposal,
@@ -168,6 +169,7 @@ export type { PlaceTimeBlockInput } from "./workflow/calendar";
 export {
   acceptProposalClientWriteId,
   findJournaledProposalIdByAccept,
+  findProposalIdByOwnKey,
   findJournaledTaskByClientWriteId,
   findJournaledTaskIdByClientWriteId,
   syncJournaledTaskDraftAccept,

@@ -36,6 +36,8 @@ export function ExecuteView({
   onPlan,
   onCapture,
   onSideCapture,
+  returnedCapture = null,
+  onCaptureReturned,
   onUpdateFirstTinyStep,
   // #886 — the reducer's device -> account id alias map. Optional,
   // defaulting to empty (every key then falls back to the row's own id,
@@ -59,6 +61,8 @@ export function ExecuteView({
   onPlan: () => void;
   onCapture: () => void;
   onSideCapture: (text: string) => void;
+  returnedCapture?: { text: string; returnHook: string | null } | null;
+  onCaptureReturned?: () => void;
   onUpdateFirstTinyStep: (taskId: string, firstTinyStep: string) => void;
   accountIdByLocalId?: AccountIdAliases;
 }) {
@@ -279,6 +283,8 @@ export function ExecuteView({
                 textareaClassName="min-h-12 rounded-2xl border border-[var(--ln)] bg-[var(--sf2)] px-4 text-[var(--ink)] outline-none placeholder:text-[var(--fnt)]"
                 saveButtonClassName="min-h-11 rounded-full px-4 text-sm font-bold bg-[var(--btn)] text-[var(--btn-fg)] disabled:cursor-not-allowed disabled:bg-[var(--sf3)] disabled:text-[var(--fnt)]"
                 onSubmit={(text) => onSideCapture(text)}
+                returned={returnedCapture}
+                onReturned={onCaptureReturned}
               />
             </div>
           ) : null}

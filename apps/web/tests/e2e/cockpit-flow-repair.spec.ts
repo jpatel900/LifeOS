@@ -328,7 +328,7 @@ test("plan exposes local proposal edit, reject, and accept controls", async ({
 
   await expect(page.getByText("Proposals")).toBeVisible();
   await page.getByRole("button", { name: "Move later" }).first().click();
-  await expect(page.getByText("Proposal moved later")).toBeVisible();
+  await expect(page.getByText("Moved 30 minutes later")).toBeVisible();
   await expect(page.getByText("edited")).toBeVisible();
 
   await page.getByRole("button", { name: "Reject" }).first().click();

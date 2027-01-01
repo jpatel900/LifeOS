@@ -47,19 +47,27 @@
  */
 
 import type { RollupSummaryContent } from "@lifeos/schemas";
+import { parentKeyOf, withoutNumbers } from "./deliveredLinks";
 import {
-  ownersCompatible,
-  parentKeyOf,
-  withoutNumbers,
-} from "./deliveredLinks";
-import { ProposalAlreadyDecidedError } from "../workflow/droppedProposal";
-import { getDeviceAccount, guardDeviceAccount } from "./deviceAccount";
+  getDeviceAccount,
+  guardDeviceAccount,
+  visibleToAccount,
+} from "./deviceAccount";
+import {
+  ProposalSkippedError,
+  ProposalAlreadyDecidedError,
+  type ProposalSkipReason,
+} from "../workflow/droppedProposal";
 import { isDailyCloseConflict } from "@/lib/review/dayClose";
 import {
+  currentProposalCreate,
   enqueuePendingWrite,
   listPendingWrites,
-  markPendingWriteSynced,
+  cancelPendingWritePair,
+  listVisiblePendingWrites,
+  rememberProposalRow,
   replayPendingWrites,
+  withPendingWriteReplayLock,
   type PendingWrite,
   type PendingWriteEntity,
   type PendingWriteHandlers,
@@ -160,23 +168,9 @@ export interface SupersedeSummary {
  * Idempotent: a second run finds no pairs, because both halves of each pair
  * are gone.
  *
- * ## THE ORDER OF THE TWO DELETES IS CHOSEN, AND IT IS NOT SYMMETRIC
- *
- * They are two IndexedDB transactions, so a device failing between them can
- * leave a pair half-cancelled. The order picks WHICH half, and the two are not
- * equally bad:
- *
- *  - Target first (what this does). A failure after it leaves an orphan
- *    compensating entry whose original is gone. Its handler then throws on
- *    every replay — a single stuck entry, retried and never delivered.
- *  - Compensating first. A failure after it leaves the PLACEMENT queued with
- *    nothing left to annul it, so the next drain delivers a block the user
- *    deleted. That is the exact bug this function exists to end.
- *
- * So a stuck entry is accepted to make the resurrection impossible. It is also
- * self-limiting in practice: an IndexedDB delete failing mid-pass means device
- * storage is failing, which `markDeviceStorageBlocked` already reports loudly
- * on the write path.
+ * Re-read both attempts in one IndexedDB write transaction. A peer may
+ * replace an entry while this pass waits. If either differs, retain the pair.
+ * A committed cancellation removes both records together.
  *
  * Deliberately NOT "solved" by letting the handler drop a compensating entry
  * whose original is missing. That case is ambiguous: the original may be
@@ -186,8 +180,19 @@ export interface SupersedeSummary {
  * function does not keep — see the AGENT-TODO on #737 C1 S5's PR.
  */
 export async function resolveSupersededWrites(): Promise<SupersedeSummary> {
-  const writes = await listPendingWrites();
-  const queuedIds = new Set(writes.map((write) => write.client_write_id));
+  const account = guardDeviceAccount();
+  return withPendingWriteReplayLock(
+    () => resolveSupersededWritesUnlocked(account),
+    () => ({ cancelled: 0 }),
+  );
+}
+
+async function resolveSupersededWritesUnlocked(
+  account: ReturnType<typeof guardDeviceAccount>,
+): Promise<SupersedeSummary> {
+  account.assertCurrent();
+  const writes = visibleToAccount(await listPendingWrites(), account.account);
+  const queued = new Map(writes.map((write) => [write.client_write_id, write]));
   const summary: SupersedeSummary = { cancelled: 0 };
 
   for (const write of writes) {
@@ -195,20 +200,20 @@ export async function resolveSupersededWrites(): Promise<SupersedeSummary> {
     // No target, or a target that already left the journal (delivered, or
     // cancelled by an earlier pair in this same pass). Either way this entry
     // is not half of a cancellable pair: leave it for its handler.
-    if (!targetId || !queuedIds.has(targetId)) continue;
+    const target = targetId ? queued.get(targetId) : undefined;
+    if (!target) continue;
 
+    account.assertCurrent();
     try {
-      await markPendingWriteSynced(targetId);
-      await markPendingWriteSynced(write.client_write_id);
+      if (!(await cancelPendingWritePair(target, write, account.assertCurrent)))
+        continue;
     } catch {
-      // A failure on the FIRST delete leaves both halves queued, which is the
-      // pre-S5 state and safe. A failure on the second leaves the orphan
-      // described above — deliberately preferred over a live resurrection.
+      // An aborted transaction preserves both records for a later pass.
       continue;
     }
 
-    queuedIds.delete(targetId);
-    queuedIds.delete(write.client_write_id);
+    queued.delete(target.client_write_id);
+    queued.delete(write.client_write_id);
     summary.cancelled += 1;
   }
 
@@ -228,12 +233,13 @@ export async function findQueuedWriteToSupersede(
   entity: PendingWriteEntity,
   matches: (payload: Record<string, unknown>) => boolean,
 ): Promise<string | null> {
-  const account = getDeviceAccount() ?? undefined;
+  const session = guardDeviceAccount();
   const found = (await listPendingWrites(entity)).filter((write) =>
     matches(write.payload),
   );
+  session.assertCurrent();
   return found.length === 1 &&
-    ownersCompatible(found[0]!.owner_user_id, account)
+    visibleToAccount(found, session.account).length === 1
     ? found[0]!.client_write_id
     : null;
 }
@@ -353,6 +359,7 @@ export interface PlanPlacementWritePayload {
  * exactly why an edit-then-accept survives a closed tab.
  */
 export interface TaskDraftAcceptWritePayload {
+  proposal_change?: "edit" | "reject";
   /** Workflow-local draft id — the join key for the learning records. */
   workflow_draft_id: string;
   /** Workflow-local task id the reducer minted, for the id mapping. */
@@ -770,6 +777,33 @@ export interface ProposalEditWritePayload {
   [key: string]: unknown;
 }
 
+export interface ProposalCreatePayload extends Record<string, unknown> {
+  proposal_change?: "edit" | "reject";
+  /** The first time of a draft that an earlier version may have sent without
+   * a key. The account's own row is moved then, never doubled. */
+  drafted_start?: string;
+  task_accept_write_id?: string | null;
+  workflow_task_id: string;
+  workflow_proposal_id: string;
+  persisted_task_id: string | null;
+  proposed_start: string;
+  proposed_end: string;
+  rationale: string | null;
+}
+
+export function journalProposalCreateWrite(
+  payload: ProposalCreatePayload,
+  clientWriteId?: string,
+  proposalAttempted?: boolean,
+) {
+  return enqueuePendingWrite({
+    entity: "proposal_create",
+    payload,
+    clientWriteId,
+    proposalAttempted,
+  });
+}
+
 /**
  * Journalled shape of a raw capture — #960 defect 3.
  *
@@ -813,7 +847,8 @@ export interface JournalPlanUnplacementInput {
   persistedTaskId?: string | null;
   workflowBlockId: string;
   persistedBlockId: string | null;
-  supersedesClientWriteId: string | null;
+  /** Omit for a live undo. Explicit keys (including null) are already resolved. */
+  supersedesClientWriteId?: string | null;
 }
 
 export interface JournalTaskDropInput {
@@ -872,19 +907,37 @@ export function journalRollupWrite(
 export function journalPlanUnplacementWrite(
   input: JournalPlanUnplacementInput,
 ): Promise<PendingWrite<PlanUnplacementWritePayload>> {
+  const payload = {
+    ...(input.persistedProposalId
+      ? { persisted_proposal_id: input.persistedProposalId }
+      : {}),
+    ...(input.persistedTaskId
+      ? { persisted_task_id: input.persistedTaskId }
+      : {}),
+    workflow_block_id: input.workflowBlockId,
+    persisted_block_id: input.persistedBlockId,
+    supersedes_client_write_id: input.supersedesClientWriteId ?? null,
+  };
   return enqueuePendingWrite<PlanUnplacementWritePayload>({
     entity: "plan_unplacement",
-    payload: {
-      ...(input.persistedProposalId
-        ? { persisted_proposal_id: input.persistedProposalId }
-        : {}),
-      ...(input.persistedTaskId
-        ? { persisted_task_id: input.persistedTaskId }
-        : {}),
-      workflow_block_id: input.workflowBlockId,
-      persisted_block_id: input.persistedBlockId,
-      supersedes_client_write_id: input.supersedesClientWriteId,
-    },
+    payload,
+    preparePayload:
+      input.supersedesClientWriteId === undefined
+        ? (rows) => {
+            // Old tabs could reuse a block number. Never cancel a placement
+            // on the strength of a guess between multiple matches.
+            const matches = rows.filter(
+              (row) =>
+                row.entity === "plan_placement" &&
+                row.payload.workflow_block_id === input.workflowBlockId,
+            );
+            return {
+              ...payload,
+              supersedes_client_write_id:
+                matches.length === 1 ? matches[0]!.client_write_id : null,
+            };
+          }
+        : undefined,
   });
 }
 
@@ -1048,7 +1101,16 @@ export interface SyncTaskDraftAcceptResult {
   provider: "mock" | "supabase";
   persistedTaskId: string | null;
   persistedProposalId: string | null;
+  proposedStart?: string;
+  proposedEnd?: string;
+  proposalStatus?: string;
 }
+
+export type ReplayRefusal =
+  | "rollup"
+  | "plan_unplacement"
+  | "task_drop"
+  | "task_review";
 
 /**
  * Everything replay needs from outside this module. Injected rather than
@@ -1069,6 +1131,13 @@ export interface DurableWriteServerOps {
   findCaptureId?(captureWriteId: string): Promise<string | null>;
   findAcceptedTask?(acceptWriteId: string): Promise<AcceptedTask | null>;
   findAcceptedProposalId?(acceptWriteId: string): Promise<string | null>;
+  canSend?(): boolean;
+  onLateDelivery?(): void;
+  syncQueuedProposalReject?(
+    id: string,
+    owner: string,
+  ): Promise<{ provider: "mock" | "supabase"; decided?: boolean }>;
+  onReplayRefusal?: (reason: ReplayRefusal) => void;
   syncWin(args: SyncWinArgs): Promise<{ provider: "mock" | "supabase" }>;
   syncReview(args: SyncReviewArgs): Promise<{ provider: "mock" | "supabase" }>;
   /**
@@ -1171,8 +1240,28 @@ export interface DurableWriteServerOps {
   resolveTaskDropTaskId?(
     payload: TaskDropWritePayload,
   ): string | null | Promise<string | null>;
-  /** Another tab closed this exact proposal before the change arrived. */
+  isProposalTaskDropped?(localId: string, accountId: string | null): boolean;
   onProposalDecided?(change: DecidedProposalChange): void;
+  onProposalSkipped?(skipped: SkippedProposal): void;
+  resolveProposalTaskId?(localTaskId: string): string | null;
+  syncProposalCreate?(args: {
+    client_write_id: string;
+    task_id: string;
+    proposed_start: string;
+    proposed_end: string;
+    rationale_note?: string;
+    drafted_start?: string;
+    account_id?: string;
+  }): Promise<{
+    provider: "mock" | "supabase";
+    persistedProposalId: string;
+    proposedStart?: string;
+    proposedEnd?: string;
+    proposalStatus?: string;
+  }>;
+  syncProposalReject?(id: string): Promise<{ provider: "mock" | "supabase" }>;
+  recordProposalCreateId?(localId: string, accountId: string): void;
+
   /** Calendar hunt #4: move a proposal's time on the account. */
   syncProposalEdit?(
     args: SyncProposalEditArgs,
@@ -1234,11 +1323,6 @@ export interface SyncPlanUnplacementArgs {
 export interface SyncTaskDropArgs {
   task_id: string;
 }
-
-export type DecidedProposalChange = {
-  id: string;
-  edit: { proposed_start: string; proposed_end: string } | null;
-};
 
 /** The account-side call for a journalled proposal edit (hunt #4). */
 export interface SyncProposalEditArgs {
@@ -1511,7 +1595,8 @@ async function blockIdFor<
 }
 
 function executionSessionHandler(ops: DurableWriteServerOps) {
-  return async (write: PendingWrite): Promise<void> => {
+  return async (write: PendingWrite, signal?: AbortSignal): Promise<void> => {
+    const account = guardDeviceAccount();
     const payload = write.payload as ExecutionSessionWritePayload;
     const sync = ops.syncExecutionSession;
     if (!sync) {
@@ -1586,10 +1671,56 @@ function executionSessionHandler(ops: DurableWriteServerOps) {
       // until the person cancels the Google event. Same client write id, so a
       // replay of this fallback is still deduplicated.
       if (!payload.defer_task || !isGoogleBackedRefusal(error)) throw error;
+      signal?.throwIfAborted();
+      account.assertCurrent();
       result = await sync({ ...request, cap_outcome: null, defer_task: false });
     }
     requireAccountWrite(result);
   };
+}
+
+function namesDraft(
+  row: PendingWrite,
+  draft: Pick<
+    ProposalCreatePayload,
+    "workflow_proposal_id" | "workflow_task_id"
+  >,
+) {
+  return (
+    row.payload.workflow_proposal_id === draft.workflow_proposal_id &&
+    row.payload.workflow_task_id === draft.workflow_task_id
+  );
+}
+
+const proposalTaskId = (
+  write: PendingWrite<ProposalCreatePayload>,
+  ops: DurableWriteServerOps,
+) =>
+  taskIdFor(write, ops, (asked) =>
+    ops.resolveProposalTaskId?.(asked.workflow_task_id),
+  );
+
+// A placement closes the task's other drafts in the account. An older draft
+// that arrives after it would open again beside the real block.
+async function earlierDraftWaits(
+  placement: PendingWrite,
+  taskId: string,
+  drafts: PendingWrite[],
+  ops: DurableWriteServerOps,
+) {
+  for (const draft of drafts) {
+    if (
+      draft.seq < placement.seq &&
+      // One the account will never take must not hold the plan back.
+      draft.last_attempt_failure_kind !== "invalid-write" &&
+      (await proposalTaskId(
+        draft as PendingWrite<ProposalCreatePayload>,
+        ops,
+      )) === taskId
+    )
+      return true;
+  }
+  return false;
 }
 
 function planPlacementHandler(ops: DurableWriteServerOps) {
@@ -1621,18 +1752,35 @@ function planPlacementHandler(ops: DurableWriteServerOps) {
       );
     }
 
-    // A null proposal id is NOT a missing mapping — it means the placement
-    // minted its proposal locally and the server must mint one too. Only a
-    // proposal the user actually had on the account, whose id has not synced
-    // to this device yet, would be a reason to wait; that case resolves to a
-    // value here or stays null and the server mints a fresh row, which is
-    // still exactly one block.
-    const proposalId = await accountIdFor(
-      row,
-      "persisted_proposal_id",
-      ops.findAcceptedProposalId,
-      (asked) => ops.resolvePlanPlacementIds?.(asked).persistedProposalId,
-    );
+    // A one-step placement can mint its own proposal. A separately drafted
+    // proposal must finish replay first, or placement could create a twin.
+    const resolveProposal = () =>
+      accountIdFor(
+        row,
+        "persisted_proposal_id",
+        ops.findAcceptedProposalId,
+        (asked) => ops.resolvePlanPlacementIds?.(asked).persistedProposalId,
+      );
+    let proposalId = await resolveProposal();
+    const drafts = await listVisiblePendingWrites("proposal_create");
+    session.assertCurrent();
+    const workflowProposalId = payload.workflow_proposal_id;
+    if (
+      !proposalId &&
+      workflowProposalId &&
+      !parentKeyOf(write, "persisted_proposal_id")
+    ) {
+      const ownDraft = {
+        workflow_proposal_id: workflowProposalId,
+        workflow_task_id: payload.workflow_task_id,
+      };
+      if (drafts.some((row) => namesDraft(row, ownDraft)))
+        throw new Error("The drafted proposal is still waiting to be saved.");
+      proposalId = await resolveProposal();
+    }
+    if (await earlierDraftWaits(write, taskId, drafts, ops))
+      throw new Error("An earlier drafted time is still waiting to be saved.");
+    session.assertCurrent();
 
     const result = await sync({
       client_write_id: write.client_write_id,
@@ -1665,6 +1813,7 @@ function planPlacementHandler(ops: DurableWriteServerOps) {
 
 function taskDraftAcceptHandler(ops: DurableWriteServerOps) {
   return async (write: PendingWrite) => {
+    const session = guardDeviceAccount();
     const payload = write.payload as TaskDraftAcceptWritePayload;
     const sync = ops.syncTaskDraftAccept;
     if (!sync) {
@@ -1711,6 +1860,10 @@ function taskDraftAcceptHandler(ops: DurableWriteServerOps) {
       );
     }
 
+    if (payload.workflow_proposal_id) {
+      if (!(await currentProposalCreate(write, "send"))) return;
+      session.assertCurrent();
+    }
     const result = await sync({
       client_write_id: write.client_write_id,
       area_id: areaId,
@@ -1739,6 +1892,11 @@ function taskDraftAcceptHandler(ops: DurableWriteServerOps) {
           : null,
     });
     requireAccountWrite(result);
+    if (
+      payload.workflow_proposal_id &&
+      !(await finishProposalAttempt(write, session, result, ops))
+    )
+      return;
     ops.recordTaskDraftAcceptIds?.(payload, result);
     // Before this row leaves the queue: a page that then finds the queue
     // empty must also find the clock under its account task.
@@ -1871,7 +2029,7 @@ function rollupHandler(ops: DurableWriteServerOps) {
       // anywhere. The account already holds this area's rollup for this
       // period, which is exactly the state the write wanted, so the entry is
       // dropped.
-      if (isRollupPeriodConflict(error)) return;
+      if (isRollupPeriodConflict(error)) return ops.onReplayRefusal?.("rollup");
       throw error;
     }
     requireAccountWrite(result);
@@ -1883,7 +2041,8 @@ function rollupHandler(ops: DurableWriteServerOps) {
  * Only a confirmed missing block can retire an undo without sending it.
  */
 function planUnplacementHandler(ops: DurableWriteServerOps) {
-  return async (write: PendingWrite): Promise<void> => {
+  return async (write: PendingWrite, signal?: AbortSignal): Promise<void> => {
+    const account = guardDeviceAccount();
     const payload = write.payload as PlanUnplacementWritePayload;
     const sync = ops.syncPlanUnplacement;
     if (!sync) {
@@ -1892,7 +2051,6 @@ function planUnplacementHandler(ops: DurableWriteServerOps) {
       );
     }
 
-    const session = guardDeviceAccount();
     let blockId = payload.persisted_block_id;
     if (!blockId) {
       const found = await blockIdFor(
@@ -1906,7 +2064,8 @@ function planUnplacementHandler(ops: DurableWriteServerOps) {
           lookUp: (asked) => ops.resolvePlanUnplacementBlockId?.(asked),
         },
       );
-      session.assertCurrent();
+      signal?.throwIfAborted();
+      account.assertCurrent();
       if (found === null) return;
       if (!found)
         throw notLinked(
@@ -1931,7 +2090,8 @@ function planUnplacementHandler(ops: DurableWriteServerOps) {
       // only fail forever. Drop the entry; the next sync shows the block as
       // the account holds it, and "Cancel Google event" is the way to remove
       // it.
-      if (isGoogleBackedRefusal(error)) return;
+      if (isGoogleBackedRefusal(error))
+        return ops.onReplayRefusal?.("plan_unplacement");
       throw error;
     }
     requireAccountWrite(result);
@@ -1940,7 +2100,8 @@ function planUnplacementHandler(ops: DurableWriteServerOps) {
 
 /** Same two jobs as the unplan handler, for a dropped task. */
 function taskDropHandler(ops: DurableWriteServerOps) {
-  return async (write: PendingWrite): Promise<void> => {
+  return async (write: PendingWrite, signal?: AbortSignal): Promise<void> => {
+    const account = guardDeviceAccount();
     const sync = ops.syncTaskDrop;
     if (!sync) {
       throw new Error(
@@ -1953,6 +2114,8 @@ function taskDropHandler(ops: DurableWriteServerOps) {
       ops,
       ops.resolveTaskDropTaskId,
     );
+    signal?.throwIfAborted();
+    account.assertCurrent();
 
     if (!taskId) {
       throw notLinked(
@@ -1972,10 +2135,206 @@ function taskDropHandler(ops: DurableWriteServerOps) {
       // block is on Google Calendar, so this drop can never land until the
       // Google event is cancelled. Retrying forever helps nobody; the next
       // sync shows the task as the account holds it.
-      if (isGoogleBackedRefusal(error)) return;
+      if (isGoogleBackedRefusal(error))
+        return ops.onReplayRefusal?.("task_drop");
       throw error;
     }
     requireAccountWrite(result);
+  };
+}
+
+export type SkippedProposal = {
+  /** Null when the person had already dropped the draft: nothing to report. */
+  reason: ProposalSkipReason | null;
+  taskId: string;
+  accountTaskId: string | null;
+  proposalId: string;
+};
+
+export type DecidedProposalChange = {
+  id: string;
+  sourceKey?: string;
+  edit: { proposed_start: string; proposed_end: string } | null;
+};
+type ProposalReceipt = Omit<SyncTaskDraftAcceptResult, "persistedTaskId">;
+type ProposalActions = Pick<
+  DurableWriteServerOps,
+  | "syncProposalEdit"
+  | "syncProposalReject"
+  | "onProposalDecided"
+  | "findAcceptedProposalId"
+>;
+
+// Either network round trip can race a newer revision. Never promote the
+// local id to an account alias while a different change is still owed.
+export async function finishProposalAttempt(
+  write: PendingWrite,
+  session: ReturnType<typeof guardDeviceAccount>,
+  result: ProposalReceipt,
+  ops: ProposalActions,
+) {
+  session.assertCurrent();
+  if (!(await currentProposalCreate(write, "confirm"))) return false;
+  session.assertCurrent();
+  const payload = write.payload as
+    | ProposalCreatePayload
+    | TaskDraftAcceptWritePayload;
+  if (!payload.proposal_change) return true;
+  let decided = false;
+  try {
+    await applyProposalChange(payload, result, ops, write.client_write_id);
+  } catch (error) {
+    if (!(error instanceof ProposalAlreadyDecidedError)) throw error;
+    decided = true;
+  }
+  session.assertCurrent();
+  if (!(await currentProposalCreate(write, "confirm"))) return false;
+  session.assertCurrent();
+  if (decided && result.persistedProposalId) {
+    ops.onProposalDecided?.({
+      id: result.persistedProposalId,
+      sourceKey: write.client_write_id,
+      edit:
+        payload.proposal_change === "edit" &&
+        payload.proposed_start &&
+        payload.proposed_end
+          ? {
+              proposed_start: payload.proposed_start,
+              proposed_end: payload.proposed_end,
+            }
+          : null,
+    });
+  }
+  return true;
+}
+
+// A retry can recover an older row after a lost reply. Only an explicit
+// journal revision is permission to change it. Never upsert over a duplicate.
+async function applyProposalChange(
+  payload: ProposalCreatePayload | TaskDraftAcceptWritePayload,
+  result: ProposalReceipt,
+  ops: ProposalActions,
+  key: string,
+) {
+  let id = result.persistedProposalId;
+  if (payload.proposal_change === "reject" && !payload.proposed_start && !id) {
+    // The account names no proposal when none was asked for. If it knew this
+    // accept already, an earlier send may have added one all the same.
+    id = result.deduplicated
+      ? ((await ops.findAcceptedProposalId?.(key)) ?? null)
+      : null;
+    if (!id) return;
+  }
+  if (!id) throw new Error("The account has not confirmed this proposal.");
+  if (
+    payload.proposal_change === "reject" &&
+    result.proposalStatus === "rejected"
+  )
+    return;
+  if (
+    result.proposalStatus &&
+    ["accepted", "superseded", "rejected"].includes(result.proposalStatus)
+  ) {
+    throw new ProposalAlreadyDecidedError();
+  }
+  if (
+    result.proposalStatus &&
+    !["proposed", "edited"].includes(result.proposalStatus)
+  )
+    throw new Error("Unknown proposal status.");
+  if (payload.proposal_change === "reject") {
+    if (!ops.syncProposalReject)
+      throw new Error("Cannot send the rejection yet.");
+    requireAccountWrite(await ops.syncProposalReject(id));
+    return;
+  }
+  if (
+    !payload.proposed_start ||
+    !payload.proposed_end ||
+    result.proposedStart === undefined ||
+    result.proposedEnd === undefined
+  )
+    throw new Error("The account has not confirmed the proposed time.");
+  if (
+    Date.parse(result.proposedStart) === Date.parse(payload.proposed_start) &&
+    Date.parse(result.proposedEnd) === Date.parse(payload.proposed_end)
+  )
+    return;
+  if (!ops.syncProposalEdit) throw new Error("Cannot send the edit yet.");
+  requireAccountWrite(
+    await ops.syncProposalEdit({
+      proposal_id: id,
+      proposed_start: payload.proposed_start,
+      proposed_end: payload.proposed_end,
+    }),
+  );
+}
+
+function proposalCreateHandler(ops: DurableWriteServerOps) {
+  return async (write: PendingWrite) => {
+    const session = guardDeviceAccount();
+    const payload = write.payload as ProposalCreatePayload;
+    const taskId = await proposalTaskId(
+      write as PendingWrite<ProposalCreatePayload>,
+      ops,
+    );
+    session.assertCurrent();
+    const localId =
+      withoutNumbers<ProposalCreatePayload>(write).workflow_task_id;
+    const skipped = (reason: ProposalSkipReason) =>
+      ops.onProposalSkipped?.({
+        reason: payload.proposal_change === "reject" ? null : reason,
+        taskId: localId,
+        accountTaskId: taskId ?? null,
+        proposalId: payload.workflow_proposal_id,
+      });
+    if (ops.isProposalTaskDropped?.(localId, taskId)) return skipped("dropped");
+    if (!taskId || !ops.syncProposalCreate) {
+      throw new Error("The task for this proposal is not in your account yet.");
+    }
+    if (!(await currentProposalCreate(write, "send"))) return;
+    session.assertCurrent();
+    let result;
+    try {
+      result = await ops.syncProposalCreate({
+        client_write_id: write.client_write_id,
+        task_id: taskId,
+        proposed_start: payload.proposed_start,
+        proposed_end: payload.proposed_end,
+        rationale_note: payload.rationale ?? undefined,
+        ...(payload.drafted_start
+          ? { drafted_start: payload.drafted_start }
+          : {}),
+        ...(write.proposal_account_id
+          ? { account_id: write.proposal_account_id }
+          : {}),
+      });
+    } catch (error) {
+      if (!(error instanceof ProposalSkippedError)) throw error;
+      session.assertCurrent();
+      // A change made during the send still owns this row. Ask again for it.
+      if (!(await currentProposalCreate(write, "confirm"))) return;
+      // The person already put this very draft on the plan, still queued. That
+      // placement carries the time itself.
+      const placements = await listVisiblePendingWrites("plan_placement");
+      session.assertCurrent();
+      if (
+        error.reason === "placed" &&
+        placements.some((row) => namesDraft(row, payload))
+      )
+        return;
+      return skipped(error.reason);
+    }
+    session.assertCurrent();
+    requireAccountWrite(result);
+    if (payload.drafted_start)
+      await rememberProposalRow(write, result.persistedProposalId);
+    if (!(await finishProposalAttempt(write, session, result, ops))) return;
+    ops.recordProposalCreateId?.(
+      payload.workflow_proposal_id,
+      result.persistedProposalId,
+    );
+    return { delivered: { proposalId: result.persistedProposalId } };
   };
 }
 
@@ -2013,7 +2372,8 @@ function proposalEditHandler(ops: DurableWriteServerOps) {
 
 /** Calendar hunt #3: replay one journalled review transition. */
 function taskReviewHandler(ops: DurableWriteServerOps) {
-  return async (write: PendingWrite): Promise<void> => {
+  return async (write: PendingWrite, signal?: AbortSignal): Promise<void> => {
+    const account = guardDeviceAccount();
     const payload = write.payload as TaskReviewWritePayload;
     const sync = ops.syncTaskReview;
     if (!sync) {
@@ -2027,6 +2387,8 @@ function taskReviewHandler(ops: DurableWriteServerOps) {
       ops,
       ops.resolveTaskReviewTaskId,
     );
+    signal?.throwIfAborted();
+    account.assertCurrent();
     if (!taskId) {
       throw notLinked(
         write,
@@ -2044,7 +2406,8 @@ function taskReviewHandler(ops: DurableWriteServerOps) {
       });
     } catch (error) {
       // Same permanent case as unplan and drop (calendar hunt #2).
-      if (isGoogleBackedRefusal(error)) return;
+      if (isGoogleBackedRefusal(error))
+        return ops.onReplayRefusal?.("task_review");
       throw error;
     }
     requireAccountWrite(result);
@@ -2130,7 +2493,23 @@ export function createDurableWriteHandlers(
     plan_unplacement: planUnplacementHandler(ops),
     task_drop: taskDropHandler(ops),
     task_review: taskReviewHandler(ops),
+    proposal_create: proposalCreateHandler(ops),
     proposal_edit: proposalEditHandler(ops),
+    proposal_reject: async (write) => {
+      const id = write.payload.persisted_proposal_id;
+      if (
+        !write.owner_user_id ||
+        typeof id !== "string" ||
+        !ops.syncQueuedProposalReject
+      )
+        throw new Error("Cannot send the rejection yet.");
+      const result = await ops.syncQueuedProposalReject(
+        id,
+        write.owner_user_id,
+      );
+      requireAccountWrite(result);
+      if (result.decided) ops.onProposalDecided?.({ id, edit: null });
+    },
     capture: captureHandler(ops),
   };
 }
@@ -2151,5 +2530,43 @@ export function createDurableWriteHandlers(
 export async function replayDurableWrites(
   ops: DurableWriteServerOps,
 ): Promise<ReplaySummary> {
-  return replayPendingWrites(createDurableWriteHandlers(ops));
+  return replayPendingWrites(
+    createDurableWriteHandlers(ops),
+    ops.canSend,
+    ops.onLateDelivery,
+  );
+}
+
+// A held create can appear in an account read before its rejection is sent.
+export async function visibleProposalRows<
+  T extends { id?: string; client_write_id?: string | null; status: string },
+>(rows: T[]) {
+  if (!rows.some((row) => row.client_write_id || row.id)) return rows;
+  // Local rejection markers refine visibility. Storage failure must not
+  // prevent the authenticated account snapshot from loading.
+  let pending;
+  try {
+    pending = await listVisiblePendingWrites();
+  } catch {
+    return rows;
+  }
+  const hidden = new Set<string>();
+  const hiddenIds = new Set<string>();
+  for (const row of pending) {
+    if (
+      row.entity === "proposal_reject" &&
+      typeof row.payload.persisted_proposal_id === "string"
+    )
+      hiddenIds.add(row.payload.persisted_proposal_id);
+    if (row.payload.proposal_change !== "reject") continue;
+    if (row.entity === "proposal_create") hidden.add(row.client_write_id);
+    if (row.entity === "task_draft_accept")
+      hidden.add(row.client_write_id + ":proposal");
+  }
+  return rows.filter(
+    (row) =>
+      (!(row.id && hiddenIds.has(row.id)) &&
+        !(row.client_write_id && hidden.has(row.client_write_id))) ||
+      !["proposed", "edited"].includes(row.status),
+  );
 }

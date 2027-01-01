@@ -12,9 +12,27 @@ vi.mock("@/lib/reEntry/briefView", async (importOriginal) => ({
   createBriefViewRecorder: () => ({ recordIfNeeded: vi.fn() }),
 }));
 
-const { mockEnqueueCapture } = vi.hoisted(() => ({
+const { mockEnqueueCapture, tab } = vi.hoisted(() => ({
   mockEnqueueCapture: vi.fn(),
+  tab: { canStage: true },
 }));
+
+// The tab refuses a late copy when its session is no longer the same one.
+vi.mock("@/lib/workflowContext/captureParse", async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import("@/lib/workflowContext/captureParse")>();
+  return {
+    ...original,
+    createCaptureParseOps: (
+      deps: Parameters<typeof original.createCaptureParseOps>[0],
+    ) =>
+      original.createCaptureParseOps({
+        ...deps,
+        canStageFallback: () =>
+          tab.canStage && (deps.canStageFallback?.() ?? true),
+      }),
+  };
+});
 
 vi.mock("@/lib/capture/offlineQueue", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/capture/offlineQueue")>()),
@@ -51,6 +69,7 @@ describe("TodayMoments — offline capture the device refused (bug hunt #4)", ()
 
   afterEach(() => {
     resetTodayMomentsMountTracking();
+    tab.canStage = true;
     vi.unstubAllEnvs();
     setOnline(true);
     window.sessionStorage.clear();
@@ -149,4 +168,103 @@ describe("TodayMoments — offline capture the device refused (bug hunt #4)", ()
     expect(toast).not.toHaveTextContent("saved on this device");
     expect(toast).toHaveTextContent("only in this tab");
   });
+
+  const key = "lifeos.moments.captureDraft";
+  const box = () => screen.getByTestId("capture-overlay-textarea");
+  /** Send a thought and move on before the device answers. */
+  async function sendAndContinue(text: string) {
+    let settle!: { saved(): void; refused(): void };
+    mockEnqueueCapture.mockReturnValueOnce(
+      new Promise<void>((resolve, reject) => {
+        settle = {
+          saved: resolve,
+          refused: () => reject(new DOMException("Full", "QuotaExceededError")),
+        };
+      }),
+    );
+    if (!screen.queryByTestId("capture-overlay")) await pressCaptureShortcut();
+    fireEvent.change(box(), { target: { value: text } });
+    fireEvent.keyDown(box(), { key: "Enter" });
+    fireEvent.click(screen.getByTestId("capture-overlay-conclusion"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("capture-overlay")).not.toBeInTheDocument(),
+    );
+    return settle;
+  }
+
+  it.each(["before", "after"])(
+    "gives the first thought back when it fails %s the second one is saved",
+    async (order) => {
+      renderToday({ initialMoment: "start" });
+      setOnline(false);
+      const toast = screen.getByTestId("today-moments-toast");
+      const first = await sendAndContinue("Call the plumber");
+      const second = await sendAndContinue("Buy stamps");
+      // Until both receipts arrive, a reload would still offer both.
+      expect(sessionStorage.getItem(key)).toBe(
+        "Buy stamps\n\nCall the plumber",
+      );
+
+      tab.canStage = false;
+      for (const settle of order === "before"
+        ? [first.refused, second.saved]
+        : [second.saved, first.refused])
+        await act(async () => settle());
+
+      // A later "saved" may cover the warning for a moment, never replace it.
+      await waitFor(
+        () => expect(toast).toHaveTextContent("Couldn’t keep this capture"),
+        { timeout: 5000 },
+      );
+      expect(sessionStorage.getItem(key)).toBe("Call the plumber");
+      fireEvent.click(screen.getByRole("button", { name: "Open Capture" }));
+      await waitFor(() => expect(box()).toHaveValue("Call the plumber"));
+      expect(toast).not.toHaveTextContent("Couldn’t keep this capture");
+    },
+    15000,
+  );
+
+  it("never puts a failed thought into the middle of newer typing", async () => {
+    renderToday({ initialMoment: "start" });
+    setOnline(false);
+    const first = await sendAndContinue("Call the plumber");
+    await pressCaptureShortcut();
+    fireEvent.change(box(), { target: { value: "Buy sta" } });
+    tab.canStage = false;
+    await act(async () => first.refused());
+
+    expect(box()).toHaveValue("Buy sta");
+    expect(
+      screen.getByRole("dialog", { name: "Capture a thought" }),
+    ).toHaveTextContent("Couldn’t keep an earlier capture");
+    fireEvent.change(box(), { target: { value: "Buy stamps" } });
+    // Both are on this device while only one of them is in the box.
+    expect(sessionStorage.getItem(key)).toBe("Buy stamps\n\nCall the plumber");
+    fireEvent.keyDown(box(), { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.getByTestId("today-moments-toast")).toHaveTextContent(
+        "Reopen Capture",
+      ),
+    );
+    await pressCaptureShortcut();
+    expect(box()).toHaveValue("Buy stamps\n\nCall the plumber");
+  });
+
+  it.each(["before", "after"])(
+    "still says the first thought is only in this tab when that is known %s the second is saved",
+    async (order) => {
+      renderToday({ initialMoment: "start" });
+      setOnline(false);
+      const toast = screen.getByTestId("today-moments-toast");
+      const first = await sendAndContinue("Call the plumber");
+      const second = await sendAndContinue("Buy stamps");
+      if (order === "after") await act(async () => second.saved());
+      await act(async () => first.refused());
+      // Also while the second one is still being saved.
+      expect(toast).toHaveTextContent("only in this tab");
+      if (order === "before") await act(async () => second.saved());
+      expect(toast).toHaveTextContent("only in this tab");
+      expect(sessionStorage.getItem(key)).toBeNull();
+    },
+  );
 });

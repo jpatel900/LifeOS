@@ -1,4 +1,12 @@
-import { ProposalAlreadyDecidedError } from "../../workflow/droppedProposal";
+import {
+  ProposalAlreadyDecidedError,
+  ProposalSkippedError,
+  type ProposalSkipReason,
+} from "../../workflow/droppedProposal";
+import {
+  OPEN_BLOCK_STATUSES,
+  openPlacementSince,
+} from "../../workflow/planStatus";
 import {
   CheckTimeBlockProposalConflictInputSchema,
   CreateGoogleCalendarEventInputSchema,
@@ -35,9 +43,44 @@ import {
   recordSuggestionFireAndForget,
 } from "./metaLearning";
 
+// The rule behind `needsPlacement`, asked of the account. A late draft must
+// not sit beside a block that another tab or device placed in the meantime.
+async function whyProposalIsNotNeeded(
+  client: MinimalSupabaseClient,
+  userId: string,
+  task: { id: string; status: string },
+): Promise<ProposalSkipReason | null> {
+  if (task.status === "dropped") return "dropped";
+  if (task.status === "done" || task.status === "archived") return "finished";
+  type Blocks = {
+    select(columns: string): Blocks;
+    eq(column: string, value: string): Blocks;
+    in(column: string, values: string[]): Blocks;
+    gte(column: string, value: string): Blocks;
+    limit(count: number): Blocks;
+    maybeSingle(): Promise<{ data: unknown; error: unknown }>;
+  };
+  const { data, error } = await (client.from("calendar_blocks") as Blocks)
+    .select("id")
+    .eq("user_id", userId)
+    .eq("task_id", task.id)
+    .in("status", OPEN_BLOCK_STATUSES)
+    .gte("start_at", openPlacementSince(new Date()).toISOString())
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(getSupabaseMessage(error));
+  return data ? "placed" : null;
+}
+
 export async function createTimeBlockProposal(
   client: MinimalSupabaseClient | null,
-  input: CreateTimeBlockProposalInput,
+  input: CreateTimeBlockProposalInput & {
+    client_write_id?: string;
+    drafted_start?: string;
+    /** The row an earlier attempt found by `drafted_start`. */
+    account_id?: string;
+  },
+  onInsertStart?: () => void,
 ): Promise<TimeBlockProposalCreateResult> {
   const parsedInput = CreateTimeBlockProposalInputSchema.parse(input);
 
@@ -66,6 +109,43 @@ export async function createTimeBlockProposal(
     "Sign in before creating planning proposals.",
   );
 
+  // An earlier attempt may have landed before its reply was lost. Its own row
+  // answers, whatever has happened to the task since.
+  if (input.client_write_id) {
+    const own = await findOwnRowByKey(
+      client,
+      user.id,
+      "time_block_proposals",
+      timeBlockProposalColumns,
+      "id",
+      input.account_id ?? input.client_write_id,
+    );
+    if (own)
+      return { provider: "supabase", proposal: parseTimeBlockProposal(own) };
+  }
+  // An earlier version sent its drafts without a key, so a lost reply left no
+  // other trace than the task and the time.
+  if (input.drafted_start) {
+    interface Sent {
+      select(columns: string): Sent;
+      eq(column: string, value: string): Sent;
+      in(column: string, values: string[]): Sent;
+      limit(count: number): Sent;
+      maybeSingle(): PromiseLike<{ data: unknown; error: unknown }>;
+    }
+    const { data, error } = await (client.from("time_block_proposals") as Sent)
+      .select(timeBlockProposalColumns)
+      .eq("user_id", user.id)
+      .eq("task_id", parsedInput.task_id)
+      .eq("proposed_start", input.drafted_start)
+      .in("status", ["proposed", "edited"])
+      .limit(1)
+      .maybeSingle();
+    if (error) throw new Error(getSupabaseMessage(error));
+    if (data)
+      return { provider: "supabase", proposal: parseTimeBlockProposal(data) };
+  }
+
   const taskQuery = client.from("tasks") as {
     select: (columns: string) => {
       eq: (
@@ -85,6 +165,10 @@ export async function createTimeBlockProposal(
     throw new Error(getSupabaseMessage(taskError));
   }
   const task = parseTask(taskData);
+  if (input.client_write_id) {
+    const reason = await whyProposalIsNotNeeded(client, user.id, task);
+    if (reason) throw new ProposalSkippedError(reason);
+  }
 
   const proposalQuery = client.from("time_block_proposals") as {
     insert: (row: Record<string, unknown>) => {
@@ -94,8 +178,15 @@ export async function createTimeBlockProposal(
     };
   };
 
+  // Everything above is read-only. Only a lost insert reply is ambiguous.
+  onInsertStart?.();
   const { data, error } = await proposalQuery
     .insert({
+      // Placement can replace client_write_id. Keep the original UUID as
+      // the row id too, so a late retry never creates or rewrites a twin.
+      ...(input.client_write_id
+        ? { id: input.client_write_id, client_write_id: input.client_write_id }
+        : {}),
       user_id: user.id,
       area_id: task.area_id,
       task_id: task.id,
@@ -108,6 +199,32 @@ export async function createTimeBlockProposal(
     })
     .select(timeBlockProposalColumns)
     .single();
+  if (
+    input.client_write_id &&
+    error &&
+    typeof error === "object" &&
+    "code" in error &&
+    error.code === "23505"
+  ) {
+    interface Lookup {
+      eq(column: string, value: string): Lookup;
+      single(): PromiseLike<{ data: unknown; error: unknown }>;
+    }
+    const proposals = client.from("time_block_proposals") as {
+      select(columns: string): Lookup;
+    };
+    const existing = await proposals
+      .select(timeBlockProposalColumns)
+      .eq("user_id", user.id)
+      .eq("task_id", task.id)
+      .eq("id", input.client_write_id)
+      .single();
+    if (existing.error) throw new Error(getSupabaseMessage(existing.error));
+    return {
+      provider: "supabase",
+      proposal: parseTimeBlockProposal(existing.data),
+    };
+  }
   if (error) {
     throw new Error(getSupabaseMessage(error));
   }
@@ -168,11 +285,11 @@ async function updateOpenProposal(
     .in("status", ["proposed", "edited"])
     .select(timeBlockProposalColumns)
     .maybeSingle();
-  if (result.data || result.error) return result;
+  if (result.data || result.error) return { ...result, decided: null };
 
   // A missing or invisible row gives no permission to retire queued work.
   const { data, error } = await table
-    .select("id,user_id,status")
+    .select(timeBlockProposalColumns)
     .eq("id", id)
     .eq("user_id", owner)
     .maybeSingle();
@@ -183,7 +300,7 @@ async function updateOpenProposal(
     !["accepted", "rejected", "superseded"].includes(data.status)
   )
     throw new Error("Could not confirm this proposed time in your account.");
-  throw new ProposalAlreadyDecidedError();
+  return { ...result, decided: data };
 }
 
 export async function editTimeBlockProposal(
@@ -216,6 +333,7 @@ export async function editTimeBlockProposal(
     },
   );
   if (error) throw toPersistenceWriteError(error);
+  if (!data) throw new ProposalAlreadyDecidedError();
 
   const proposal = parseTimeBlockProposal(data);
   recordOverrideFireAndForget(client, {
@@ -239,6 +357,34 @@ export async function editTimeBlockProposal(
   };
 }
 
+// Only change an open proposal belonging to the queued owner. A delayed
+// rejection must not undo a placement or log the same override twice.
+export async function rejectQueuedProposal(
+  client: MinimalSupabaseClient,
+  id: string,
+  owner: string,
+  canSend: () => boolean,
+) {
+  const user = await requireSupabaseUser(
+    client,
+    "Sign in before rejecting planning proposals.",
+  );
+  if (user.id !== owner || !canSend())
+    throw new Error("Confirm your account before sending.");
+  const { data, error, decided } = await updateOpenProposal(client, id, owner, {
+    status: "rejected",
+  });
+  if (error) throw new Error(getSupabaseMessage(error));
+  // Rejected already is what this asked for: an earlier reply was lost.
+  if (!data)
+    return {
+      provider: "supabase" as const,
+      decided: decided?.status !== "rejected",
+    };
+  recordProposalRejection(client, parseTimeBlockProposal(data));
+  return { provider: "supabase" as const, decided: false };
+}
+
 export async function rejectTimeBlockProposal(
   client: MinimalSupabaseClient | null,
   proposalId: string,
@@ -252,15 +398,26 @@ export async function rejectTimeBlockProposal(
     "Sign in before rejecting planning proposals.",
   );
 
-  const { data, error } = await updateOpenProposal(
+  const { data, error, decided } = await updateOpenProposal(
     client,
     proposalId,
     user.id,
     { status: "rejected" },
   );
   if (error) throw new Error(getSupabaseMessage(error));
+  if (decided?.status === "rejected")
+    return { provider: "supabase", proposal: parseTimeBlockProposal(decided) };
+  if (!data) throw new ProposalAlreadyDecidedError();
 
   const proposal = parseTimeBlockProposal(data);
+  recordProposalRejection(client, proposal);
+  return { provider: "supabase", proposal };
+}
+
+function recordProposalRejection(
+  client: MinimalSupabaseClient,
+  proposal: ReturnType<typeof parseTimeBlockProposal>,
+) {
   recordOverrideFireAndForget(client, {
     area_id: proposal.area_id,
     policy_identifier: "planning.default_time_block",
@@ -271,11 +428,6 @@ export async function rejectTimeBlockProposal(
     new_value_json: { status: proposal.status },
     reason: "User rejected a local time-block proposal.",
   });
-
-  return {
-    provider: "supabase",
-    proposal,
-  };
 }
 
 /**

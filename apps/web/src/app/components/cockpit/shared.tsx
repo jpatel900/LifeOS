@@ -64,6 +64,14 @@ export function halfHourLater(proposal: {
   };
 }
 
+/** What a finished move may claim. Null when something else speaks for it. */
+export function moveNotice(held: boolean | undefined): string | null {
+  if (held === undefined) return null;
+  return held
+    ? "Moved 30 minutes later"
+    : "Couldn’t save the new time. Try again.";
+}
+
 // The scheduled length of a proposal in whole minutes (E1: apply-on-accept
 // retimes proposed_end, so this reflects the adjusted duration once applied).
 export function proposalMinutes(proposal: {

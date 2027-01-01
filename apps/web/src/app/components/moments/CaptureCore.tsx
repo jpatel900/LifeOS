@@ -67,6 +67,10 @@ export interface CaptureCoreProps {
   onSavedThenDismissed?(): void;
   // Escape/close while idle; also dismisses the conclusion.
   onCancel?(): void;
+  // A thought this box sent earlier that could not be kept. It comes back
+  // once the box is empty, so it never touches newer typing.
+  returned?: { text: string; returnHook: string | null } | null;
+  onReturned?(): void;
   // Reports whether a new capture may begin right now — false only while
   // the brief conclusion is on screen. Lets chrome around this core (e.g.
   // CaptureOverlay's Close button) disable itself in step.
@@ -116,6 +120,8 @@ export function CaptureCore({
   onResolved,
   onSavedThenDismissed,
   onCancel,
+  returned,
+  onReturned,
   onLockChange,
   // #689 scope add (owner): the old "Save raw" vs "Save thought" pair was a
   // front-door fork nobody could tell apart — both persisted the identical
@@ -212,6 +218,13 @@ export function CaptureCore({
 
   const canSubmit = text.trim().length > 0 && !disabledReason;
   const locked = phase.kind !== "idle";
+
+  useEffect(() => {
+    if (!returned || locked || text || returnHook) return;
+    setText(returned.text);
+    setReturnHook(returned.returnHook ?? "");
+    onReturned?.();
+  }, [returned, onReturned, locked, text, returnHook]);
 
   useEffect(() => {
     onLockChange?.(locked);

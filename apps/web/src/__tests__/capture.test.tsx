@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import {
   afterAll,
   afterEach,
@@ -32,6 +32,29 @@ afterAll(() => {
 });
 
 const mockPathname = vi.fn(() => "/capture");
+
+const device = vi.hoisted(() => ({ enqueueCapture: vi.fn(), canStage: true }));
+vi.mock("@/lib/capture/offlineQueue", async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import("@/lib/capture/offlineQueue")>();
+  device.enqueueCapture.mockImplementation(original.enqueueCapture);
+  return { ...original, enqueueCapture: device.enqueueCapture };
+});
+vi.mock("@/lib/workflowContext/captureParse", async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import("@/lib/workflowContext/captureParse")>();
+  return {
+    ...original,
+    createCaptureParseOps: (
+      deps: Parameters<typeof original.createCaptureParseOps>[0],
+    ) =>
+      original.createCaptureParseOps({
+        ...deps,
+        canStageFallback: () =>
+          device.canStage && (deps.canStageFallback?.() ?? true),
+      }),
+  };
+});
 
 vi.mock("next/navigation", () => ({
   usePathname: () => mockPathname(),
@@ -103,5 +126,55 @@ describe("Capture cockpit", () => {
     expect(screen.queryByTestId("capture-page-save-raw")).toBeNull();
     expect(screen.getByRole("button", { name: "Capture" })).toBeDisabled();
     expect(screen.getAllByRole("button", { name: "Capture" })).toHaveLength(1);
+  });
+
+  it("reports each offline thought by its own receipt and gives a failed one back", async () => {
+    const receipts: { saved(): void; refused(): void }[] = [];
+    const hold = () =>
+      new Promise<void>((resolve, reject) => {
+        receipts.push({
+          saved: resolve,
+          refused: () => reject(new DOMException("Full")),
+        });
+      });
+    device.enqueueCapture
+      .mockImplementationOnce(hold)
+      .mockImplementationOnce(hold);
+    device.canStage = false;
+    const capturePageElement = await CapturePage({
+      searchParams: Promise.resolve({}),
+    });
+    render(<AppShell>{capturePageElement}</AppShell>);
+    const field = await screen.findByPlaceholderText("Drop the thought here.");
+    Object.defineProperty(navigator, "onLine", {
+      configurable: true,
+      value: false,
+    });
+    try {
+      for (const text of ["Call the plumber", "Buy stamps"]) {
+        fireEvent.change(field, { target: { value: text } });
+        fireEvent.keyDown(field, { key: "Enter", ctrlKey: true });
+        fireEvent.keyDown(field, { key: "Enter", ctrlKey: true });
+        // No receipt yet, so nothing may claim to be saved.
+        expect(screen.queryByTestId("cockpit-toast")).toBeNull();
+      }
+      fireEvent.change(field, { target: { value: "Water pl" } });
+      await act(async () => receipts[0].refused());
+      await act(async () => receipts[1].saved());
+      // The second one's good news does not replace the warning.
+      expect(screen.getByTestId("cockpit-toast")).toHaveTextContent(
+        "Couldn’t keep this capture",
+      );
+      expect(field).toHaveValue("Water pl");
+      expect(
+        screen.getByText(/Couldn’t keep an earlier capture/),
+      ).toBeInTheDocument();
+      fireEvent.change(field, { target: { value: "" } });
+      expect(field).toHaveValue("Call the plumber");
+      expect(screen.getByText(/Your text is back here/)).toBeInTheDocument();
+    } finally {
+      Reflect.deleteProperty(navigator, "onLine");
+      device.canStage = true;
+    }
   });
 });

@@ -221,9 +221,6 @@ export interface WorkflowContextValue {
   // state (no client, signed out, failure, success). Gates surfaces whose
   // correctness depends on the map above existing; never means "areas exist".
   areasReadbackSettled: boolean;
-  // Purge device-local queued raw captures (call on logout — they are
-  // High-sensitivity and must not outlive the session on a shared device).
-  clearOfflineCaptures: () => Promise<void>;
   addParsedWorkflowResult: (parsed: ParsedWorkflowResult) => void;
   // FR-031 slice F3 (#664): returns the newly-created task's id (or null if
   // the accept was refused/no-opped) so the triage-accept surface can offer
@@ -259,14 +256,17 @@ export interface WorkflowContextValue {
   splitTaskDraft: (draftId: string, titles: [string, string]) => void;
   mergeTaskDrafts: (primaryDraftId: string, secondaryDraftId: string) => void;
   acceptLocalProposal: (proposalId: string) => boolean;
-  rejectLocalProposal: (proposalId: string) => Promise<boolean>;
+  rejectLocalProposal: (
+    proposalId: string,
+    onQueued?: () => void,
+  ) => Promise<boolean>;
   editLocalProposal: (
     proposalId: string,
     changes: Pick<
       Phase2TimeBlockProposal,
       "proposed_start" | "proposed_end" | "rationale"
     >,
-  ) => void;
+  ) => Promise<boolean | undefined>;
   createLocalProposalForTask: (input: {
     taskId: string;
     proposedStart: string;
@@ -520,6 +520,14 @@ export interface GoogleCalendarWriteRoutePayload {
 
 export interface WorkflowSyncStatus {
   placementRefused?: boolean;
+  proposalSkipped?: {
+    reason: import("../workflow/droppedProposal").ProposalSkipReason;
+    taskTitle?: string;
+  };
+  proposalAlreadyDecided?: boolean;
+  onNoticeShown?: () => void;
+  dailyCloseDifferenceDays?: string[];
+  replayRefusals?: import("../durability/durableWrites").ReplayRefusal[];
   storage: "available" | "blocked";
   account: "checking" | "synced" | "local-only" | "sync-error";
   message: string | null;

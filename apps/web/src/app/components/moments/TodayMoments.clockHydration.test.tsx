@@ -281,6 +281,12 @@ for (const scenario of [
         );
         expect(slot).toBeInTheDocument();
         expect(slot).not.toHaveTextContent("Hour ended");
+        expect(
+          container.querySelector('[data-testid="plan-sheet"]'),
+        ).toBeVisible();
+        expect(
+          container.querySelector('[data-testid="plan-sheet-hour-12"]'),
+        ).not.toHaveTextContent("Hour ended");
       }
       expect(
         container.querySelector('[data-testid="today-moments-date"]')

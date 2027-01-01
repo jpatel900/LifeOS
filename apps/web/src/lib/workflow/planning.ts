@@ -1,4 +1,5 @@
 import { deviceTaskMinutes } from "../planning/taskMinutes";
+import { draftedProposalId } from "./localIds";
 import { needsPlacement } from "./planStatus";
 import {
   Phase2TimeBlockProposalSchema,
@@ -221,7 +222,8 @@ export function createLocalProposalFromTask(
   }
 
   const proposal = Phase2TimeBlockProposalSchema.parse({
-    id: nextId("proposal"),
+    // Keep the journal key through tab reloads. A bare UUID means account row.
+    id: draftedProposalId(crypto.randomUUID()),
     user_id: task.user_id,
     area_id: task.area_id,
     task_id: task.id,

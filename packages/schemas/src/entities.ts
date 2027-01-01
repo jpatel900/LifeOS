@@ -184,6 +184,7 @@ export const OperatorProfileSchema = z.object({
 export type OperatorProfile = z.infer<typeof OperatorProfileSchema>;
 
 export const TimeBlockProposalSchema = z.object({
+  client_write_id: z.string().nullable().optional(),
   id: z.guid(),
   user_id: z.guid(),
   area_id: z.guid(),

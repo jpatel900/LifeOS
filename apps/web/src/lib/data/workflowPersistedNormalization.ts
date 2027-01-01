@@ -102,7 +102,8 @@ export function toWorkflowProposal(
   proposal: PersistedTimeBlockProposal,
   persistedAreas: Area[],
 ): Phase2TimeBlockProposal | null {
-  if (!proposal.task_id || proposal.status === "superseded") {
+  // A replaced draft is still evidence that its local copy is settled.
+  if (!proposal.task_id) {
     return null;
   }
 

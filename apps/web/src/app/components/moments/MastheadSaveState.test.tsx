@@ -135,7 +135,7 @@ describe("MastheadSaveState (#737 C1 S5)", () => {
       "data-tone",
       "calm",
     );
-    expect(screen.getByTestId("masthead-save-state")).toHaveAttribute(
+    expect(screen.getByTestId("masthead-save-state-message")).toHaveAttribute(
       "role",
       "status",
     );
@@ -158,7 +158,10 @@ describe("MastheadSaveState (#737 C1 S5)", () => {
     expect(el).toHaveAttribute("data-tone", "alarm");
     // The one state where a reload really does lose work, so it is announced
     // rather than left for the user to notice.
-    expect(el).toHaveAttribute("role", "alert");
+    expect(screen.getByTestId("masthead-save-state-message")).toHaveAttribute(
+      "role",
+      "alert",
+    );
     expect(el).toHaveTextContent(DEVICE_STORAGE_BLOCKED);
   });
 
@@ -210,7 +213,10 @@ describe("MastheadSaveState (#737 C1 S5)", () => {
 
       const el = screen.getByTestId("masthead-save-state");
       expect(el).toHaveAttribute("data-tone", "alarm");
-      expect(el).toHaveAttribute("role", "alert");
+      expect(screen.getByTestId("masthead-save-state-message")).toHaveAttribute(
+        "role",
+        "alert",
+      );
       expect(el).toHaveTextContent(ACCOUNT_SAVE_FAILED);
       // Signed in, account reached — no sign-in door makes sense here.
       expect(screen.queryByTestId("masthead-save-state-signin")).toBeNull();

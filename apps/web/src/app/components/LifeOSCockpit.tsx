@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { Moon, Plus, Sun } from "lucide-react";
 import { createArea, listAreas, updateAreaColor } from "@/lib/data/workflow";
@@ -35,7 +35,7 @@ import {
   SyncNotice,
   WipRefusalPanel,
 } from "./cockpit/StatusBanners";
-import { formatHour, halfHourLater } from "./cockpit/shared";
+import { formatHour, halfHourLater, moveNotice } from "./cockpit/shared";
 import { TodayView } from "./cockpit/TodayView";
 import { CaptureView } from "./cockpit/CaptureView";
 import { TriageView } from "./cockpit/TriageView";
@@ -101,6 +101,7 @@ export function LifeOSCockpit({
     acknowledgeAreaSave,
     runAreaWrite,
     submitCaptureText,
+    captureDraftKey,
     captureParse,
     retryCaptureParseWithMock,
     acceptTaskDraft,
@@ -151,6 +152,17 @@ export function LifeOSCockpit({
   // on-resolve navigate("triage") below. CaptureCore releases the lock on
   // unmount, so this can never stick.
   const [captureStageLocked, setCaptureStageLocked] = useState(false);
+  // Thoughts nothing could keep, oldest first. The next empty Capture box
+  // of the same account takes them back.
+  const [unkept, setUnkept] = useState<
+    { text: string; returnHook: string | null; owner: string | null }[]
+  >([]);
+  const returned = unkept.find((item) => item.owner === captureDraftKey);
+  const reportCapture = useRef<(() => void) | null>(null);
+  const captureWarning = useRef(false);
+  const toastTimer = useRef<number | undefined>(undefined);
+  const takeReturned = () =>
+    setUnkept((list) => list.filter((item) => item !== returned));
   const navLocked = stage === "capture" && captureStageLocked;
   const [isAddingArea, setIsAddingArea] = useState(false);
   const [newAreaName, setNewAreaName] = useState("");
@@ -219,9 +231,49 @@ export function LifeOSCockpit({
     }
   }
 
-  function showToast(message: string) {
+  function showToast(message: string, warning = false) {
     setToast(message);
-    window.setTimeout(() => setToast(null), 1400);
+    captureWarning.current = warning;
+    // An earlier message's timer must not take this one away.
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(
+      () => {
+        setToast(null);
+        captureWarning.current = false;
+      },
+      warning ? 6000 : 1400,
+    );
+  }
+
+  // Each thought waits for its own receipt. A later thought never answers
+  // for it, and an offline one is in Triage only after delivery.
+  function saveCapture(
+    text: string,
+    returnHook: string | null,
+    saved: { account: string; device: string },
+  ) {
+    const write = submitCaptureText(text, activeArea.id, returnHook);
+    return () => {
+      if (!write) return showToast(saved.account);
+      const failed = () => {
+        showToast("Couldn’t keep this capture.", true);
+        setUnkept((list) => [
+          ...list,
+          { text, returnHook, owner: captureDraftKey },
+        ]);
+      };
+      void write.completion.then((copy) => {
+        if (copy === "device") {
+          // Good news never takes the warning about another thought away.
+          if (!captureWarning.current) showToast(saved.device);
+        } else if (copy === "tab")
+          showToast(
+            "Only in this tab. Copy your text from Triage before closing.",
+            true,
+          );
+        else failed();
+      }, failed);
+    };
   }
 
   async function handleAddArea() {
@@ -404,8 +456,10 @@ export function LifeOSCockpit({
       showToast("Create an area before capture");
       return;
     }
-    submitCaptureText(trimmed, activeArea.id);
-    showToast("Side thought saved");
+    saveCapture(trimmed, null, {
+      account: "Side thought saved",
+      device: `Side thought ${SAVED_ON_THIS_DEVICE_SHORT}`,
+    })();
   }
 
   async function createProposalForSelectedTask(taskId: string) {
@@ -448,16 +502,17 @@ export function LifeOSCockpit({
     );
   }
 
-  function nudgeProposalLater(proposalId: string) {
+  async function nudgeProposalLater(proposalId: string) {
     const proposal = state.timeBlockProposals.find(
       (item) => item.id === proposalId,
     );
     if (!proposal) return;
-    editLocalProposal(proposalId, {
+    const held = await editLocalProposal(proposalId, {
       ...halfHourLater(proposal),
       rationale: `${proposal.rationale} Shifted later locally.`,
     });
-    showToast("Proposal moved later");
+    const notice = moveNotice(held);
+    if (notice) showToast(notice);
   }
 
   return (
@@ -668,17 +723,21 @@ export function LifeOSCockpit({
             <CaptureView
               hasArea={hasRealActiveArea}
               onLockChange={setCaptureStageLocked}
-              onSubmit={(text, returnHook) =>
-                submitCaptureText(text, activeArea.id, returnHook)
-              }
+              returned={returned ?? null}
+              onReturned={takeReturned}
+              onSubmit={(text, returnHook) => {
+                reportCapture.current = saveCapture(text, returnHook, {
+                  account: "Saved — it's waiting in Triage",
+                  device: `Captured — ${SAVED_ON_THIS_DEVICE_SHORT}.`,
+                });
+              }}
               onResolved={() => {
                 // #556: truth-based toast — only fires once the capture
-                // actually resolved, never ahead of that. #703: every
-                // capture now lands the same way (saved as written, waiting
-                // in Triage to be sorted), so there is one outcome and one
-                // message. We stay on the capture surface rather than
-                // navigating, so the next thought can go straight in.
-                showToast("Saved — it's waiting in Triage");
+                // actually resolved, never ahead of that. We stay on the
+                // capture surface rather than navigating, so the next
+                // thought can go straight in.
+                reportCapture.current?.();
+                reportCapture.current = null;
               }}
             />
           ) : null}
@@ -738,6 +797,8 @@ export function LifeOSCockpit({
               onPlan={() => navigate("plan")}
               onCapture={() => navigate("capture")}
               onSideCapture={saveSideCapture}
+              returnedCapture={returned ?? null}
+              onCaptureReturned={takeReturned}
               onUpdateFirstTinyStep={updateTaskFirstTinyStep}
               accountIdByLocalId={state.accountIdByLocalId}
             />

@@ -1,3 +1,4 @@
+import { readWorkflowRows } from "./workflowPages";
 import {
   AreaSchema,
   CalendarBlockSchema,
@@ -76,152 +77,80 @@ async function loadAreas(
   client: MinimalSupabaseClient,
   userId: string,
 ): Promise<Area[]> {
-  const query = client.from("areas") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => {
-        eq: (
-          column: string,
-          value: boolean,
-        ) => {
-          eq: (
-            column: string,
-            value: string,
-          ) => Promise<{ data: unknown; error: unknown }>;
-        };
-      };
-    };
-  };
-
-  const { data, error } = await query
-    .select(areaColumns)
-    .order("sort_order", { ascending: true })
-    .eq("is_active", true)
-    .eq("user_id", userId);
-
-  if (error) throw new Error(getSupabaseMessage(error));
+  const data = await readWorkflowRows(
+    client,
+    "areas",
+    areaColumns,
+    "sort_order",
+    true,
+    { is_active: true, user_id: userId },
+    getSupabaseMessage,
+  );
   return AreaSchema.array().parse(normalizeSupabaseRows(data));
 }
 
 async function loadCaptures(client: MinimalSupabaseClient, userId: string) {
-  const query = client.from("capture_items") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => {
-        eq: (
-          column: string,
-          value: string,
-        ) => Promise<{ data: unknown; error: unknown }>;
-      };
-    };
-  };
-
-  const { data, error } = await query
-    .select(captureColumns)
-    .order("created_at", { ascending: false })
-    .eq("user_id", userId);
-
-  if (error) throw new Error(getSupabaseMessage(error));
+  const data = await readWorkflowRows(
+    client,
+    "capture_items",
+    captureColumns,
+    "created_at",
+    false,
+    { user_id: userId },
+    getSupabaseMessage,
+  );
   return CaptureItemSchema.array().parse(normalizeSupabaseRows(data));
 }
 
 async function loadTasks(client: MinimalSupabaseClient, userId: string) {
-  const query = client.from("tasks") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => {
-        eq: (
-          column: string,
-          value: string,
-        ) => Promise<{ data: unknown; error: unknown }>;
-      };
-    };
-  };
-
-  const { data, error } = await query
-    .select(taskColumns)
-    .order("updated_at", { ascending: false })
-    .eq("user_id", userId);
-
-  if (error) throw new Error(getSupabaseMessage(error));
+  const data = await readWorkflowRows(
+    client,
+    "tasks",
+    taskColumns,
+    "updated_at",
+    false,
+    { user_id: userId },
+    getSupabaseMessage,
+  );
   return TaskSchema.array().parse(normalizeSupabaseRows(data));
 }
 
 async function loadProposals(client: MinimalSupabaseClient, userId: string) {
-  const query = client.from("time_block_proposals") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => {
-        eq: (
-          column: string,
-          value: string,
-        ) => Promise<{ data: unknown; error: unknown }>;
-      };
-    };
-  };
-
-  const { data, error } = await query
-    .select(timeBlockProposalColumns)
-    .order("proposed_start", { ascending: true })
-    .eq("user_id", userId);
-
-  if (error) throw new Error(getSupabaseMessage(error));
+  const data = await readWorkflowRows(
+    client,
+    "time_block_proposals",
+    timeBlockProposalColumns,
+    "proposed_start",
+    true,
+    { user_id: userId },
+    getSupabaseMessage,
+  );
   return TimeBlockProposalSchema.array().parse(normalizeSupabaseRows(data));
 }
 
 async function loadBlocks(client: MinimalSupabaseClient, userId: string) {
-  const query = client.from("calendar_blocks") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => {
-        eq: (
-          column: string,
-          value: string,
-        ) => Promise<{ data: unknown; error: unknown }>;
-      };
-    };
-  };
-
-  const { data, error } = await query
-    .select(calendarBlockColumns)
-    .order("start_at", { ascending: true })
-    .eq("user_id", userId);
-
-  if (error) throw new Error(getSupabaseMessage(error));
+  const data = await readWorkflowRows(
+    client,
+    "calendar_blocks",
+    calendarBlockColumns,
+    "start_at",
+    true,
+    { user_id: userId },
+    getSupabaseMessage,
+  );
   return CalendarBlockSchema.array().parse(normalizeSupabaseRows(data));
 }
 
 async function loadSessions(client: MinimalSupabaseClient, userId: string) {
-  const query = client.from("execution_sessions") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => {
-        eq: (
-          column: string,
-          value: string,
-        ) => Promise<{ data: unknown; error: unknown }>;
-      };
-    };
-  };
-
-  const { data, error } = await query
-    .select(executionSessionColumns)
-    .order("created_at", { ascending: false })
-    .eq("user_id", userId);
-
-  if (error) throw new Error(getSupabaseMessage(error));
+  const data = await readWorkflowRows(
+    client,
+    "execution_sessions",
+    executionSessionColumns,
+    "created_at",
+    false,
+    { user_id: userId },
+    getSupabaseMessage,
+  );
   return ExecutionSessionSchema.array().parse(normalizeSupabaseRows(data));
 }
 
@@ -229,26 +158,15 @@ async function loadReviewEntries(
   client: MinimalSupabaseClient,
   userId: string,
 ) {
-  const query = client.from("review_entries") as {
-    select: (columns: string) => {
-      order: (
-        column: string,
-        options: { ascending: boolean },
-      ) => {
-        eq: (
-          column: string,
-          value: string,
-        ) => Promise<{ data: unknown; error: unknown }>;
-      };
-    };
-  };
-
-  const { data, error } = await query
-    .select(reviewEntryColumns)
-    .order("created_at", { ascending: false })
-    .eq("user_id", userId);
-
-  if (error) throw new Error(getSupabaseMessage(error));
+  const data = await readWorkflowRows(
+    client,
+    "review_entries",
+    reviewEntryColumns,
+    "created_at",
+    false,
+    { user_id: userId },
+    getSupabaseMessage,
+  );
   return ReviewEntrySchema.array().parse(normalizeSupabaseRows(data));
 }
 

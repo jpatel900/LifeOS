@@ -352,7 +352,7 @@ export const projectColumns =
   "id,user_id,area_id,title,description,status,created_at,updated_at";
 
 export const timeBlockProposalColumns =
-  "id,user_id,area_id,task_id,proposed_start,proposed_end,rationale_json,conflict_flag,conflict_details_json,status,created_at";
+  "id,user_id,area_id,task_id,client_write_id,proposed_start,proposed_end,rationale_json,conflict_flag,conflict_details_json,status,created_at";
 
 export const calendarBlockColumns =
   "id,user_id,area_id,proposal_id,task_id,google_event_id,start_at,end_at,status,created_at,updated_at";
