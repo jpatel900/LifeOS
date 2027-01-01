@@ -215,6 +215,181 @@ describe("external write audit helpers", () => {
     ).rejects.toMatchObject({ checkableAttempts: [] });
   });
 
+  describe("when a conflict names nothing to check", () => {
+    const sibling = "550e8400-e29b-41d4-a716-446655440502";
+    const origin = {
+      claim_task_id: approval.taskId,
+      claim_connection_id: approval.connectionId,
+      claim_connected_at: "2026-05-09T00:00:00+00:00",
+      calendar_id: "primary",
+    };
+    const replaced = { ...origin, claim_connected_at: "2026-05-01T00:00:00Z" };
+    const attempt = (changes: Record<string, unknown> = {}) => ({
+      ...auditRow,
+      target_id: sibling,
+      request_summary_json: replaced,
+      ...changes,
+    });
+    const block = (status: string) => ({
+      user_id: user.id,
+      task_id: approval.taskId,
+      google_event_id: "lifeos" + sibling.replace(/-/g, ""),
+      status,
+    });
+
+    async function heldAfter(tables: {
+      external_write_events: unknown;
+      calendar_blocks?: Record<string, unknown>[];
+    }) {
+      const rows: Record<string, unknown> = {
+        time_block_proposals: [
+          { id: sibling, user_id: user.id, task_id: approval.taskId },
+        ],
+        calendar_blocks: [],
+        ...tables,
+      };
+      const from = (table: string) => {
+        let selected = rows[table] as Record<string, unknown>[];
+        const query = {
+          select: () => query,
+          order: () => query,
+          eq: (column: string, value: string) => {
+            selected = selected.filter((row) => row[column] === value);
+            return query;
+          },
+          then: (done: (answer: unknown) => unknown) =>
+            Promise.resolve({ data: selected, error: null }).then(done),
+        };
+        return query;
+      };
+      mocks.requireSupabaseServiceRoleClient.mockReturnValue({
+        from,
+        rpc: vi
+          .fn()
+          .mockResolvedValue({ data: null, error: { code: "PCA01" } }),
+      });
+      const error = await claimGoogleCalendarApprovalForAccessToken(
+        "token",
+        approval,
+      ).catch((reason) => reason);
+      expect(error.code).toBe("CALENDAR_APPROVAL_CONFLICT");
+      return error.heldByEarlierConnection;
+    }
+
+    it.each([
+      ["a lost reply for another time", attempt()],
+      ["a lost reply for the same time", { target_id: approval.proposalId }],
+      [
+        "an event that was confirmed",
+        {
+          result_status: "succeeded",
+          result_summary_json: { provider_event_id_present: true },
+        },
+      ],
+      [
+        "another calendar",
+        { request_summary_json: { ...origin, calendar_id: "other" } },
+      ],
+      [
+        "another connection row",
+        { request_summary_json: { ...origin, claim_connection_id: "other" } },
+      ],
+      ["a draft that was deleted", { target_id: auditRow.id }],
+      ["an attempt without a recorded origin", { request_summary_json: {} }],
+    ])("sees that reconnecting locked the task: %s", async (_name, changes) => {
+      const row = attempt(changes);
+      expect(await heldAfter({ external_write_events: [row] })).toBe(
+        row.result_status === "succeeded" ? "finished" : "pending",
+      );
+    });
+
+    // The poller can still settle a pending attempt. It cannot release a
+    // finished one, so that answer wins when a task has both.
+    it.each([
+      ["another time", {}],
+      ["the same time", { target_id: approval.proposalId }],
+    ])(
+      "calls the task locked for good if one of two attempts finished: %s",
+      async (_name, changes) => {
+        const finished = attempt({ ...changes, result_status: "succeeded" });
+        const pending = attempt({ target_id: auditRow.id });
+        for (const attempts of [
+          [finished, pending],
+          [pending, finished],
+        ]) {
+          expect(await heldAfter({ external_write_events: attempts })).toBe(
+            "finished",
+          );
+        }
+      },
+    );
+
+    it("does not call it locked for good if the finished event is over", async () => {
+      expect(
+        await heldAfter({
+          external_write_events: [
+            attempt({ result_status: "succeeded" }),
+            attempt({ target_id: approval.proposalId }),
+          ],
+          calendar_blocks: [block("completed")],
+        }),
+      ).toBe("pending");
+    });
+
+    it.each([
+      ["no attempt at all", []],
+      ["the current connection", [attempt({ request_summary_json: origin })]],
+      [
+        "a real refusal",
+        [
+          attempt({
+            result_status: "failed",
+            result_summary_json: { provider_event_created: false },
+          }),
+        ],
+      ],
+      [
+        "another task",
+        [
+          attempt({
+            request_summary_json: { ...replaced, claim_task_id: "other" },
+          }),
+        ],
+      ],
+      [
+        "another account",
+        [attempt({ user_id: "550e8400-e29b-41d4-a716-446655440002" })],
+      ],
+    ])("does not blame a reconnect for %s", async (_name, attempts) => {
+      expect(await heldAfter({ external_write_events: attempts })).toBe(false);
+    });
+
+    it.each([
+      ["completed", false],
+      ["missed", false],
+      ["scheduled", "finished"],
+      ["cancelled", "finished"],
+    ])(
+      "follows the claim for a linked block that is %s",
+      async (status, held) => {
+        const confirmed = attempt({ result_status: "succeeded" });
+        expect(
+          await heldAfter({
+            external_write_events: [confirmed],
+            calendar_blocks: [block(status)],
+          }),
+        ).toBe(held);
+      },
+    );
+
+    it("does not guess when the earlier attempts cannot be read", async () => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      expect(await heldAfter({ external_write_events: null })).toBeNull();
+      expect(log).toHaveBeenCalledTimes(1);
+      log.mockRestore();
+    });
+  });
+
   it.each([
     { data: null, error: { message: "database unavailable" } },
     { data: null, error: null },
@@ -292,12 +467,61 @@ describe("external write audit helpers", () => {
       {
         errorMessage: "Google Calendar event insert failed.",
         resultStatus: "failed",
-        resultSummary: { google_event_id_stored: false },
+        resultSummary: {
+          google_event_id_stored: false,
+          provider_event_created: false,
+        },
       },
     );
 
     expect(eq).toHaveBeenCalledWith("id", auditRow.id);
     expect(eq).toHaveBeenCalledWith("user_id", user.id);
+    expect(eq).toHaveBeenCalledWith("result_status", "pending");
+  });
+
+  it("counts three lost replies while keeping the claims pending, excluding in-flight writes", async () => {
+    const lost = {
+      ...auditRow,
+      result_summary_json: { provider_reply_uncertain: true },
+    };
+    const insert = vi.fn().mockResolvedValue({ error: null });
+    const history = vi
+      .fn()
+      .mockResolvedValueOnce({ data: [lost, auditRow, lost], error: null })
+      .mockResolvedValueOnce({ data: [lost, lost, lost], error: null });
+    const events = {
+      update: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      single: vi.fn().mockResolvedValue({ data: lost, error: null }),
+      gte: vi.fn().mockReturnThis(),
+      order: history,
+    };
+    mocks.requireSupabaseServiceRoleClient.mockReturnValue({
+      from: (table: string) =>
+        table === "health_incidents" ? { insert } : events,
+    });
+    const recordTimeout = () =>
+      updateExternalWriteEventResultForAccessToken("token", auditRow.id, {
+        resultStatus: "pending",
+        errorMessage: "Google Calendar did not confirm the write.",
+        resultSummary: lost.result_summary_json,
+      });
+    await recordTimeout();
+    expect(insert).not.toHaveBeenCalled();
+    expect((await recordTimeout()).result_status).toBe("pending");
+    expect(events.eq).toHaveBeenCalledWith("result_status", "pending");
+    expect(events.gte).toHaveBeenCalledWith(
+      "created_at",
+      "2026-05-08T23:30:00.000Z",
+    );
+    expect(insert).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        status: "open",
+        user_id: user.id,
+        details_json: expect.objectContaining({ consecutive_failure_count: 3 }),
+      }),
+    );
   });
 
   it("opens incidents only after three consecutive failures and closes them on success", async () => {

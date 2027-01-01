@@ -62,9 +62,19 @@ function parseTask(row: unknown): Task {
   return TaskSchema.parse(row);
 }
 
+export function getTimeBlockProposalForAccessToken(
+  accessToken: string,
+  proposalId: string,
+): Promise<TimeBlockProposal>;
+export function getTimeBlockProposalForAccessToken(
+  accessToken: string,
+  proposalId: string,
+  options: { allowMissing: true },
+): Promise<TimeBlockProposal | null>;
 export async function getTimeBlockProposalForAccessToken(
   accessToken: string,
   proposalId: string,
+  options?: { allowMissing: true },
 ) {
   assertServerRuntime();
 
@@ -76,20 +86,23 @@ export async function getTimeBlockProposalForAccessToken(
         value: string,
       ) => {
         single: () => Promise<{ data: unknown; error: unknown }>;
+        maybeSingle: () => Promise<{ data: unknown; error: unknown }>;
       };
     };
   };
 
-  const { data, error } = await query
-    .select(timeBlockProposalColumns)
-    .eq("id", proposalId)
-    .single();
+  const selected = query.select(timeBlockProposalColumns).eq("id", proposalId);
+  const { data, error } = await (options?.allowMissing
+    ? selected.maybeSingle()
+    : selected.single());
 
   if (error) {
     throw new Error(getSupabaseMessage(error));
   }
 
-  return parseTimeBlockProposal(data);
+  return options?.allowMissing && data === null
+    ? null
+    : parseTimeBlockProposal(data);
 }
 
 export async function updateTimeBlockProposalConflictForAccessToken(
@@ -448,6 +461,15 @@ export async function recordGoogleCalendarPlacementForAccessToken(
   });
 
   if (error) {
+    if (
+      typeof error === "object" &&
+      "code" in error &&
+      error.code === "PCA01"
+    ) {
+      throw Object.assign(new Error("Calendar placement closed."), {
+        code: error.code,
+      });
+    }
     throw new Error(getSupabaseMessage(error));
   }
 

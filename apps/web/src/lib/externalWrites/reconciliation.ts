@@ -1,12 +1,21 @@
-import type { ExternalWriteEvent } from "@lifeos/schemas";
-import { ExternalWriteEventSchema } from "@lifeos/schemas";
-import { getGoogleCalendarStoredConnectionForAccessToken } from "@/lib/googleCalendar/server";
 import {
+  type CalendarBlock,
+  type ExternalWriteEvent,
+  ExternalWriteEventSchema,
+  type TimeBlockProposal,
+} from "@lifeos/schemas";
+import {
+  getGoogleCalendarStoredConnectionForAccessToken,
+  type GoogleCalendarStoredConnection,
+} from "@/lib/googleCalendar/server";
+import {
+  buildDeterministicGoogleEventId,
   getGoogleCalendarEventForConnection,
   isSameCalendarInstant,
   matchesApprovedGoogleEvent,
 } from "@/lib/googleCalendar/events";
 import {
+  getCalendarBlockForProposalForAccessToken,
   getTimeBlockProposalForAccessToken,
   recordGoogleCalendarPlacementForAccessToken,
 } from "@/lib/planning/server";
@@ -15,12 +24,13 @@ import {
   requireSupabaseServerUser,
 } from "@/lib/supabase/server";
 import {
-  EXTERNAL_WRITE_FAILURE_INCIDENT_THRESHOLD,
-  EXTERNAL_WRITE_FAILURE_INCIDENT_WINDOW_MS,
-  updateExternalWriteEventResultForAccessToken,
-} from "./server";
+  EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS,
+  isClosedLocalBlock,
+  isEligibleProposalStatus,
+} from "@/lib/externalWrites/calendarApproval";
+import { updateExternalWriteEventResultForAccessToken } from "./server";
 
-export const EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS = 60 * 60 * 1000;
+export { EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS };
 
 const externalWriteEventColumns =
   "id,user_id,area_id,provider,operation,target_type,target_id,request_summary_json,result_summary_json,result_status,error_message,created_at";
@@ -49,8 +59,133 @@ function parseRows(data: unknown): ExternalWriteEvent[] {
   return ExternalWriteEventSchema.array().parse(data ?? []);
 }
 
-function buildDeterministicGoogleEventId(proposalId: string) {
-  return `lifeos${proposalId.replace(/-/g, "").toLowerCase()}`;
+function isOriginalCalendar(
+  audit: ExternalWriteEvent,
+  connection: GoogleCalendarStoredConnection,
+) {
+  const claim = audit.request_summary_json;
+  return (
+    claim !== null &&
+    typeof claim === "object" &&
+    !Array.isArray(claim) &&
+    "calendar_id" in claim &&
+    "claim_connection_id" in claim &&
+    "claim_connected_at" in claim &&
+    claim.calendar_id === connection.calendar_id &&
+    claim.claim_connection_id === connection.id &&
+    isSameCalendarInstant(claim.claim_connected_at, connection.connected_at) &&
+    isSameCalendarInstant(
+      connection.credential_verified_at,
+      connection.connected_at,
+    )
+  );
+}
+
+async function readProposalEvent(accessToken: string, proposalId: string) {
+  const [{ connection }, proposal] = await Promise.all([
+    getGoogleCalendarStoredConnectionForAccessToken(accessToken),
+    getTimeBlockProposalForAccessToken(accessToken, proposalId, {
+      allowMissing: true,
+    }),
+  ]);
+  if (!connection || connection.status !== "connected") return null;
+  const expectedEventId = buildDeterministicGoogleEventId(proposalId);
+  const remote = await getGoogleCalendarEventForConnection({
+    connection,
+    eventId: expectedEventId,
+    supabaseAccessToken: accessToken,
+  });
+  return { connection, proposal, expectedEventId, remote };
+}
+
+async function releaseReason(
+  accessToken: string,
+  audit: ExternalWriteEvent,
+  observation: NonNullable<Awaited<ReturnType<typeof readProposalEvent>>>,
+  now: number,
+) {
+  const { connection, proposal, expectedEventId, remote } = observation;
+  if (!isOriginalCalendar(audit, connection)) return null;
+  if (!proposal) {
+    // A deleted proposal can no longer be retried. Only a durable claim
+    // identifies its original task. A query error never reaches this branch.
+    const claim = audit.request_summary_json;
+    if (
+      !claim ||
+      typeof claim !== "object" ||
+      !("proposal_id" in claim) ||
+      claim.proposal_id !== audit.target_id ||
+      !("claim_task_id" in claim) ||
+      typeof claim.claim_task_id !== "string"
+    )
+      return null;
+  }
+  // Like recovery-only reads, distinguish a 410 or the exact tombstone
+  // from a 404. A moved, unknown or unrelated live event always blocks.
+  if (remote.exists) {
+    return remote.status === "cancelled" &&
+      remote.googleEventId === expectedEventId
+      ? "cancelled"
+      : null;
+  }
+  if (remote.notFound === false) return "cancelled";
+  if (
+    !proposal ||
+    !isEligibleProposalStatus(proposal.status) ||
+    Date.parse(proposal.proposed_start) <= now
+  ) {
+    return "not_retryable";
+  }
+  // The account save can succeed before the audit save fails. The route
+  // refuses to retry an already linked proposal even if Google now says 404.
+  const block = await getCalendarBlockForProposalForAccessToken(
+    accessToken,
+    proposal.id,
+  );
+  return block?.google_event_id === expectedEventId || isClosedLocalBlock(block)
+    ? "not_retryable"
+    : null;
+}
+
+function matchesPlacement(
+  block: CalendarBlock,
+  proposal: TimeBlockProposal,
+  eventId: string,
+) {
+  if (
+    block.user_id !== proposal.user_id ||
+    block.area_id !== proposal.area_id ||
+    block.proposal_id !== proposal.id ||
+    block.task_id !== proposal.task_id ||
+    !isSameCalendarInstant(block.start_at, proposal.proposed_start) ||
+    !isSameCalendarInstant(block.end_at, proposal.proposed_end) ||
+    block.status === "cancelled"
+  ) {
+    return false;
+  }
+  if (block.google_event_id !== null) return block.google_event_id === eventId;
+  return block.status === "scheduled" || block.status === "running";
+}
+
+/** Null means the account refused because the task or its time has closed. */
+async function placeUnlessClosed(
+  accessToken: string,
+  proposalId: string,
+  eventId: string,
+) {
+  try {
+    const placement = await recordGoogleCalendarPlacementForAccessToken(
+      accessToken,
+      proposalId,
+      eventId,
+    );
+    return placement.block;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "PCA01") {
+      return null;
+    }
+    throw error;
+  }
 }
 
 async function readStalePendingExternalWrites(
@@ -78,18 +213,15 @@ async function readStalePendingExternalWrites(
     .select(externalWriteEventColumns)
     .eq("user_id", userId)
     .eq("result_status", "pending")
+    .eq("provider", "google_calendar")
+    .eq("operation", "calendar.events.insert")
+    .eq("target_type", "time_block_proposal")
     .lte("created_at", cutoffIso)
     .order("created_at", { ascending: true });
 
   if (error) throw new Error(getSupabaseMessage(error));
 
-  return parseRows(data).filter(
-    (row) =>
-      row.provider === "google_calendar" &&
-      row.operation === "calendar.events.insert" &&
-      row.target_type === "time_block_proposal" &&
-      row.target_id,
-  );
+  return parseRows(data).filter((row) => row.target_id);
 }
 
 export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
@@ -97,9 +229,9 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
   options: { now?: () => Date } = {},
 ): Promise<ExternalWriteReconciliationResult> {
   const { user } = await requireSupabaseServerUser(accessToken);
+  const now = options.now ? options.now().getTime() : Date.now();
   const cutoffIso = new Date(
-    (options.now ?? (() => new Date()))().getTime() -
-      EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS,
+    now - EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS,
   ).toISOString();
   const pendingRows = await readStalePendingExternalWrites(user.id, cutoffIso);
   const result: ExternalWriteReconciliationResult = {
@@ -109,31 +241,30 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
     succeeded: 0,
   };
 
+  // Retries use the same Google ID. Share one read within this poll only.
+  // Each audit still has its own interval, origin and result transition.
+  const reads = new Map<string, ReturnType<typeof readProposalEvent>>();
   for (const audit of pendingRows) {
     const proposalId = audit.target_id;
     if (!proposalId) continue;
 
     try {
-      const [{ connection }, proposal] = await Promise.all([
-        getGoogleCalendarStoredConnectionForAccessToken(accessToken),
-        getTimeBlockProposalForAccessToken(accessToken, proposalId),
-      ]);
-
-      if (!connection || connection.status !== "connected") {
+      let read = reads.get(proposalId);
+      if (!read) {
+        read = readProposalEvent(accessToken, proposalId);
+        reads.set(proposalId, read);
+      }
+      const observation = await read;
+      if (!observation) {
         result.leftPending += 1;
         continue;
       }
-
-      const expectedEventId = buildDeterministicGoogleEventId(proposalId);
-      const remote = await getGoogleCalendarEventForConnection({
-        connection,
-        eventId: expectedEventId,
-        supabaseAccessToken: accessToken,
-      });
+      const { proposal, expectedEventId, remote } = observation;
 
       // "primary" may now be a different account. A matching private
       // marker proves this insert even if the original claim was lost.
       if (
+        proposal &&
         remote.exists &&
         remote.status !== "cancelled" &&
         remote.lifeosProposalId === proposal.id
@@ -172,69 +303,86 @@ export async function reconcilePendingGoogleCalendarInsertAuditsForAccessToken(
           result.leftPending += 1;
           continue;
         }
-        // Calendar hunt #1: heal with the same one-transaction placement the
-        // create-event route uses, so the task is scheduled as well.
-        const placement = await recordGoogleCalendarPlacementForAccessToken(
+        // An explicit retry may already have saved this placement. Replaying
+        // the placement transaction would set its task back to scheduled.
+        const block = await getCalendarBlockForProposalForAccessToken(
           accessToken,
           proposal.id,
-          expectedEventId,
         );
-        const healedBlock = placement.block;
+        const closedBlock = isClosedLocalBlock(block);
+        if (
+          block &&
+          !closedBlock &&
+          !matchesPlacement(block, proposal, expectedEventId)
+        ) {
+          result.leftPending += 1;
+          continue;
+        }
+        // A live event can arrive after the person replaced or rejected
+        // the proposal, or finished or unplanned its time. Record Google's
+        // success without restoring that time. A later approval can now
+        // explain that the old event still exists.
+        let linkedBlock = block?.google_event_id ? block : null;
+        if (
+          !linkedBlock &&
+          !closedBlock &&
+          isEligibleProposalStatus(proposal.status)
+        ) {
+          linkedBlock = await placeUnlessClosed(
+            accessToken,
+            proposal.id,
+            expectedEventId,
+          );
+        }
 
-        await updateExternalWriteEventResultForAccessToken(
+        const saved = await updateExternalWriteEventResultForAccessToken(
           accessToken,
           audit.id,
           {
             errorMessage: null,
             resultStatus: "succeeded",
             resultSummary: {
-              calendar_block_id: healedBlock.id,
-              google_event_id_stored: true,
+              ...(linkedBlock
+                ? { calendar_block_id: linkedBlock.id }
+                : { follow_up: "proposal_closed" }),
+              google_event_id_stored: Boolean(linkedBlock),
               provider_event_id_present: true,
               reconciled: true,
             },
           },
         );
-        result.succeeded += 1;
+        if (saved.result_status === "succeeded") result.succeeded += 1;
+        else result.leftPending += 1;
       } else {
-        // A miss releases a stale insert only on the exact calendar that
-        // claimed it. A later time still needs a fresh Google absence check.
-        const removed = !remote.exists || remote.status === "cancelled";
-        const claim = audit.request_summary_json;
-        if (
-          !removed ||
-          !connection.connected_at ||
-          !claim ||
-          typeof claim !== "object" ||
-          Array.isArray(claim) ||
-          !("calendar_id" in claim) ||
-          !("claim_connection_id" in claim) ||
-          !("claim_connected_at" in claim) ||
-          claim.calendar_id !== connection.calendar_id ||
-          claim.claim_connection_id !== connection.id ||
-          !isSameCalendarInstant(
-            claim.claim_connected_at,
-            connection.connected_at,
-          )
-        ) {
+        const reason = await releaseReason(
+          accessToken,
+          audit,
+          observation,
+          now,
+        );
+        if (!reason) {
           result.leftPending += 1;
           continue;
         }
-        await updateExternalWriteEventResultForAccessToken(
+        // This is checkable, never proof that the POST was refused. A new
+        // approval must query Google again, then re-claim with exact IDs.
+        const saved = await updateExternalWriteEventResultForAccessToken(
           accessToken,
           audit.id,
           {
-            errorMessage:
-              "Google Calendar reconciliation did not find the remote event.",
+            errorMessage: "Google Calendar did not show the approved event.",
             resultStatus: "failed",
             resultSummary: {
-              google_event_id_stored: false,
+              // A failed audit save can leave a linked block. The negative
+              // Google read tells us nothing about that local link.
               provider_event_id_present: false,
               reconciled: true,
+              release_reason: reason,
             },
           },
         );
-        result.failed += 1;
+        if (saved.result_status === "failed") result.failed += 1;
+        else result.leftPending += 1;
       }
     } catch {
       result.leftPending += 1;
