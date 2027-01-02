@@ -24,10 +24,10 @@ import {
   requireSupabaseServerUser,
 } from "@/lib/supabase/server";
 import {
-  EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS,
   isClosedLocalBlock,
   isEligibleProposalStatus,
-} from "@/lib/externalWrites/calendarApproval";
+} from "@/lib/planning/calendarTask";
+import { EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS } from "@/lib/externalWrites/calendarApproval";
 import { updateExternalWriteEventResultForAccessToken } from "./server";
 
 export { EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS };

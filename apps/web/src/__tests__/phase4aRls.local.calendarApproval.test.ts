@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it } from "vitest";
+import { readGoogleCalendarApproval } from "@/lib/planning/googleCalendarApproval";
 
 // Local-only opt-in, matching phase4aRls.local.test.ts. It runs the real
 // claim_google_calendar_approval RPC and its identity trigger against the
@@ -11,6 +12,8 @@ const areaA = "00000000-0000-4000-8000-000000000101";
 const connectedAt = "2026-05-09T00:00:00.000Z";
 const start = "2026-05-10T16:00:00.000Z";
 const end = "2026-05-10T17:00:00.000Z";
+// These fixtures live on their own day. A later clock would call it history.
+const today = new Date("2026-05-10T00:00:00.000Z");
 
 function loopbackUrl() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "http://127.0.0.1:15431";
@@ -174,6 +177,120 @@ async function withApprovalFixture(
 }
 
 local("calendar approval recovery — exact evidence and origin", () => {
+  it.each(["scheduled", "running"])(
+    "claims and records the same %s rail block once across two tabs",
+    async (status) => {
+      await withApprovalFixture(async (f) => {
+        await must(
+          f.userClient
+            .from("tasks")
+            .update({ status: "scheduled" })
+            .eq("id", f.taskId),
+        );
+        await must(
+          f.userClient
+            .from("time_block_proposals")
+            .update({ status: "accepted" })
+            .eq("id", f.winner),
+        );
+        await f.addBlock(status);
+        await must(
+          f.userClient
+            .from("calendar_blocks")
+            .update({ google_event_id: null })
+            .eq("id", f.blockId),
+        );
+        const read = (
+          phase: Parameters<typeof readGoogleCalendarApproval>[2],
+        ) => readGoogleCalendarApproval(f.userClient, f.winner, phase, today);
+        await expect(read("beforeClaim")).resolves.toMatchObject({
+          blockId: f.blockId,
+        });
+        await expect(
+          readGoogleCalendarApproval(
+            f.userClient,
+            f.sibling,
+            "beforeClaim",
+            today,
+          ),
+        ).rejects.toThrow("already has a time");
+        const first = (await must(f.claim(f.winner))) as { id: string };
+        const retry = (await must(f.claim(f.winner))) as { id: string };
+        expect(first.id).not.toBe(retry.id);
+        await expect(read("beforeGoogle")).resolves.toMatchObject({
+          blockId: f.blockId,
+        });
+        await expect(read("beforePlacement")).resolves.toMatchObject({
+          blockId: f.blockId,
+        });
+        const eventId = "lifeos" + f.winner.replace(/-/g, "");
+        const record = () =>
+          must(
+            f.userClient.rpc("record_google_calendar_placement", {
+              p_proposal_id: f.winner,
+              p_google_event_id: eventId,
+            }),
+          );
+        for (const claim of [first, retry]) {
+          expect(await record()).toMatchObject({
+            block: { id: f.blockId, status, google_event_id: eventId },
+            proposal: { id: f.winner, status: "accepted" },
+            task: { id: f.taskId, status: "scheduled" },
+          });
+          await f.finish(claim.id);
+        }
+        expect(
+          await must(
+            f.userClient
+              .from("calendar_blocks")
+              .select("id,google_event_id,status")
+              .eq("task_id", f.taskId),
+          ),
+        ).toEqual([{ id: f.blockId, google_event_id: eventId, status }]);
+        await expect(read("beforeClaim")).rejects.toThrow(
+          "already has a Google Calendar event",
+        );
+        expect((await f.claim(f.winner)).error?.code).toBe("PCA01");
+      });
+    },
+  );
+
+  it("reads open local blocks and a deleted task through the owner's proposal", async () => {
+    await withApprovalFixture(async (f) => {
+      const read = () =>
+        readGoogleCalendarApproval(
+          f.userClient,
+          f.sibling,
+          "beforeClaim",
+          today,
+        );
+      await must(
+        f.userClient
+          .from("tasks")
+          .update({ status: "active" })
+          .eq("id", f.taskId),
+      );
+      await expect(read()).resolves.toMatchObject({ task: { id: f.taskId } });
+      await f.addBlock("scheduled");
+      await must(
+        f.userClient
+          .from("calendar_blocks")
+          .update({ google_event_id: null })
+          .eq("id", f.blockId),
+      );
+      await expect(read()).rejects.toThrow("already has a time");
+      await must(
+        f.userClient
+          .from("calendar_blocks")
+          .update({ status: "completed" })
+          .eq("id", f.blockId),
+      );
+      await expect(read()).resolves.toMatchObject({ task: { id: f.taskId } });
+      await must(f.userClient.from("tasks").delete().eq("id", f.taskId));
+      await expect(read()).rejects.toThrow("This task is no longer available.");
+    });
+  });
+
   it("keeps a late sender reserved across an old poller's 404 and another tab's absence check", async () => {
     await withApprovalFixture(async (f) => {
       const later = {
@@ -802,6 +919,9 @@ local("calendar approval recovery — exact evidence and origin", () => {
       });
       expect(error).toBeNull();
       const args = claimArgs(f.userId, f.winner, f.taskId, f.connectionId);
+      await expect(
+        readGoogleCalendarApproval(other, f.winner, "beforeClaim", today),
+      ).rejects.toThrow("This proposal is no longer available.");
       expect(
         (await other.rpc("claim_google_calendar_approval", args)).error,
       ).not.toBeNull();

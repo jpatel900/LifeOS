@@ -1,5 +1,8 @@
 import type { GoogleCalendarStoredConnection } from "./server";
+import { buildDeterministicGoogleEventId } from "./eventId";
 import { resolveGoogleCalendarAccessToken } from "./freebusy";
+
+export { buildDeterministicGoogleEventId };
 
 interface GoogleCalendarEventReadParams {
   connection: GoogleCalendarStoredConnection;
@@ -94,9 +97,12 @@ export class GoogleCalendarInsertRejectedError extends Error {
  */
 export class GoogleCalendarExistingEventMismatchError extends Error {
   readonly gone: boolean;
-  constructor(gone = false) {
+  /** Google shows no such event. It may be in another account, or still come. */
+  readonly notFound: boolean;
+  constructor(gone = false, notFound = false) {
     super("The Google Calendar event no longer matches this approval.");
     this.gone = gone;
+    this.notFound = notFound;
     this.name = "GoogleCalendarExistingEventMismatchError";
   }
 }
@@ -160,16 +166,6 @@ function readPrivateExtendedProperty(
 
 export function isLifeOsOwnedGoogleEventId(eventId: string) {
   return /^lifeos[0-9a-f]{32}$/.test(eventId);
-}
-
-export function buildDeterministicGoogleEventId(proposalId: string) {
-  const compactId = proposalId.replace(/-/g, "").toLowerCase();
-
-  if (!/^[0-9a-f]{32}$/.test(compactId)) {
-    throw new Error("Google Calendar event insert requires a proposal UUID.");
-  }
-
-  return `lifeos${compactId}`;
 }
 
 /**
@@ -349,7 +345,10 @@ async function confirmExistingApprovedEvent(params: {
 
   if (response.status === 404 || response.status === 410) {
     // A 404 can also mean that the current connection cannot see the event.
-    throw new GoogleCalendarExistingEventMismatchError(response.status === 410);
+    throw new GoogleCalendarExistingEventMismatchError(
+      response.status === 410,
+      response.status === 404,
+    );
   }
 
   const payload = (await response.json().catch(() => null)) as Record<

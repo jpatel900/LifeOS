@@ -85,6 +85,12 @@ const incidentFailure = z.union([
   }),
 ]);
 
+// A look at Google, or an approval whose event was saved already, closes its
+// row as "failed". No write was tried, so it says nothing about the service.
+const noWriteNeeded = z.object({
+  result_summary_json: z.object({ no_write_needed: z.literal(true) }),
+});
+
 async function applyExternalWriteFailureIncidentRule(row: ExternalWriteEvent) {
   const client = requireSupabaseServiceRoleClient();
   const incidentCode = `${row.provider}:${row.operation}:repeated_failure`;
@@ -120,6 +126,7 @@ async function applyExternalWriteFailureIncidentRule(row: ExternalWriteEvent) {
   }
 
   if (!incidentFailure.safeParse(row).success) return;
+  if (noWriteNeeded.safeParse(row).success) return;
 
   const windowStart = new Date(
     new Date(row.created_at).getTime() -
@@ -153,6 +160,7 @@ async function applyExternalWriteFailureIncidentRule(row: ExternalWriteEvent) {
   const rows = Array.isArray(data) ? data : [];
   let consecutiveFailures = 0;
   for (const item of rows) {
+    if (noWriteNeeded.safeParse(item).success) continue;
     if (!incidentFailure.safeParse(item).success) break;
     consecutiveFailures += 1;
   }

@@ -4,6 +4,11 @@ import { useEffect, useState } from "react";
 import type { Phase2TimeBlockProposal } from "@lifeos/schemas";
 import { isLifeOsOwnedGoogleEventIdShape } from "@/lib/cockpit/googleCalendarBridge";
 import {
+  deviceCalendarTaskRefusal,
+  isBlockOfProposal,
+  isOpenCalendarBlock,
+} from "@/lib/planning/calendarTask";
+import {
   GOOGLE_CALENDAR_NOT_SET_UP,
   GOOGLE_CALENDAR_UNAVAILABLE_HERE,
 } from "@/lib/statusVocabulary";
@@ -30,6 +35,7 @@ type BridgeAvailability =
 interface BridgeNotice {
   tone: "confirm" | "problem";
   message: string;
+  proposalId?: string;
 }
 
 function formatBlockTime(startAt: string) {
@@ -157,36 +163,57 @@ export function GoogleCalendarApprovalBridge({
   // rail is already accepted, so it never showed up as a proposal here and
   // could never reach Google. A rail block with no Google event gets the
   // same explicit approval step, through its own proposal.
+  // Check other days too. The rail shows only today's placements.
   const approvals: {
     proposalId: string;
     title: string;
     startAt: string;
     label: string;
+    refusal: string | null;
   }[] = [
     ...proposals.map(({ proposal, task }) => ({
       proposalId: proposal.id,
       title: task.title,
       startAt: proposal.proposed_start,
       label: "local proposal",
+      refusal: deviceCalendarTaskRefusal(state, task, proposal),
     })),
     ...planned
       .filter(
         (item) =>
           !item.block.google_event_id &&
-          item.block.status === "scheduled" &&
+          isOpenCalendarBlock(item.block) &&
           Boolean(item.block.proposal_id) &&
-          !proposals.some(
-            ({ proposal }) => proposal.id === item.block.proposal_id,
+          !proposals.some(({ proposal }) =>
+            isBlockOfProposal(state, item.block, proposal.id),
           ),
       )
-      .map(({ block, task }) => ({
-        proposalId: block.proposal_id!,
-        title: task.title,
-        startAt: block.start_at,
-        label: "on your plan",
-      })),
+      .map(({ block, task }) => {
+        const proposal = state.timeBlockProposals.find((item) =>
+          isBlockOfProposal(state, block, item.id),
+        );
+        return {
+          proposalId: proposal?.id ?? block.proposal_id!,
+          title: task.title,
+          startAt: block.start_at,
+          label: "on your plan",
+          refusal: proposal
+            ? deviceCalendarTaskRefusal(state, task, proposal)
+            : "This proposal is no longer available.",
+        };
+      }),
   ];
   const writable = availability.status === "ready";
+  const problem =
+    notice?.tone === "problem" ? (
+      <p
+        role="alert"
+        id={notice.proposalId ? `google-error-${notice.proposalId}` : undefined}
+        className="rounded-2xl bg-[var(--amb-sf)] px-4 py-3 text-sm font-semibold text-[var(--amb-fg)]"
+      >
+        {notice.message}
+      </p>
+    ) : null;
   const disabledReason =
     availability.status === "blocked"
       ? availability.reason
@@ -209,6 +236,7 @@ export function GoogleCalendarApprovalBridge({
 
     setPendingWarning(null);
     setNotice({
+      proposalId,
       tone: result.outcome === "created" ? "confirm" : "problem",
       message: result.message,
     });
@@ -241,7 +269,7 @@ export function GoogleCalendarApprovalBridge({
           decision.
         </p>
       ) : null}
-      {approvals.map(({ proposalId, title, startAt, label }) => (
+      {approvals.map(({ proposalId, title, startAt, label, refusal }) => (
         <div
           key={proposalId}
           className="rounded-2xl border border-[var(--ln)] bg-[var(--sf2)] p-4"
@@ -251,7 +279,16 @@ export function GoogleCalendarApprovalBridge({
             {proposalDayPrefix(startAt)}
             {formatBlockTime(startAt)} · {label}
           </p>
-          {pendingWarning?.proposalId === proposalId ? (
+          {refusal ? (
+            <p
+              id={`google-refusal-${proposalId}`}
+              className="mt-2 text-sm text-[var(--mut)]"
+            >
+              {refusal}
+            </p>
+          ) : null}
+          {notice?.proposalId === proposalId ? problem : null}
+          {!refusal && pendingWarning?.proposalId === proposalId ? (
             <div className="mt-3 grid gap-2">
               <p className="text-sm font-semibold text-[var(--amb-fg)]">
                 {pendingWarning.message}
@@ -269,11 +306,18 @@ export function GoogleCalendarApprovalBridge({
             <button
               type="button"
               aria-label={`Approve Google event for ${title}`}
-              disabled={!writable || busyId !== null}
+              aria-describedby={
+                refusal
+                  ? `google-refusal-${proposalId}`
+                  : problem && notice?.proposalId === proposalId
+                    ? `google-error-${proposalId}`
+                    : undefined
+              }
+              disabled={!!refusal || !writable || busyId !== null}
               onClick={() => void handleApprove(proposalId, false)}
               className={cn(
                 "mt-3 min-h-[44px] touch-manipulation rounded-full px-4 text-sm font-bold",
-                writable && busyId === null
+                !refusal && writable && busyId === null
                   ? "bg-[var(--acc)] text-[var(--on-acc)]"
                   : "cursor-not-allowed bg-[var(--sf3)] text-[var(--fnt)]",
               )}
@@ -331,11 +375,9 @@ export function GoogleCalendarApprovalBridge({
           {notice.message}
         </p>
       ) : null}
-      {notice?.tone === "problem" ? (
-        <p className="rounded-2xl bg-[var(--amb-sf)] px-4 py-3 text-sm font-semibold text-[var(--amb-fg)]">
-          {notice.message}
-        </p>
-      ) : null}
+      {approvals.some((item) => item.proposalId === notice?.proposalId)
+        ? null
+        : problem}
     </div>
   );
 }

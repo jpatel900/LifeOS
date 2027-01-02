@@ -524,6 +524,58 @@ describe("external write audit helpers", () => {
     );
   });
 
+  const look = {
+    result_status: "failed",
+    result_summary_json: {
+      no_write_needed: true,
+      provider_event_created: false,
+    },
+  };
+  const failure = { result_status: "failed", result_summary_json: {} };
+  it.each([
+    ["three looks", look, [look, look, look], 0],
+    ["a failure after two looks", failure, [failure, look, look], 0],
+    ["a look after three failures", look, [look, failure, failure, failure], 0],
+    [
+      "three failures with a look in between",
+      failure,
+      [failure, look, failure, failure],
+      1,
+    ],
+  ])(
+    "counts only attempts that needed a write as failures: %s",
+    async (_name, latest, history, incidents) => {
+      const insert = vi.fn().mockResolvedValue({ error: null });
+      const order = vi.fn().mockResolvedValue({ data: history, error: null });
+      const chain = { eq: vi.fn(), gte: vi.fn().mockReturnValue({ order }) };
+      chain.eq.mockReturnValue(chain);
+      const single = vi
+        .fn()
+        .mockResolvedValue({ data: { ...auditRow, ...latest }, error: null });
+      const row = { eq: vi.fn(), select: vi.fn().mockReturnValue({ single }) };
+      row.eq.mockReturnValue(row);
+      mocks.requireSupabaseServiceRoleClient.mockReturnValue({
+        from: (table: string) =>
+          table === "health_incidents"
+            ? { insert }
+            : {
+                select: vi.fn().mockReturnValue(chain),
+                update: vi.fn().mockReturnValue(row),
+              },
+      });
+      await updateExternalWriteEventResultForAccessToken(
+        "supabase-access-token",
+        auditRow.id,
+        {
+          errorMessage: "Synthetic",
+          resultStatus: "failed",
+          resultSummary: latest.result_summary_json,
+        },
+      );
+      expect(insert).toHaveBeenCalledTimes(incidents);
+    },
+  );
+
   it("opens incidents only after three consecutive failures and closes them on success", async () => {
     const insertIncident = vi.fn().mockResolvedValue({ error: null });
     const incidentEq = makeIncidentEq();

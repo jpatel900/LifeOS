@@ -13,29 +13,30 @@ import {
   isSameCalendarInstant,
   resolveGoogleCalendarWriteAccessToken,
 } from "@/lib/googleCalendar/events";
-import {
-  EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS,
-  isClosedLocalBlock,
-  isEligibleProposalStatus,
-} from "@/lib/externalWrites/calendarApproval";
+import { EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS } from "@/lib/externalWrites/calendarApproval";
 import {
   claimGoogleCalendarApprovalForAccessToken,
   type CalendarAbsenceAttempt,
   updateExternalWriteEventResultForAccessToken,
 } from "@/lib/externalWrites/server";
+import { recordGoogleCalendarPlacementForAccessToken } from "@/lib/planning/server";
 import {
-  getCalendarBlockForProposalForAccessToken,
-  getTaskForAccessToken,
-  getTimeBlockProposalForAccessToken,
-  recordGoogleCalendarPlacementForAccessToken,
-} from "@/lib/planning/server";
+  CalendarEventAlreadySaved,
+  CalendarTaskConflict,
+  readGoogleCalendarApproval,
+} from "@/lib/planning/googleCalendarApproval";
 import {
   isGoogleCalendarRouteAuthFailure,
   isRequestValidationError,
   logGoogleCalendarRouteFailure,
 } from "@/lib/googleCalendar/routeErrors";
+import {
+  OLDER_GOOGLE_EVENT,
+  TIME_CHANGED_MEANWHILE,
+} from "@/lib/planning/calendarTask";
 import { GOOGLE_EVENT_UNCONFIRMED } from "@/lib/statusVocabulary";
 import { requireSupabaseServerUser } from "@/lib/supabase/server";
+import { isKnownTimeZone, openPlacementSince } from "@/lib/workflow/planStatus";
 
 function readBearerToken(request: Request) {
   const authorization = request.headers.get("authorization");
@@ -60,17 +61,24 @@ function safeErrorMessage(error: unknown) {
   return "Google Calendar event could not be created.";
 }
 
-function mapCreateEventFailure(error: unknown) {
-  if (
-    error &&
-    typeof error === "object" &&
+/** The account refused the claim. `checkableAttempts` is set by the claim. */
+function isApprovalConflict(error: unknown): error is Error & {
+  checkableAttempts?: CalendarAbsenceAttempt[];
+  heldByEarlierConnection?: unknown;
+} {
+  return (
+    error instanceof Error &&
     "code" in error &&
     error.code === "CALENDAR_APPROVAL_CONFLICT"
-  ) {
-    const held =
-      "heldByEarlierConnection" in error
-        ? error.heldByEarlierConnection
-        : false;
+  );
+}
+
+function mapCreateEventFailure(error: unknown) {
+  if (error instanceof CalendarTaskConflict) {
+    return { status: 409, error: error.message };
+  }
+  if (isApprovalConflict(error)) {
+    const held = error.heldByEarlierConnection;
     if (held === "finished" || held === "pending") {
       const lock =
         held === "finished"
@@ -85,7 +93,7 @@ function mapCreateEventFailure(error: unknown) {
       return {
         status: 409,
         error:
-          "LifeOS couldn’t check an earlier approval for this task, so nothing was sent to Google Calendar. Try again in a moment. You can still plan this task in LifeOS.",
+          "LifeOS couldn’t check an earlier approval for this task, so it sent nothing this time. Try again in a moment. You can still plan this task in LifeOS.",
       };
     }
     return {
@@ -99,8 +107,9 @@ function mapCreateEventFailure(error: unknown) {
   if (error instanceof GoogleCalendarExistingEventMismatchError) {
     return {
       status: 409,
-      error:
-        "This event was moved or cancelled in Google Calendar after you approved it, so LifeOS did not save that time. Check the event in Google Calendar before you approve another time.",
+      error: error.notFound
+        ? "LifeOS couldn’t find this event in Google Calendar just now. Check Google Calendar before you approve a different time."
+        : "This event was moved or cancelled in Google Calendar after you approved it, so LifeOS did not save that time. Check the event in Google Calendar before you approve a different time.",
     };
   }
   // #670: the raw message is only inspected to pick a status; the client
@@ -128,14 +137,6 @@ function mapCreateEventFailure(error: unknown) {
     };
   }
 
-  if (/already has a google calendar event|duplicate/i.test(rawMessage)) {
-    return {
-      status: 409,
-      error:
-        "This proposal already has a Google Calendar event. Duplicate event creation is blocked.",
-    };
-  }
-
   logGoogleCalendarRouteFailure("google-calendar/create-event", error);
 
   return {
@@ -145,21 +146,37 @@ function mapCreateEventFailure(error: unknown) {
   };
 }
 
+const TIME_NOT_IN_ACCOUNT =
+  "The time you approved is not the one in your account. Wait a moment and approve again. If this message comes back, reload the page and check the time.";
+
+const READ_ONLY_CHECK =
+  "This attempt only read Google Calendar. An earlier attempt keeps its own result.";
+
 // Only this attempt is known not to have created an event. Earlier attempts
 // still require their own evidence before another time can be approved.
 async function closeUnsentAttempt(
   accessToken: string,
   auditId: string,
   errorMessage: string,
+  /** It only looked, or the event was saved already. Nothing went wrong. */
+  noWriteNeeded: boolean,
 ) {
   await updateExternalWriteEventResultForAccessToken(accessToken, auditId, {
     errorMessage,
     resultStatus: "failed",
     resultSummary: {
+      ...(noWriteNeeded ? { no_write_needed: true } : {}),
       google_event_id_stored: false,
       provider_event_created: false,
     },
-  }).catch(() => null);
+  }).catch((error) => {
+    // The person's answer stays the same. The row stays pending, and until it
+    // is settled it reserves the other times of this task.
+    logGoogleCalendarRouteFailure(
+      "google-calendar/create-event close attempt",
+      error,
+    );
+  });
 }
 
 export async function POST(request: Request) {
@@ -187,10 +204,12 @@ export async function POST(request: Request) {
   }
 
   let auditEventId: string | null = null;
-  let awaitingInsert = false;
+  let providerAttempted = false;
+  // Recovery only reads Google. It can never have created an event.
+  const recoverOnly = request.headers.get("X-LifeOS-Recover-Only") === "1";
 
   try {
-    const { user } = await requireSupabaseServerUser(accessToken);
+    const { client, user } = await requireSupabaseServerUser(accessToken);
     const body = await request.json().catch(() => null);
     const input = CreateGoogleCalendarEventInputSchema.parse(body);
     const { connection } =
@@ -236,6 +255,29 @@ export async function POST(request: Request) {
       );
     }
 
+    const today = openPlacementSince(
+      new Date(Date.now()),
+      input.timezone,
+      input.approved_start,
+    );
+    // The approved times carry their own offset, so UTC names the same moment.
+    const timezone = isKnownTimeZone(input.timezone) ? input.timezone : "UTC";
+    const isApprovedTime = (start: string, end: string) =>
+      isSameCalendarInstant(input.approved_start, start) &&
+      isSameCalendarInstant(input.approved_end, end);
+    const readApproval = (phase: "beforeClaim" | "beforeGoogle") =>
+      readGoogleCalendarApproval(client, input.proposal_id, phase, today).catch(
+        (error) => {
+          // "Done" is only true for the time that the person sees.
+          if (
+            error instanceof CalendarEventAlreadySaved &&
+            !isApprovedTime(error.block.start_at, error.block.end_at)
+          )
+            throw new CalendarTaskConflict(TIME_NOT_IN_ACCOUNT);
+          throw error;
+        },
+      );
+    const proposal = await readApproval("beforeClaim");
     if (
       !connection.first_write_warning_acknowledged_at &&
       !input.acknowledge_first_write_warning
@@ -251,40 +293,12 @@ export async function POST(request: Request) {
       );
     }
 
-    const proposal = await getTimeBlockProposalForAccessToken(
-      accessToken,
-      input.proposal_id,
-    );
-
-    if (!isEligibleProposalStatus(proposal.status)) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error:
-            "Only proposed, edited, or accepted local proposals can create Google Calendar events.",
-        },
-        { status: 409 },
-      );
-    }
-
     // Calendar hunt #4: Google gets exactly the time the person approved.
     // A local "Move later" that has not reached the account yet would
     // otherwise send the account's older time.
-    if (
-      !isSameCalendarInstant(input.approved_start, proposal.proposed_start) ||
-      !isSameCalendarInstant(input.approved_end, proposal.proposed_end)
-    ) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error:
-            "The time you approved isn't saved to your account yet. Wait a moment for it to reach your account, then approve again.",
-        },
-        { status: 409 },
-      );
-    }
+    if (!isApprovedTime(proposal.proposed_start, proposal.proposed_end))
+      throw new CalendarTaskConflict(TIME_NOT_IN_ACCOUNT);
 
-    const recoverOnly = request.headers.get("X-LifeOS-Recover-Only") === "1";
     if (!recoverOnly && !(Date.parse(proposal.proposed_start) > Date.now())) {
       return NextResponse.json(
         {
@@ -294,51 +308,6 @@ export async function POST(request: Request) {
         { status: 409 },
       );
     }
-
-    const existingBlock = await getCalendarBlockForProposalForAccessToken(
-      accessToken,
-      proposal.id,
-    );
-
-    if (isClosedLocalBlock(existingBlock)) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error:
-            "This time is no longer on your plan. Choose a new time in Plan, then press “Approve Google event”.",
-        },
-        { status: 409 },
-      );
-    }
-
-    if (existingBlock?.google_event_id) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error:
-            "This proposal already has a Google Calendar event. Duplicate event creation is blocked.",
-        },
-        { status: 409 },
-      );
-    }
-
-    // The atomic claim owns sibling exclusion and stale-block recovery.
-    // An early local-block check would hide provider absence from that path.
-
-    const task = proposal.task_id
-      ? await getTaskForAccessToken(accessToken, proposal.task_id)
-      : null;
-    if (task && ["done", "dropped", "archived"].includes(task.status)) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error:
-            "This task is closed. Reopen it before approving a calendar event.",
-        },
-        { status: 409 },
-      );
-    }
-    const title = task?.title ?? "LifeOS time block";
 
     if (
       !connection.first_write_warning_acknowledged_at &&
@@ -374,30 +343,55 @@ export async function POST(request: Request) {
         proposal_id: proposal.id,
         proposed_end: proposal.proposed_end,
         proposed_start: proposal.proposed_start,
-        timezone: input.timezone,
-        title_source: task ? "task.title" : "fallback",
+        timezone,
+        title_source: "task.title",
       },
       userId: user.id,
+    };
+    const requireUnchanged = (current: typeof proposal) => {
+      if (
+        current.task_id !== proposal.task_id ||
+        current.blockId !== proposal.blockId ||
+        !isSameCalendarInstant(
+          current.proposed_start,
+          proposal.proposed_start,
+        ) ||
+        !isSameCalendarInstant(current.proposed_end, proposal.proposed_end)
+      )
+        throw new CalendarTaskConflict(TIME_CHANGED_MEANWHILE);
+    };
+    const claimApproval = async (absentAttemptIds?: string[]) => {
+      try {
+        return await claimGoogleCalendarApprovalForAccessToken(accessToken, {
+          ...claim,
+          ...(absentAttemptIds ? { absentAttemptIds } : {}),
+        });
+      } catch (error) {
+        // The task can finish, or another tab can save the event, after the
+        // read above. The account gives one conflict for that and for another
+        // approval, so look once more before naming the reason.
+        if (isApprovalConflict(error) && !error.checkableAttempts?.length) {
+          const latest = await readApproval("beforeClaim").catch((reason) => {
+            if (reason instanceof CalendarTaskConflict) throw reason;
+            return null;
+          });
+          if (latest) requireUnchanged(latest);
+        }
+        throw error;
+      }
     };
     const claimStarted = performance.now();
     let auditEvent;
     try {
-      auditEvent = await claimGoogleCalendarApprovalForAccessToken(
-        accessToken,
-        claim,
-      );
+      auditEvent = await claimApproval();
     } catch (error) {
       // A finished sibling attempt still reserves this task. Ask Google: if
       // every originating event is gone, ask the RPC to revalidate the exact
       // checked attempts. Any newer pending or finished attempt still blocks.
-      const checkable =
-        error &&
-        typeof error === "object" &&
-        "checkableAttempts" in error &&
-        Array.isArray(error.checkableAttempts)
-          ? (error.checkableAttempts as CalendarAbsenceAttempt[])
-          : [];
-      if (!checkable.length) throw error;
+      const checkable = isApprovalConflict(error)
+        ? error.checkableAttempts
+        : undefined;
+      if (!checkable?.length) throw error;
       // "primary" alone does not identify a Google account. Require every
       // attempt to originate from this exact connection generation/calendar.
       if (
@@ -424,42 +418,41 @@ export async function POST(request: Request) {
           providerAccessToken,
           supabaseAccessToken: accessToken,
         });
-        if (!gone) {
-          return NextResponse.json(
-            {
-              ok: false,
-              error:
-                "Check the original Google Calendar. If the earlier event is still there and you want to change times, cancel that event first. Then press “Approve Google event” for the new time in Plan.",
-            },
-            { status: 409 },
-          );
-        }
+        if (gone) continue;
+        // "Cancel Google event" exists only for a block that is still open.
+        throw new CalendarTaskConflict(
+          proposal.task.calendar_blocks.some(
+            (block) => block.google_event_id && block.proposal_id === siblingId,
+          )
+            ? OLDER_GOOGLE_EVENT
+            : "An earlier event for this task is still on Google Calendar. If you want the new time, cancel that event first in Google Calendar, then approve again.",
+        );
       }
-      auditEvent = await claimGoogleCalendarApprovalForAccessToken(
-        accessToken,
-        {
-          ...claim,
-          absentAttemptIds: checkable.map((attempt) => attempt.auditId),
-        },
+      auditEvent = await claimApproval(
+        checkable.map((attempt) => attempt.auditId),
       );
     }
     auditEventId = auditEvent.id;
 
-    // A stalled claim reply can arrive after reconciliation has released it.
-    // Never start a POST that late, or after the approved start has passed.
+    // A token refresh, absence check or competing tab may have taken time.
+    // The claim freezes the proposal identity, not the task's status.
+    const current = await readApproval("beforeGoogle");
+    requireUnchanged(current);
+    // The claim reply or the read above can be slow, and reconciliation may
+    // have released the claim. Never start a POST that late, or after the
+    // approved start has passed.
     if (
       !recoverOnly &&
       (performance.now() - claimStarted >=
         EXTERNAL_WRITE_RECONCILIATION_PENDING_AFTER_MS ||
-        Date.parse(proposal.proposed_start) <= Date.now())
+        Date.parse(current.proposed_start) <= Date.now())
     ) {
-      const error =
-        "This approval took too long. Reopen Plan, choose a future time and press “Approve Google event” again.";
-      await closeUnsentAttempt(accessToken, auditEventId, error);
-      return NextResponse.json({ ok: false, error }, { status: 409 });
+      throw new CalendarTaskConflict(
+        "This approval took too long. Reopen Plan, choose a future time and press “Approve Google event” again.",
+      );
     }
 
-    awaitingInsert = !recoverOnly;
+    providerAttempted = true;
     const insertResult = await insertGoogleCalendarEventForConnection({
       recoverOnly,
       connection,
@@ -470,10 +463,9 @@ export async function POST(request: Request) {
       proposedStart: proposal.proposed_start,
       providerAccessToken,
       supabaseAccessToken: accessToken,
-      timezone: input.timezone,
-      title,
+      timezone,
+      title: current.task.title,
     });
-    awaitingInsert = false;
 
     // Calendar hunt #6: from here on the Google write HAS happened. Nothing
     // below may log it as failed or tell the person their calendar is
@@ -514,7 +506,7 @@ export async function POST(request: Request) {
           ok: false,
           google_event_created: true,
           error: closed
-            ? "The event was created after this plan closed. Please check Google Calendar and remove it there if you no longer need it."
+            ? "The event was created after this plan closed or changed. Please check Google Calendar and remove it there if you no longer need it."
             : "The event is on your Google Calendar, but LifeOS couldn't finish saving it here. Approve it again to finish — that won't add a second event.",
         },
         { status: closed ? 409 : 502 },
@@ -550,20 +542,46 @@ export async function POST(request: Request) {
       task: placement.task,
     });
   } catch (error) {
+    // The first answer was lost, or another tab was faster. The event is saved
+    // and this attempt sent nothing, so the page only has to load it. Google
+    // was not asked, so the page must not say that the event is there now.
+    if (error instanceof CalendarEventAlreadySaved && !providerAttempted) {
+      if (auditEventId)
+        await closeUnsentAttempt(
+          accessToken,
+          auditEventId,
+          error.message,
+          true,
+        );
+      return NextResponse.json({
+        ok: true,
+        google_event_already_saved: true,
+        block: error.block,
+        google_event_id: error.block.google_event_id,
+      });
+    }
     const failure = mapCreateEventFailure(error);
 
-    // The pending claim is already durable. A lost response, timeout, 5xx
-    // or inconclusive recovery read cannot establish that Google refused it.
+    // The pending claim is already durable. A lost response, timeout or 5xx
+    // cannot establish that Google refused an insert. A read-only attempt sent
+    // none, so it never stays pending. The first attempt keeps its own row.
+    const mayHaveInserted = providerAttempted && !recoverOnly;
     const gone =
       error instanceof GoogleCalendarExistingEventMismatchError && error.gone;
     if (
       auditEventId &&
-      (error instanceof GoogleCalendarInsertRejectedError || gone)
+      (!mayHaveInserted ||
+        error instanceof GoogleCalendarInsertRejectedError ||
+        gone)
     ) {
-      await closeUnsentAttempt(accessToken, auditEventId, failure.error);
+      await closeUnsentAttempt(
+        accessToken,
+        auditEventId,
+        providerAttempted && recoverOnly ? READ_ONLY_CHECK : failure.error,
+        recoverOnly,
+      );
     } else if (
       auditEventId &&
-      awaitingInsert &&
       !(error instanceof GoogleCalendarExistingEventMismatchError)
     ) {
       await updateExternalWriteEventResultForAccessToken(
@@ -577,16 +595,17 @@ export async function POST(request: Request) {
       ).catch(() => null);
     }
 
+    const unconfirmed =
+      providerAttempted &&
+      failure.status === 502 &&
+      !(error instanceof GoogleCalendarInsertRejectedError);
     return NextResponse.json(
       {
         ok: false,
         ...(gone ? { google_event_gone: true } : {}),
-        error:
-          auditEventId &&
-          failure.status === 502 &&
-          !(error instanceof GoogleCalendarInsertRejectedError)
-            ? GOOGLE_EVENT_UNCONFIRMED
-            : failure.error,
+        // A tab from before this flag still compares the text.
+        ...(unconfirmed ? { google_event_unconfirmed: true } : {}),
+        error: unconfirmed ? GOOGLE_EVENT_UNCONFIRMED : failure.error,
       },
       { status: failure.status },
     );

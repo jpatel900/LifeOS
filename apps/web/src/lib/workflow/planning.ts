@@ -1,4 +1,9 @@
 import { deviceTaskMinutes } from "../planning/taskMinutes";
+import {
+  approvalTimeChanged,
+  deviceCalendarTaskRefusal,
+  isBlockOfProposal,
+} from "../planning/calendarTask";
 import { draftedProposalId } from "./localIds";
 import { needsPlacement } from "./planStatus";
 import {
@@ -361,32 +366,20 @@ export function applyGoogleCalendarWriteResult(
   const proposal = state.timeBlockProposals.find(
     (item) => item.id === proposalId,
   );
-  if (
-    !proposal ||
-    !["proposed", "edited", "accepted"].includes(proposal.status) ||
-    (approved &&
-      (approved.user_id !== proposal.user_id ||
-        approved.task_id !== proposal.task_id ||
-        approved.proposed_start !== proposal.proposed_start ||
-        approved.proposed_end !== proposal.proposed_end))
-  ) {
+  if (!proposal || (approved && approvalTimeChanged(approved, proposal))) {
     return state;
   }
 
   const task = state.tasks.find((item) => item.id === proposal.task_id);
+  // A success reply can arrive after this device closed or moved the task, or
+  // after another tab saved it. Mirroring it twice must not supersede
+  // proposals made since that save.
+  // A rail approval attaches to its existing block, including a running one.
+  if (deviceCalendarTaskRefusal(state, task, proposal)) return state;
   const updatedAt = nowIso();
-  const existingBlock = state.calendarBlocks.find(
-    (block) => block.proposal_id === proposal.id,
+  const existingBlock = state.calendarBlocks.find((block) =>
+    isBlockOfProposal(state, block, proposal.id),
   );
-  // The response may outlive an unplan, a completion or another tab's save.
-  // Mirroring it twice must not supersede proposals made since that save.
-  if (
-    (task && ["done", "dropped", "archived"].includes(task.status)) ||
-    existingBlock?.google_event_id ||
-    (existingBlock && !["scheduled", "running"].includes(existingBlock.status))
-  ) {
-    return state;
-  }
   const block: Phase2MockCalendarBlock = existingBlock
     ? {
         ...existingBlock,

@@ -7,13 +7,16 @@ import {
   type TimeBlockProposal,
 } from "@lifeos/schemas";
 import { requireSupabaseServerUser } from "@/lib/supabase/server";
+import { isSameCalendarInstant } from "@/lib/googleCalendar/events";
+import {
+  CalendarTaskConflict,
+  readGoogleCalendarApproval,
+} from "./googleCalendarApproval";
 
 const timeBlockProposalColumns =
   "id,user_id,area_id,task_id,proposed_start,proposed_end,rationale_json,conflict_flag,conflict_details_json,status,created_at";
 const calendarBlockColumns =
   "id,user_id,area_id,proposal_id,task_id,google_event_id,start_at,end_at,status,created_at,updated_at";
-const taskColumns =
-  "id,user_id,area_id,project_id,source_capture_item_id,title,description,status,priority_score,priority_confidence,task_type,is_reversible,energy_type,estimated_minutes_low,estimated_minutes_high,due_at,definition_of_done,first_tiny_step,created_at,updated_at";
 
 interface TimeBlockProposalConflictDetails {
   all_day_contexts?: {
@@ -141,36 +144,6 @@ export async function updateTimeBlockProposalConflictForAccessToken(
   }
 
   return parseTimeBlockProposal(data);
-}
-
-export async function getTaskForAccessToken(
-  accessToken: string,
-  taskId: string,
-) {
-  assertServerRuntime();
-
-  const { client } = await requireSupabaseServerUser(accessToken);
-  const query = client.from("tasks") as unknown as {
-    select: (columns: string) => {
-      eq: (
-        column: string,
-        value: string,
-      ) => {
-        single: () => Promise<{ data: unknown; error: unknown }>;
-      };
-    };
-  };
-
-  const { data, error } = await query
-    .select(taskColumns)
-    .eq("id", taskId)
-    .single();
-
-  if (error) {
-    throw new Error(getSupabaseMessage(error));
-  }
-
-  return parseTask(data);
 }
 
 export async function getCalendarBlockForProposalForAccessToken(
@@ -455,6 +428,42 @@ export async function recordGoogleCalendarPlacementForAccessToken(
     }
   ).rpc.bind(client);
 
+  // Google may have taken long enough for the task to close. Check here
+  // so recovery of a lost reply also cannot knowingly reopen a task.
+  try {
+    // The event exists and its time was checked before sending. Recovery
+    // does not know the person's day, so only a time still ahead can stop it.
+    await readGoogleCalendarApproval(
+      client,
+      proposalId,
+      "beforePlacement",
+      new Date(Date.now()),
+    );
+  } catch (error) {
+    if (!(error instanceof CalendarTaskConflict)) throw error;
+    // The first save may have committed before its reply was lost. Return
+    // that exact receipt without running the scheduling RPC a second time.
+    const block = await getCalendarBlockForProposalForAccessToken(
+      accessToken,
+      proposalId,
+    );
+    if (!block || block.google_event_id !== googleEventId) throw error;
+    const proposal = await getTimeBlockProposalForAccessToken(
+      accessToken,
+      proposalId,
+    );
+    if (
+      proposal.status !== "accepted" ||
+      !proposal.task_id ||
+      block.proposal_id !== proposalId ||
+      block.task_id !== proposal.task_id ||
+      !isSameCalendarInstant(block.start_at, proposal.proposed_start) ||
+      !isSameCalendarInstant(block.end_at, proposal.proposed_end)
+    ) {
+      throw error;
+    }
+    return { block, proposal, task: null };
+  }
   const { data, error } = await rpc("record_google_calendar_placement", {
     p_proposal_id: proposalId,
     p_google_event_id: googleEventId,

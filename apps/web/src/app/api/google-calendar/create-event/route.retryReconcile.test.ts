@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   getGoogleCalendarStoredConnectionForAccessToken: vi.fn(),
   getTaskForAccessToken: vi.fn(),
   getTimeBlockProposalForAccessToken: vi.fn(),
+  readApproval: vi.fn(),
   recordGoogleCalendarPlacementForAccessToken: vi.fn(),
   requireSupabaseServerUser: vi.fn(),
   requireSupabaseServiceRoleClient: vi.fn(),
@@ -68,6 +69,7 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import { reconcilePendingGoogleCalendarInsertAuditsForAccessToken } from "@/lib/externalWrites/reconciliation";
+import { GOOGLE_EVENT_UNCONFIRMED } from "@/lib/statusVocabulary";
 import { POST } from "./route";
 
 const user = { id: "550e8400-e29b-41d4-a716-446655440001" };
@@ -89,6 +91,12 @@ const proposal = {
   created_at: "2026-05-10T15:00:00.000Z",
 };
 const EVENT_ID = `lifeos${proposal.id.replace(/-/g, "")}`;
+const task = {
+  id: proposal.task_id,
+  title: "Synthetic task",
+  status: "active",
+  calendar_blocks: [],
+};
 const connection = {
   id: "550e8400-e29b-41d4-a716-446655440901",
   user_id: user.id,
@@ -232,6 +240,14 @@ function placementAt(start: string, end: string) {
   };
 }
 
+function placeOnRail() {
+  const saved = placementAt(T1_START, T1_END);
+  const rail = { ...saved.block, google_event_id: null };
+  mocks.getTimeBlockProposalForAccessToken.mockResolvedValue(saved.proposal);
+  mocks.getCalendarBlockForProposalForAccessToken.mockResolvedValue(rail);
+  return rail;
+}
+
 /** First approval: Google creates the event, the account save fails. */
 async function firstApprovalWithAccountSaveFailure() {
   mocks.recordGoogleCalendarPlacementForAccessToken.mockRejectedValueOnce(
@@ -263,7 +279,32 @@ describe("create-event retry after a partial success (W3-16 #2)", () => {
     mocks.resolveGoogleCalendarAccessToken.mockResolvedValue(
       "google-access-token",
     );
-    mocks.requireSupabaseServerUser.mockResolvedValue({ user });
+    mocks.readApproval.mockImplementation(async (id: string) => {
+      const saved = await mocks.getTimeBlockProposalForAccessToken(null, id);
+      const owner = await mocks.getTaskForAccessToken();
+      const own = await mocks.getCalendarBlockForProposalForAccessToken();
+      return {
+        data: {
+          ...saved,
+          proposal_blocks: own ? [own] : [],
+          task: {
+            status: own ? "scheduled" : "active",
+            ...owner,
+            calendar_blocks: own ? [own] : [],
+          },
+        },
+        error: null,
+      };
+    });
+    const client = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: (_column: string, id: string) => ({
+        in: vi.fn().mockReturnThis(),
+        maybeSingle: () => mocks.readApproval(id),
+      }),
+    };
+    mocks.requireSupabaseServerUser.mockResolvedValue({ client, user });
     mocks.getGoogleCalendarStoredConnectionForAccessToken.mockResolvedValue({
       connection,
     });
@@ -291,12 +332,146 @@ describe("create-event retry after a partial success (W3-16 #2)", () => {
     };
   });
 
-  it.each(["cancelled", "moved"])(
-    "reports only a confirmed cancellation on recovery (%s)",
+  it.each([false, true])(
+    "recovers the same rail block after a lost Google reply (read-only: %s)",
+    async (recoverOnly) => {
+      const rail = placeOnRail();
+      vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+        await google.fetchImpl(url, init);
+        throw new Error("Lost reply");
+      });
+      const unclear = await POST(approveRequest());
+      expect(unclear.status).toBe(502);
+      // The flag is for a page of now, the words also for an older open tab.
+      expect(await unclear.json()).toEqual({
+        ok: false,
+        google_event_unconfirmed: true,
+        error: GOOGLE_EVENT_UNCONFIRMED,
+      });
+      expect(google.events.size).toBe(1);
+      const [, , audit] =
+        mocks.updateExternalWriteEventResultForAccessToken.mock.calls[0]!;
+      expect(audit.resultSummary).not.toHaveProperty("provider_event_created");
+
+      vi.stubGlobal("fetch", google.fetchImpl);
+      const retry = approveRequest();
+      if (recoverOnly) retry.headers.set("X-LifeOS-Recover-Only", "1");
+      const response = await POST(retry);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        block: { id: rail.id, google_event_id: EVENT_ID },
+      });
+      expect(google.events.size).toBe(1);
+      expect(google.requests.map(({ method }) => method)).toEqual(
+        recoverOnly ? ["POST", "GET"] : ["POST", "POST", "GET"],
+      );
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("converges on one Google event when two tabs approve the same rail block", async () => {
+    const rail = placeOnRail();
+    // Neither tab sees the other tab's account save before its final check.
+    const replies = await Promise.all([
+      POST(approveRequest()),
+      POST(approveRequest()),
+    ]);
+    for (const response of replies) {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        block: { id: rail.id, google_event_id: EVENT_ID },
+      });
+    }
+    expect(google.events.size).toBe(1);
+    expect(google.requests.map(({ method }) => method)).toEqual([
+      "POST",
+      "POST",
+      "GET",
+    ]);
+  });
+
+  it.each([false, true])(
+    "stops a rail retry when another proposal now holds the time (read-only: %s)",
+    async (recoverOnly) => {
+      const rail = placeOnRail();
+      await firstApprovalWithAccountSaveFailure();
+      mocks.recordGoogleCalendarPlacementForAccessToken.mockClear();
+      mocks.readApproval.mockResolvedValue({
+        data: {
+          ...proposal,
+          status: "accepted",
+          proposal_blocks: [],
+          task: {
+            ...task,
+            status: "scheduled",
+            calendar_blocks: [
+              { ...rail, proposal_id: "550e8400-e29b-41d4-a716-446655440502" },
+            ],
+          },
+        },
+        error: null,
+      });
+      const retry = approveRequest();
+      if (recoverOnly) retry.headers.set("X-LifeOS-Recover-Only", "1");
+      expect((await POST(retry)).status).toBe(409);
+      expect(google.requests.map(({ method }) => method)).toEqual(["POST"]);
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    "keeps a finished task closed after a lost Google reply (read-only retry: %s)",
+    async (recoverOnly) => {
+      vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+        await google.fetchImpl(url, init);
+        throw new Error("Lost reply");
+      });
+      expect((await POST(approveRequest())).status).toBe(502);
+      expect(google.events.size).toBe(1);
+      const [, , audit] =
+        mocks.updateExternalWriteEventResultForAccessToken.mock.calls[0]!;
+      expect(audit.resultSummary).not.toHaveProperty("provider_event_created");
+
+      vi.stubGlobal("fetch", google.fetchImpl);
+      mocks.readApproval.mockResolvedValue({
+        data: {
+          ...proposal,
+          proposal_blocks: [],
+          task: { ...task, status: "done" },
+        },
+        error: null,
+      });
+      const retry = approveRequest();
+      if (recoverOnly) retry.headers.set("X-LifeOS-Recover-Only", "1");
+      const response = await POST(retry);
+
+      expect(response.status).toBe(409);
+      expect((await response.json()).error).toBe(
+        "This task is already finished. To plan more work on it, add a new task.",
+      );
+      expect(google.requests.map(({ method }) => method)).toEqual(["POST"]);
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["cancelled", "moved", "not found", "unreadable"])(
+    "closes a read-only recovery and reports only a confirmed cancellation (%s)",
     async (change) => {
       await firstApprovalWithAccountSaveFailure();
       if (change === "cancelled") google.cancel();
-      else google.moveTo(T2_START, T2_END);
+      else if (change === "moved") google.moveTo(T2_START, T2_END);
+      else if (change === "not found") google.events.clear();
+      else
+        google.fetchImpl.mockImplementationOnce(async (url, init) => {
+          google.requests.push({ method: init?.method ?? "GET", url });
+          return new Response(null, { status: 503 });
+        });
       const retryId = "550e8400-e29b-41d4-a716-446655440702";
       mocks.claimGoogleCalendarApprovalForAccessToken.mockResolvedValueOnce({
         id: retryId,
@@ -306,31 +481,57 @@ describe("create-event retry after a partial success (W3-16 #2)", () => {
       const request = approveRequest();
       request.headers.set("X-LifeOS-Recover-Only", "1");
       const response = await POST(request);
-      expect(response.status).toBe(409);
-      expect((await response.json()).google_event_gone === true).toBe(
-        change === "cancelled",
-      );
-      if (change === "cancelled") {
-        expect(update).toHaveBeenCalledTimes(1);
-        expect(update).toHaveBeenCalledWith(
-          expect.any(String),
-          retryId,
-          expect.objectContaining({
-            resultStatus: "failed",
-            resultSummary: expect.objectContaining({
-              provider_event_created: false,
-            }),
+      const body = await response.json();
+      expect(response.status).toBe(change === "unreadable" ? 502 : 409);
+      expect(body.google_event_gone === true).toBe(change === "cancelled");
+      // "Another time" can also mean "once more".
+      if (change === "moved" || change === "not found")
+        expect(body.error).toContain("before you approve a different time");
+      // Nobody moved it, and nobody may say that it was never there.
+      if (change === "not found")
+        expect(body.error).toContain("couldn’t find this event");
+      // The first send is still unclear to the person. Only this read is over.
+      if (change === "unreadable")
+        expect(body.error).toBe(GOOGLE_EVENT_UNCONFIRMED);
+      // A pending row would reserve every other time of the task.
+      expect(update).toHaveBeenCalledExactlyOnceWith(
+        expect.any(String),
+        retryId,
+        expect.objectContaining({
+          resultStatus: "failed",
+          resultSummary: expect.objectContaining({
+            no_write_needed: true,
+            provider_event_created: false,
           }),
-        );
-      } else {
-        expect(update).not.toHaveBeenCalled();
-      }
+        }),
+      );
       expect(google.requests.map(({ method }) => method)).toEqual([
         "POST",
         "GET",
       ]);
     },
   );
+
+  it("logs a read-only attempt that could not be closed", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await firstApprovalWithAccountSaveFailure();
+      google.cancel();
+      log.mockClear();
+      mocks.updateExternalWriteEventResultForAccessToken.mockRejectedValue(
+        new Error("account unavailable"),
+      );
+      const request = approveRequest();
+      request.headers.set("X-LifeOS-Recover-Only", "1");
+      expect((await POST(request)).status).toBe(409);
+      expect(log).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("close attempt failed"),
+        expect.any(Error),
+      );
+    } finally {
+      log.mockRestore();
+    }
+  });
 
   it("sends just one insert for one approval even if its successful answer is lost", async () => {
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {

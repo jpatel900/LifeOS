@@ -8,7 +8,7 @@ import {
   planLatestActiveTask,
   workflowSeed,
 } from "@/__tests__/helpers/workflowReachability";
-import { selectTasksToPlace } from "./planStatus";
+import { openPlacementSince, selectTasksToPlace } from "./planStatus";
 
 /**
  * C2-S2 — "what is left to place?" has ONE answer, wherever it is asked.
@@ -105,6 +105,54 @@ const TO_PLACE_SURFACES: ReadonlyArray<{
         .plan,
   },
 ];
+
+// The server asks for the person's day. Its own clock can be a day away.
+it.each([
+  ["America/Toronto", "2026-05-09T02:00:00.500Z", "2026-05-08T04:00:00.000Z"],
+  ["Asia/Kolkata", "2026-05-09T20:00:00Z", "2026-05-09T18:30:00.000Z"],
+  // The clock went forward, and back, between midnight and now.
+  ["America/Toronto", "2026-03-08T16:00:00Z", "2026-03-08T05:00:00.000Z"],
+  ["America/Toronto", "2026-11-01T17:00:00Z", "2026-11-01T04:00:00.000Z"],
+  // Here the clock goes back from 1:00 to midnight, and forward at midnight.
+  ["America/Havana", "2026-11-01T17:00:00Z", "2026-11-01T04:00:00.000Z"],
+  ["America/Havana", "2026-03-08T16:00:00Z", "2026-03-08T05:00:00.000Z"],
+  // Here it goes back from midnight to 23:00, still the day before.
+  ["Africa/Cairo", "2026-10-30T10:00:00Z", "2026-10-29T22:00:00.000Z"],
+  // Here it goes forward from 23:00 to midnight.
+  ["America/Nuuk", "2026-03-29T12:00:00Z", "2026-03-29T01:00:00.000Z"],
+])("starts the day of %s at %s", (timeZone, now, midnight) => {
+  expect(openPlacementSince(new Date(now), timeZone).toISOString()).toBe(
+    midnight,
+  );
+});
+
+// A zone the server does not know. The browser still writes its own offset.
+it.each([
+  ["2026-05-09T10:00:00-04:00", "2026-05-08T04:00:00.000Z"],
+  ["2026-05-09T10:00:00.5+05:30", "2026-05-08T18:30:00.000Z"],
+  ["2026-05-09T10:00:00-0400", "2026-05-08T04:00:00.000Z"],
+  ["2026-05-09T10:00:00Z", "2026-05-09T00:00:00.000Z"],
+  // The day start that the placement branch sends.
+  ["2026-05-08T00:00:00-04:00", "2026-05-08T04:00:00.000Z"],
+])("starts an unknown zone's day by the offset of %s", (written, midnight) => {
+  expect(
+    openPlacementSince(
+      new Date("2026-05-09T02:00:00Z"),
+      "Etc/Unknown",
+      written,
+    ).toISOString(),
+  ).toBe(midnight);
+});
+
+// The browser writes the offset of now. The start lies behind a clock change.
+it.each([
+  ["2026-10-31T12:00:00Z", "2026-11-02T11:00:00-04:00", "2026-10-31T04:00Z"],
+  ["2026-11-02T12:00:00Z", "2026-11-03T10:00:00-05:00", "2026-11-02T05:00Z"],
+])("finds the day of %s by the offset of %s", (now, written, midnight) => {
+  expect(
+    openPlacementSince(new Date(now), "Etc/Unknown", written).getTime(),
+  ).toBe(Date.parse(midnight));
+});
 
 describe("what is left to place has one answer (C2-S2)", () => {
   it.each(TO_PLACE_SURFACES.map((s) => [s.name, s] as const))(

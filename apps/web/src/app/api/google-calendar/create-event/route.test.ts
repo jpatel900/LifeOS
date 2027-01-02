@@ -13,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   getGoogleCalendarConfig: vi.fn(),
   getGoogleCalendarStoredConnectionForAccessToken: vi.fn(),
   getTaskForAccessToken: vi.fn(),
+  readApproval: vi.fn(),
+  rpc: vi.fn(),
   getTimeBlockProposalForAccessToken: vi.fn(),
   insertGoogleCalendarEventForConnection: vi.fn(),
   resolveGoogleCalendarWriteAccessToken: vi.fn(),
@@ -106,6 +108,18 @@ const proposal = {
   status: "proposed" as const,
   created_at: "2026-05-10T15:00:00.000Z",
 };
+const task = {
+  id: proposal.task_id,
+  title: "Call dentist tomorrow",
+  status: "active",
+  calendar_blocks: [],
+};
+const approval = {
+  proposal_id: proposal.id,
+  approved: true,
+  approved_start: proposal.proposed_start,
+  approved_end: proposal.proposed_end,
+};
 const block = {
   id: "550e8400-e29b-41d4-a716-446655440601",
   user_id: user.id,
@@ -118,6 +132,18 @@ const block = {
   status: "scheduled" as const,
   created_at: "2026-05-10T15:30:00.000Z",
   updated_at: "2026-05-10T15:30:00.000Z",
+};
+const rail = { ...block, google_event_id: null };
+const otherTime = {
+  ...rail,
+  id: "550e8400-e29b-41d4-a716-446655440602",
+  proposal_id: "550e8400-e29b-41d4-a716-446655440502",
+};
+const railApproval = {
+  ...proposal,
+  status: "accepted",
+  proposal_blocks: [rail],
+  task: { ...task, status: "scheduled", calendar_blocks: [rail] },
 };
 const connection = {
   id: "550e8400-e29b-41d4-a716-446655440901",
@@ -184,7 +210,55 @@ describe("google-calendar create-event route", () => {
       redirectUri: "http://localhost:3000/api/google-calendar/callback",
       tokenEncryptionKey: "token-encryption-key",
     });
-    mocks.requireSupabaseServerUser.mockResolvedValue({ user });
+    // Feed the original row fixtures into the joined approval read. A
+    // successful absence claim retires the stale sibling in that transaction.
+    mocks.readApproval.mockImplementation(async (id: string) => {
+      const saved = await mocks.getTimeBlockProposalForAccessToken(null, id);
+      const owner = await mocks.getTaskForAccessToken(null, saved.task_id);
+      const own = await mocks.getCalendarBlockForProposalForAccessToken(
+        null,
+        id,
+      );
+      const sibling =
+        await mocks.findGoogleBackedScheduledBlockForTaskForAccessToken(
+          null,
+          saved.task_id,
+        );
+      const retired =
+        mocks.claimGoogleCalendarApprovalForAccessToken.mock.calls.some(
+          ([, claim]) => claim.absentAttemptIds?.length,
+        );
+      return {
+        ...saved,
+        proposal_blocks: own ? [own] : [],
+        task: {
+          ...owner,
+          // A Google time leaves its task "scheduled", also once retired.
+          status: own || sibling ? "scheduled" : "active",
+          calendar_blocks: [own, !retired && sibling].filter(Boolean),
+        },
+      };
+    });
+    const client = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: (column: string, id: string) => ({
+        in: vi.fn().mockReturnThis(),
+        maybeSingle: async () => ({
+          data:
+            column === "proposal_id"
+              ? await mocks.getCalendarBlockForProposalForAccessToken(null, id)
+              : { proposal_blocks: [], ...(await mocks.readApproval(id)) },
+          error: null,
+        }),
+        single: async () => ({
+          data: await mocks.getTimeBlockProposalForAccessToken(null, id),
+          error: null,
+        }),
+      }),
+      rpc: mocks.rpc,
+    };
+    mocks.requireSupabaseServerUser.mockResolvedValue({ client, user });
     mocks.getGoogleCalendarStoredConnectionForAccessToken.mockResolvedValue({
       connection,
     });
@@ -226,6 +300,599 @@ describe("google-calendar create-event route", () => {
     return () => {
       clock.mockRestore();
     };
+  });
+
+  describe("stale task approvals", () => {
+    it("never guesses the time for an older client that omitted it", async () => {
+      mocks.readApproval.mockResolvedValue(railApproval);
+      const response = await POST(
+        request({ proposal_id: proposal.id, approved: true }),
+      );
+      expect(response.status).toBe(400);
+      expect(mocks.readApproval).not.toHaveBeenCalled();
+      expect(
+        mocks.claimGoogleCalendarApprovalForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.insertGoogleCalendarEventForConnection,
+      ).not.toHaveBeenCalled();
+    });
+
+    async function expectRefusal(reason: string) {
+      const response = await POST(request(approval));
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ ok: false, error: reason });
+      expect(
+        mocks.acknowledgeGoogleCalendarFirstWriteWarningForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.resolveGoogleCalendarWriteAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.claimGoogleCalendarApprovalForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.insertGoogleCalendarEventForConnection,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).not.toHaveBeenCalled();
+    }
+
+    it.each([
+      [
+        "done",
+        "This task is already finished. To plan more work on it, add a new task.",
+      ],
+      ...["backlog", "blocked", "draft"].map((status) => [
+        status,
+        "This task is not on today’s list. If you put it off, press “Move to today” in Plan first.",
+      ]),
+      ["dropped", "This task was dropped."],
+      ["archived", "This task was archived."],
+    ])("refuses a stale approval for %s", async (status, reason) => {
+      mocks.readApproval.mockResolvedValue({
+        ...proposal,
+        task: { ...task, status },
+      });
+      await expectRefusal(reason);
+    });
+
+    it("refuses a proposal detached by deleting its task", async () => {
+      mocks.getGoogleCalendarStoredConnectionForAccessToken.mockResolvedValue({
+        connection: {
+          ...connection,
+          first_write_warning_acknowledged_at: null,
+        },
+      });
+      mocks.readApproval.mockResolvedValue({
+        ...proposal,
+        task_id: null,
+        task: null,
+      });
+      await expectRefusal("This task is no longer available.");
+    });
+
+    it("refuses a task that disappeared after reading the proposal", async () => {
+      mocks.readApproval.mockResolvedValue({ ...proposal, task: null });
+      await expectRefusal("This task is no longer available.");
+    });
+
+    it("respects an open local block even if the task still says active", async () => {
+      mocks.readApproval.mockResolvedValue({
+        ...proposal,
+        task: {
+          ...task,
+          calendar_blocks: [{ ...rail, proposal_id: null }],
+        },
+      });
+      await expectRefusal("This task already has a time.");
+    });
+
+    // A session that ended partial, skipped or missed, and a cancelled Google
+    // event, close the block and leave the task "scheduled" in the account.
+    it.each(["active", "scheduled"])(
+      "approves a new proposal for a task marked %s that has no open time",
+      async (status) => {
+        mocks.readApproval.mockResolvedValue({
+          ...proposal,
+          task: { ...task, status },
+        });
+        const response = await POST(request(approval));
+        expect(response.status).toBe(200);
+        expect(
+          mocks.insertGoogleCalendarEventForConnection,
+        ).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each(["scheduled", "running"])(
+      "refuses a new proposal beside another proposal's %s time",
+      async (status) => {
+        mocks.readApproval.mockResolvedValue({
+          ...proposal,
+          task: {
+            ...task,
+            status: "scheduled",
+            calendar_blocks: [{ ...otherTime, status }],
+          },
+        });
+        await expectRefusal("This task already has a time.");
+      },
+    );
+
+    it.each(["scheduled", "running"])(
+      "refuses another proposal's %s time even when the times match",
+      async (status) => {
+        const other = { ...otherTime, status };
+        mocks.readApproval.mockResolvedValue({
+          ...railApproval,
+          task: { ...railApproval.task, calendar_blocks: [rail, other] },
+        });
+        await expectRefusal("This task already has a time.");
+      },
+    );
+
+    describe("with an unfinished time from late last night", () => {
+      // 11:30 PM on 8 May in Toronto. In UTC it is already 9 May, today.
+      const lastNight = {
+        ...rail,
+        id: "550e8400-e29b-41d4-a716-446655440602",
+        proposal_id: "550e8400-e29b-41d4-a716-446655440502",
+        start_at: "2026-05-09T03:30:00Z",
+        end_at: "2026-05-09T04:30:00Z",
+      };
+      const again = {
+        "on the rail": {
+          ...railApproval,
+          task: { ...railApproval.task, calendar_blocks: [rail, lastNight] },
+        },
+        "as a proposal": {
+          ...proposal,
+          task: { ...task, status: "scheduled", calendar_blocks: [lastNight] },
+        },
+      };
+
+      it.each(["on the rail", "as a proposal"] as const)(
+        "approves the new time %s",
+        async (place) => {
+          const planning = await vi.importActual<
+            typeof import("@/lib/planning/server")
+          >("@/lib/planning/server");
+          mocks.recordGoogleCalendarPlacementForAccessToken.mockImplementationOnce(
+            planning.recordGoogleCalendarPlacementForAccessToken,
+          );
+          mocks.rpc.mockResolvedValue({
+            data: { proposal: { ...proposal, status: "accepted" }, block },
+            error: null,
+          });
+          mocks.readApproval.mockResolvedValue(again[place]);
+
+          const response = await POST(
+            request({ ...approval, timezone: "America/Toronto" }),
+          );
+          expect(response.status).toBe(200);
+          expect(
+            mocks.insertGoogleCalendarEventForConnection,
+          ).toHaveBeenCalledTimes(1);
+          expect(mocks.rpc).toHaveBeenCalledTimes(1);
+        },
+      );
+
+      it("still counts it where that hour is today", async () => {
+        mocks.readApproval.mockResolvedValue(again["on the rail"]);
+        await expectRefusal("This task already has a time.");
+      });
+
+      it("still counts it when the browser does not know its time zone", async () => {
+        mocks.readApproval.mockResolvedValue(again["on the rail"]);
+        const response = await POST(
+          request({ ...approval, timezone: "Etc/Unknown" }),
+        );
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({
+          ok: false,
+          error: "This task already has a time.",
+        });
+      });
+
+      it("lets it go by the browser's own offset when the zone is unknown", async () => {
+        mocks.readApproval.mockResolvedValue(again["on the rail"]);
+        const response = await POST(
+          request({
+            ...approval,
+            approved_start: "2026-05-10T12:00:00-04:00",
+            timezone: "Etc/Unknown",
+          }),
+        );
+        expect(response.status).toBe(200);
+      });
+
+      it("never ignores an old time that is on Google", async () => {
+        const onGoogle = { ...lastNight, google_event_id: "older-event" };
+        mocks.readApproval.mockResolvedValue({
+          ...railApproval,
+          task: { ...railApproval.task, calendar_blocks: [rail, onGoogle] },
+        });
+        const response = await POST(
+          request({ ...approval, timezone: "America/Toronto" }),
+        );
+        expect(response.status).toBe(409);
+        expect((await response.json()).error).toContain(
+          "Press “Cancel Google event” for it",
+        );
+        expect(
+          mocks.insertGoogleCalendarEventForConnection,
+        ).not.toHaveBeenCalled();
+      });
+    });
+
+    it.each(["done", "dropped", "archived"])(
+      "refuses a rail block when the task is %s, even on an old client",
+      async (status) => {
+        mocks.readApproval.mockResolvedValue({
+          ...railApproval,
+          task: { ...railApproval.task, status },
+        });
+        const response = await POST(request(approval));
+        expect(response.status).toBe(409);
+        expect(
+          mocks.claimGoogleCalendarApprovalForAccessToken,
+        ).not.toHaveBeenCalled();
+        expect(
+          mocks.insertGoogleCalendarEventForConnection,
+        ).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      { start_at: "2026-05-10T16:15:00Z" },
+      { end_at: "2026-05-10T17:00:00.000001Z" },
+    ])("refuses a rail block moved on another device (%j)", async (change) => {
+      const moved = { ...rail, ...change };
+      mocks.readApproval.mockResolvedValue({
+        ...railApproval,
+        proposal_blocks: [moved],
+        task: { ...railApproval.task, calendar_blocks: [moved] },
+      });
+      await expectRefusal(
+        "This block moved, so check the time before approving again.",
+      );
+    });
+
+    it.each(["cancelled", "completed", "missed"])(
+      "refuses a %s block even if its task is still scheduled",
+      async (status) => {
+        mocks.readApproval.mockResolvedValue({
+          ...railApproval,
+          proposal_blocks: [{ ...rail, status }],
+          task: { ...railApproval.task, calendar_blocks: [] },
+        });
+        await expectRefusal(
+          "This time is no longer on your plan. Choose a new time in Plan, then press “Approve Google event”.",
+        );
+      },
+    );
+
+    it("refuses an accepted proposal that lost its block", async () => {
+      mocks.readApproval.mockResolvedValue({
+        ...railApproval,
+        proposal_blocks: [],
+        task,
+      });
+      await expectRefusal(
+        "This time is no longer on your plan. Choose a new time in Plan, then press “Approve Google event”.",
+      );
+    });
+
+    it("refuses a rail block detached from its task", async () => {
+      mocks.readApproval.mockResolvedValue({
+        ...railApproval,
+        proposal_blocks: [{ ...rail, task_id: null }],
+        task: { ...railApproval.task, calendar_blocks: [] },
+      });
+      await expectRefusal(
+        "This time is no longer on your plan. Choose a new time in Plan, then press “Approve Google event”.",
+      );
+    });
+
+    it.each([
+      { start_at: "2026-05-10T16:15:00Z" },
+      { end_at: "2026-05-10T17:30:00Z" },
+      { id: "550e8400-e29b-41d4-a716-446655440602" },
+      { google_event_id: "event-saved-in-another-tab" },
+      { status: "completed" },
+    ])(
+      "stops an unsent rail claim if its block changes (%j)",
+      async (change) => {
+        const changed = { ...rail, ...change };
+        mocks.readApproval
+          .mockResolvedValueOnce(railApproval)
+          .mockResolvedValue({
+            ...railApproval,
+            proposal_blocks: [changed],
+            task: { ...railApproval.task, calendar_blocks: [changed] },
+          });
+
+        const response = await POST(request(approval));
+        expect(response.status).toBe(409);
+        expect(
+          mocks.insertGoogleCalendarEventForConnection,
+        ).not.toHaveBeenCalled();
+        expect(
+          mocks.updateExternalWriteEventResultForAccessToken,
+        ).toHaveBeenCalledWith(
+          "supabase-access-token",
+          expect.any(String),
+          expect.objectContaining({
+            resultStatus: "failed",
+            resultSummary: expect.objectContaining({
+              provider_event_created: false,
+            }),
+          }),
+        );
+      },
+    );
+
+    it("records a running block at the same instant with the real placement helper", async () => {
+      const planning = await vi.importActual<
+        typeof import("@/lib/planning/server")
+      >("@/lib/planning/server");
+      const running = {
+        ...rail,
+        status: "running",
+        start_at: "2026-05-10T12:00:00-04:00",
+      };
+      mocks.readApproval.mockResolvedValue({
+        ...railApproval,
+        proposal_blocks: [running],
+        task: { ...railApproval.task, calendar_blocks: [running] },
+      });
+      mocks.rpc.mockResolvedValue({
+        data: {
+          proposal: { ...proposal, status: "accepted" },
+          block: { ...running, google_event_id: block.google_event_id },
+          task: null,
+        },
+        error: null,
+      });
+      mocks.recordGoogleCalendarPlacementForAccessToken.mockImplementationOnce(
+        planning.recordGoogleCalendarPlacementForAccessToken,
+      );
+      const response = await POST(request(approval));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        block: {
+          id: rail.id,
+          status: "running",
+          google_event_id: "google-event-1",
+        },
+      });
+      expect(mocks.rpc).toHaveBeenCalledTimes(1);
+      expect(mocks.rpc).toHaveBeenCalledWith(
+        "record_google_calendar_placement",
+        {
+          p_proposal_id: proposal.id,
+          p_google_event_id: block.google_event_id,
+        },
+      );
+    });
+
+    it.each(["done", "dropped", "archived", "moved", "detached"])(
+      "keeps the successful Google audit if the rail task changes during the insert (%s)",
+      async (change) => {
+        const planning = await vi.importActual<
+          typeof import("@/lib/planning/server")
+        >("@/lib/planning/server");
+        mocks.readApproval.mockResolvedValue(railApproval);
+        mocks.recordGoogleCalendarPlacementForAccessToken.mockImplementationOnce(
+          planning.recordGoogleCalendarPlacementForAccessToken,
+        );
+        mocks.insertGoogleCalendarEventForConnection.mockImplementationOnce(
+          async () => {
+            const moved = { ...rail, end_at: "2026-05-10T17:30:00Z" };
+            const changed =
+              change === "moved"
+                ? {
+                    proposal_blocks: [moved],
+                    task: { ...railApproval.task, calendar_blocks: [moved] },
+                  }
+                : change === "detached"
+                  ? { task_id: null, task: null }
+                  : { task: { ...railApproval.task, status: change } };
+            mocks.readApproval.mockResolvedValue({
+              ...railApproval,
+              ...changed,
+            });
+            return { googleEventId: block.google_event_id };
+          },
+        );
+
+        const response = await POST(request(approval));
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({
+          google_event_created: true,
+          error: expect.stringContaining("created after this plan closed"),
+        });
+        expect(mocks.rpc).not.toHaveBeenCalled();
+        expect(
+          mocks.updateExternalWriteEventResultForAccessToken,
+        ).toHaveBeenCalledWith(
+          "supabase-access-token",
+          expect.any(String),
+          expect.objectContaining({
+            resultStatus: "succeeded",
+            resultSummary: expect.objectContaining({
+              follow_up: "proposal_closed",
+              provider_event_id_present: true,
+            }),
+          }),
+        );
+      },
+    );
+
+    it.each([
+      { ...proposal, task: { ...task, status: "done" } },
+      {
+        ...proposal,
+        task: { ...task, status: "scheduled", calendar_blocks: [otherTime] },
+      },
+      { ...proposal, task_id: null, task: null },
+      { ...proposal, status: "superseded", task },
+    ])("rechecks after another tab changes the plan (%#)", async (row) => {
+      mocks.claimGoogleCalendarApprovalForAccessToken.mockImplementationOnce(
+        async () => {
+          mocks.readApproval.mockResolvedValue(row);
+          return { id: "this-attempt" };
+        },
+      );
+
+      const response = await POST(request(approval));
+      expect(response.status).toBe(409);
+      expect(
+        mocks.insertGoogleCalendarEventForConnection,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.recordGoogleCalendarPlacementForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).toHaveBeenCalledWith(
+        "supabase-access-token",
+        "this-attempt",
+        expect.objectContaining({
+          resultStatus: "failed",
+          resultSummary: expect.objectContaining({
+            provider_event_created: false,
+          }),
+        }),
+      );
+    });
+
+    it.each([false, true])(
+      "releases the attempt if the last read before Google fails (read-only: %s)",
+      async (recoverOnly) => {
+        mocks.claimGoogleCalendarApprovalForAccessToken.mockImplementationOnce(
+          async () => {
+            mocks.readApproval.mockRejectedValue(new Error("Lost connection"));
+            return { id: "this-attempt" };
+          },
+        );
+        const sent = request(approval);
+        if (recoverOnly) sent.headers.set("X-LifeOS-Recover-Only", "1");
+        const response = await POST(sent);
+        expect(response.status).toBe(502);
+        // Nothing left LifeOS, so this is not an unclear send.
+        expect((await response.json()).error).toContain("is unchanged");
+        expect(
+          mocks.insertGoogleCalendarEventForConnection,
+        ).not.toHaveBeenCalled();
+        expect(
+          mocks.updateExternalWriteEventResultForAccessToken,
+        ).toHaveBeenCalledExactlyOnceWith(
+          "supabase-access-token",
+          "this-attempt",
+          expect.objectContaining({
+            resultStatus: "failed",
+            resultSummary: expect.objectContaining({
+              provider_event_created: false,
+            }),
+          }),
+        );
+      },
+    );
+
+    it("names a closed plan with the database's own code", async () => {
+      const planning = await vi.importActual<
+        typeof import("@/lib/planning/server")
+      >("@/lib/planning/server");
+      mocks.readApproval.mockResolvedValue({
+        ...proposal,
+        task: { ...task, status: "done" },
+      });
+      // The recovery job settles the audit by this code. Without it, the
+      // confirmed event stays pending and keeps the task reserved.
+      await expect(
+        planning.recordGoogleCalendarPlacementForAccessToken(
+          "supabase-access-token",
+          proposal.id,
+          "google-event-1",
+        ),
+      ).rejects.toMatchObject({ code: "PCA01" });
+      expect(mocks.rpc).not.toHaveBeenCalled();
+    });
+
+    it("returns a matching saved receipt without rescheduling after a lost reply", async () => {
+      const planning = await vi.importActual<
+        typeof import("@/lib/planning/server")
+      >("@/lib/planning/server");
+      const accepted = { ...proposal, status: "accepted" };
+      mocks.readApproval.mockResolvedValue({
+        ...accepted,
+        task: { ...task, status: "done" },
+      });
+      mocks.getCalendarBlockForProposalForAccessToken.mockResolvedValue(block);
+      mocks.getTimeBlockProposalForAccessToken.mockResolvedValue(accepted);
+      const recover = (eventId: string) =>
+        planning.recordGoogleCalendarPlacementForAccessToken(
+          "supabase-access-token",
+          proposal.id,
+          eventId,
+        );
+
+      await expect(recover(block.google_event_id)).resolves.toEqual({
+        block,
+        proposal: accepted,
+        task: null,
+      });
+      await expect(recover("another-event")).rejects.toThrow(
+        "already finished",
+      );
+      expect(mocks.rpc).not.toHaveBeenCalled();
+    });
+
+    it("preserves a Google success without reopening work finished during the insert", async () => {
+      const planning = await vi.importActual<
+        typeof import("@/lib/planning/server")
+      >("@/lib/planning/server");
+      mocks.recordGoogleCalendarPlacementForAccessToken.mockImplementationOnce(
+        planning.recordGoogleCalendarPlacementForAccessToken,
+      );
+      mocks.insertGoogleCalendarEventForConnection.mockImplementationOnce(
+        async () => {
+          mocks.readApproval.mockResolvedValue({
+            ...proposal,
+            task: { ...task, status: "done" },
+          });
+          return { googleEventId: "google-event-1" };
+        },
+      );
+
+      const response = await POST(request(approval));
+      expect(response.status).toBe(409);
+      const body = await response.json();
+      expect(body).toMatchObject({
+        ok: false,
+        google_event_created: true,
+        error: expect.stringContaining("created after this plan closed"),
+      });
+      // LifeOS shows no such event, so it has no button for it either.
+      expect(body.error).toContain("check Google Calendar and remove it there");
+      expect(mocks.rpc).not.toHaveBeenCalled();
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).toHaveBeenCalledWith(
+        "supabase-access-token",
+        expect.any(String),
+        expect.objectContaining({
+          resultStatus: "succeeded",
+          resultSummary: expect.objectContaining({
+            follow_up: "proposal_closed",
+            provider_event_id_present: true,
+          }),
+        }),
+      );
+    });
   });
 
   it("refuses a late first attempt but forwards recovery as read-only", async () => {
@@ -368,9 +1035,22 @@ describe("google-calendar create-event route", () => {
       ).not.toHaveBeenCalled();
     });
 
-    it.each(["scheduled", "running"])(
-      "lets the atomic claim reconcile a stale %s sibling block",
-      async (status) => {
+    it.each([
+      ["scheduled", "a proposal"],
+      ["running", "a proposal"],
+      ["scheduled", "a rail block"],
+    ])(
+      "lets the atomic claim reconcile a stale %s sibling block for %s",
+      async (status, place) => {
+        if (place === "a rail block") {
+          mocks.getTimeBlockProposalForAccessToken.mockResolvedValue({
+            ...proposal,
+            status: "accepted",
+          });
+          mocks.getCalendarBlockForProposalForAccessToken.mockResolvedValue(
+            rail,
+          );
+        }
         mocks.findGoogleBackedScheduledBlockForTaskForAccessToken.mockResolvedValue(
           {
             ...block,
@@ -534,23 +1214,31 @@ describe("google-calendar create-event route", () => {
       ).toHaveBeenCalledTimes(1);
     });
 
-    it("keeps refusing when the sibling's event still exists on Google", async () => {
-      mocks.claimGoogleCalendarApprovalForAccessToken.mockRejectedValue(
-        conflict(),
-      );
-      mocks.isProposalEventGoneFromGoogle.mockResolvedValue(false);
-      const response = await approve();
-      expect(response.status).toBe(409);
-      expect((await response.json()).error).toContain(
-        "cancel that event first",
-      );
-      expect(
-        mocks.claimGoogleCalendarApprovalForAccessToken,
-      ).toHaveBeenCalledTimes(1);
-      expect(
-        mocks.insertGoogleCalendarEventForConnection,
-      ).not.toHaveBeenCalled();
-    });
+    it.each([
+      ["on the plan", "Press “Cancel Google event” for it"],
+      ["not on the plan", "cancel that event first"],
+    ])(
+      "keeps refusing when the sibling's event still exists on Google and is %s",
+      async (place, step) => {
+        if (place === "on the plan")
+          mocks.findGoogleBackedScheduledBlockForTaskForAccessToken.mockResolvedValue(
+            { ...block, proposal_id: sibling },
+          );
+        mocks.claimGoogleCalendarApprovalForAccessToken.mockRejectedValue(
+          conflict(),
+        );
+        mocks.isProposalEventGoneFromGoogle.mockResolvedValue(false);
+        const response = await approve();
+        expect(response.status).toBe(409);
+        expect((await response.json()).error).toContain(step);
+        expect(
+          mocks.claimGoogleCalendarApprovalForAccessToken,
+        ).toHaveBeenCalledTimes(1);
+        expect(
+          mocks.insertGoogleCalendarEventForConnection,
+        ).not.toHaveBeenCalled();
+      },
+    );
 
     it("does not ask Google when the conflict names nothing checkable", async () => {
       mocks.claimGoogleCalendarApprovalForAccessToken.mockRejectedValue(
@@ -1004,6 +1692,20 @@ describe("google-calendar create-event route", () => {
     );
   });
 
+  it("creates the event when the browser does not know its time zone", async () => {
+    const response = await POST(
+      request({ ...approval, timezone: "Etc/Unknown" }),
+    );
+    expect(response.status).toBe(200);
+    // Google refuses a zone that it does not know.
+    expect(mocks.insertGoogleCalendarEventForConnection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        proposedStart: proposal.proposed_start,
+        timezone: "UTC",
+      }),
+    );
+  });
+
   it("keeps the original claim pending when Google might have received the write", async () => {
     mocks.insertGoogleCalendarEventForConnection.mockRejectedValue(
       new Error("Google Calendar event insert failed."),
@@ -1160,6 +1862,160 @@ describe("google-calendar create-event route", () => {
     expect(mocks.insertGoogleCalendarEventForConnection).not.toHaveBeenCalled();
   });
 
+  const approvalConflict = () =>
+    Object.assign(new Error("Calendar approval conflict."), {
+      code: "CALENDAR_APPROVAL_CONFLICT",
+      checkableAttempts: [],
+      heldByEarlierConnection: false,
+    });
+
+  // The account gives the same conflict for all of these.
+  it.each([
+    [
+      "the task was finished",
+      { ...proposal, task: { ...task, status: "done" } },
+      "already finished",
+    ],
+    [
+      "the time moved",
+      { ...proposal, proposed_end: "2026-05-10T17:30:00.000Z", task },
+      "changed while you were approving it. Check it in Plan",
+    ],
+    ["nothing changed", { ...proposal, task }, "with an earlier approval"],
+  ])("names why the claim was refused when %s", async (_why, row, words) => {
+    mocks.claimGoogleCalendarApprovalForAccessToken.mockImplementationOnce(
+      async () => {
+        mocks.readApproval.mockResolvedValue(row);
+        throw approvalConflict();
+      },
+    );
+    const response = await POST(request(approval));
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toContain(words);
+    expect(mocks.insertGoogleCalendarEventForConnection).not.toHaveBeenCalled();
+  });
+
+  it("keeps the conflict when the second look fails", async () => {
+    mocks.claimGoogleCalendarApprovalForAccessToken.mockImplementationOnce(
+      async () => {
+        mocks.readApproval.mockRejectedValue(new Error("Lost connection"));
+        throw approvalConflict();
+      },
+    );
+    const response = await POST(request(approval));
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toContain("with an earlier approval");
+  });
+
+  describe("when the account already holds this approval's own event", () => {
+    const saved = {
+      ...block,
+      google_event_id: `lifeos${proposal.id.replace(/-/g, "")}`,
+    };
+    const savedApproval = {
+      ...railApproval,
+      proposal_blocks: [saved],
+      task: { ...railApproval.task, calendar_blocks: [saved] },
+    };
+
+    it("answers that it is done after a lost answer or in an older tab", async () => {
+      mocks.readApproval.mockResolvedValue(savedApproval);
+      const response = await POST(request(approval));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        ok: true,
+        // Nobody asked Google, so this is not a new or a confirmed event.
+        google_event_already_saved: true,
+        google_event_id: saved.google_event_id,
+        block: { id: saved.id },
+      });
+      expect(
+        mocks.claimGoogleCalendarApprovalForAccessToken,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.insertGoogleCalendarEventForConnection,
+      ).not.toHaveBeenCalled();
+    });
+
+    it("answers that it is done when the claim lost to another tab", async () => {
+      mocks.claimGoogleCalendarApprovalForAccessToken.mockImplementationOnce(
+        async () => {
+          mocks.readApproval.mockResolvedValue(savedApproval);
+          throw approvalConflict();
+        },
+      );
+      const response = await POST(request(approval));
+      expect(response.status).toBe(200);
+      expect((await response.json()).google_event_id).toBe(
+        saved.google_event_id,
+      );
+      expect(
+        mocks.insertGoogleCalendarEventForConnection,
+      ).not.toHaveBeenCalled();
+    });
+
+    it("closes its own attempt when another tab saved the event first", async () => {
+      mocks.claimGoogleCalendarApprovalForAccessToken.mockImplementationOnce(
+        async () => {
+          mocks.readApproval.mockResolvedValue(savedApproval);
+          return { id: "this-attempt" };
+        },
+      );
+      const response = await POST(request(approval));
+      expect(response.status).toBe(200);
+      expect((await response.json()).ok).toBe(true);
+      expect(
+        mocks.insertGoogleCalendarEventForConnection,
+      ).not.toHaveBeenCalled();
+      expect(
+        mocks.updateExternalWriteEventResultForAccessToken,
+      ).toHaveBeenCalledExactlyOnceWith(
+        "supabase-access-token",
+        "this-attempt",
+        expect.objectContaining({
+          resultStatus: "failed",
+          resultSummary: expect.objectContaining({
+            no_write_needed: true,
+            provider_event_created: false,
+          }),
+        }),
+      );
+    });
+
+    it("does not call it done for another time than the person approved", async () => {
+      mocks.readApproval.mockResolvedValue(savedApproval);
+      const response = await POST(
+        request({
+          ...approval,
+          approved_start: "2026-05-10T18:00:00.000Z",
+          approved_end: "2026-05-10T19:00:00.000Z",
+        }),
+      );
+      expect(response.status).toBe(409);
+      expect((await response.json()).error).toContain("time you approved");
+    });
+
+    // "Cancel Google event" and a finished session keep the event id.
+    it.each(["cancelled", "completed", "missed"])(
+      "does not call a %s event done",
+      async (status) => {
+        mocks.readApproval.mockResolvedValue({
+          ...savedApproval,
+          proposal_blocks: [{ ...saved, status }],
+          task: { ...railApproval.task, calendar_blocks: [] },
+        });
+        const response = await POST(request(approval));
+        expect(response.status).toBe(409);
+        expect((await response.json()).error).toContain(
+          "no longer on your plan",
+        );
+        expect(
+          mocks.insertGoogleCalendarEventForConnection,
+        ).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   it("refuses a second Google event for a task that already has one (calendar hunt #1)", async () => {
     mocks.claimGoogleCalendarApprovalForAccessToken.mockRejectedValue(
       Object.assign(new Error("Calendar approval conflict"), {
@@ -1197,7 +2053,7 @@ describe("google-calendar create-event route", () => {
       "pending",
       ["may stay locked", "before you last reconnected", "hasn’t confirmed"],
     ],
-    [null, ["couldn’t check an earlier approval", "nothing was sent"]],
+    [null, ["couldn’t check an earlier approval", "sent nothing this time"]],
   ])(
     "does not promise that waiting helps after a reconnect (%s)",
     async (heldByEarlierConnection, words) => {
@@ -1244,6 +2100,9 @@ describe("google-calendar create-event route", () => {
 
     expect(response.status).toBe(409);
     expect(body.error).toContain("time you approved");
+    // The account may be a moment behind, or hold a newer time.
+    expect(body.error).toContain("Wait a moment and approve again");
+    expect(body.error).toContain("reload the page and check the time");
     expect(
       mocks.claimGoogleCalendarApprovalForAccessToken,
     ).not.toHaveBeenCalled();
